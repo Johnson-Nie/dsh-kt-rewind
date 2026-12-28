@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { Context } from '@deepseek-ai/cordis'
 import * as plugin from '../index.mjs'
+import { mountPlugin } from './helpers/ctx-harness.mjs'
 
 const NS = 'subagent-model-selection-settings'
 
@@ -767,5 +768,40 @@ describe('createSubagentModelSync 契约', () => {
     await new Promise(resolve => setTimeout(resolve, 120))
     assert.equal(settings.state.mutations.length, 0)
     ctx.dispose()
+  })
+})
+
+describe('设置页桥接契约：compactSettingsGet / compactSettingsSet.subagentModelSync', () => {
+  it('默认 off；三态写入 settings.update("kt-rewind", …) 并回显；非法值拒绝', async (t) => {
+    const updates = []
+    const settings = { async update(ns, patch) { updates.push({ ns, patch }) } }
+    const app = await mountPlugin({ services: { settings } })
+    t.after(() => app.dispose())
+    const remote = app.root.get('ktRewind')
+
+    const initial = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsGet' }))
+    assert.equal(initial.ok, true, initial.error)
+    assert.equal(JSON.parse(initial.json).subagentModelSync, 'off')
+
+    for (const mode of ['mirror', 'prune-only', 'off']) {
+      const res = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', subagentModelSync: mode }))
+      assert.equal(res.ok, true, `${mode}: ${res.error}`)
+      assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { subagentModelSync: mode } })
+      assert.equal(JSON.parse(res.json).subagentModelSync, mode)
+    }
+
+    for (const bad of ['auto', 'disable', 42, true, null]) {
+      const before = updates.length
+      const res = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', subagentModelSync: bad }))
+      assert.equal(res.ok, false, `subagentModelSync=${String(bad)} should be rejected`)
+      assert.match(res.error, /subagentModelSync/u)
+      assert.equal(updates.length, before, '非法值不写入 settings')
+    }
+
+    const beforeMixed = updates.length
+    const mixed = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', replaceNative: true, subagentModelSync: 'auto' }))
+    assert.equal(mixed.ok, false)
+    assert.match(mixed.error, /subagentModelSync/u)
+    assert.equal(updates.length, beforeMixed, '混合 patch 合法性校验在前，整批原子拒绝')
   })
 })

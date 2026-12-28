@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3 — 2026-12-28
+
+- **设置页「子 agent 模型授权」三态开关（`subagentModelSync`）**：在设置页「对话整理 → 智能压缩」新增「子 agent 模型授权」卡片，以「关闭（默认）/ 全量镜像 / 仅清理下线」三态按钮直接设置 `subagentModelSync`（`off` / `mirror` / `prune-only`），经 `compactSettingsGet` / `compactSettingsSet` 读写并校验取值，非法值整批原子拒绝；`ktBtnProps` 将 `aria-pressed` 透传到按钮 DOM，选中态对读屏可见。注意后果：`mirror` 会放宽子 agent 模型授权，把实时目录中所有 provider/model 写入 `subagent-model-selection-settings.allowedModels` 并持久化到 profile patch，关闭同步或卸载插件不会自动恢复原手工白名单；仅在 `mirror` 下显示该后果提示。同步更新 `README.md`、`README-en.md`、`docs/subagent-model-sync.md`，并在 `test/subagent-model-sync.test.mjs`、`client/index.test.mjs` 补桥接与按钮属性回归测试。
+
 ## 0.4.2 — 2026-12-28
 
 - **子 agent 模型白名单同步器真机修复（`subagentModelSync`）**：① 修复宿主 HMR 事务嵌套写回失败——事件回调里 `setImmediate` 会继承宿主的 `AsyncLocalStorage` 事务上下文，使 `settings.mutate()` 报 `HMR transactions cannot be nested`；改为模块加载期创建一次 50ms `unref` 定时器与干净 tick 通道派发写回，事件回调只置 `dirty` 标记，实例创建/释放只增删回调。② 修复空 provider 护栏与行为口径——宿主会注册尚无模型的 provider（如 `deepseek-official`），此前 `mirror` 与 `prune-only` 读到其空目录即跳过写回、导致其余 provider 无法同步；现仅跳过该 provider 的空目录（整体目录为空或读取抛错仍 fail-safe 不写回），且现有 `allowedModels` 中属于空目录 provider 的合法路由原样保留，绝不因空目录撤销既有授权；`desired` 为空时只告警并拒绝写空。同步修订 `docs/subagent-model-sync.md`，并在 `test/subagent-model-sync.test.mjs` 补 ALS 事务内创建、空 provider 非法路由、prune-only 空 desired、dispose 生命周期等回归测试。

@@ -1236,7 +1236,7 @@ export async function apply(ctx, config = {}) {
 
   /**
    * 组装压缩与交接设置载荷（设置页读取与写入后共用同一形状）。
-   * @param {{replaceNative?: boolean, thresholdPercent?: number, handoffEnabled?: boolean, handoffAutoOpen?: boolean}} patch - 本次写入覆盖（用于 mock settings 未刷新 volatile 时回显）。
+   * @param {{replaceNative?: boolean, thresholdPercent?: number, handoffEnabled?: boolean, handoffAutoOpen?: boolean, subagentModelSync?: string}} patch - 本次写入覆盖（用于 mock settings 未刷新 volatile 时回显）。
    */
   async function compactionSettingsPayload(patch = {}) {
     const preservePath = path.join(dataDirOf(), COMPACTION_PRESERVE_FILENAME)
@@ -1262,6 +1262,7 @@ export async function apply(ctx, config = {}) {
       handoffEnabled: patch.handoffEnabled !== undefined ? patch.handoffEnabled : live.handoffEnabled !== false,
       handoffAutoOpen: patch.handoffAutoOpen !== undefined ? patch.handoffAutoOpen : live.handoffAutoOpen !== false,
       handoffDialogPrebuild: patch.handoffDialogPrebuild !== undefined ? patch.handoffDialogPrebuild : live.handoffDialogPrebuild === true,
+      subagentModelSync: patch.subagentModelSync !== undefined ? patch.subagentModelSync : (live.subagentModelSync ?? DEFAULTS.SUBAGENT_MODEL_SYNC),
     }
   }
 
@@ -1305,7 +1306,7 @@ export async function apply(ctx, config = {}) {
 
   /**
    * 写入压缩/交接设置（通过 DSH Settings 持久化，volatile 即时生效）。
-   * @param {{replaceNative?: unknown, thresholdPercent?: unknown, handoffEnabled?: unknown, handoffAutoOpen?: unknown}} patch - 要保存的字段。
+   * @param {{replaceNative?: unknown, thresholdPercent?: unknown, handoffEnabled?: unknown, handoffAutoOpen?: unknown, subagentModelSync?: unknown}} patch - 要保存的字段。
    * @returns {Promise<{ok: true, json: string} | {ok: false, error: string}>} 结果。
    */
   async function setCompactionSettings(patch) {
@@ -1334,6 +1335,13 @@ export async function apply(ctx, config = {}) {
         fields[key] = patch[key]
         echo[key] = patch[key]
       }
+    }
+    if (patch?.subagentModelSync !== undefined) {
+      if (!SUBAGENT_MODEL_SYNC_MODES.includes(/** @type {any} */ (patch.subagentModelSync))) {
+        return { ok: false, error: `subagentModelSync 必须是 ${SUBAGENT_MODEL_SYNC_MODES.join('|')} 之一` }
+      }
+      fields.subagentModelSync = patch.subagentModelSync
+      echo.subagentModelSync = patch.subagentModelSync
     }
     if (Object.keys(fields).length === 0) return { ok: false, error: '没有可保存的压缩设置' }
     try {
