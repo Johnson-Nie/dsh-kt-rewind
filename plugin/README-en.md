@@ -1,26 +1,50 @@
 # KT Rewind (dsh-kt-rewind)
 
-### Context compaction replacement with a dedicated guide document (0.2.0)
+A pure DSH plugin for conversation context: in-place rewind, message deletion, compaction, handoff, and old-session tidy.
 
-- **Prompt language & preservation**: the built-in guide (`docs/compaction-guide.md`) and final output requirements are in English; the handoff document itself is written in the conversation's primary language, with verbatim quotes, working rules and identifiers in their original language. The first section `Agent Preset & Working Rules (verbatim)` preserves only operational agent-preset/system/developer/project rules and standing constraints verbatim; non-engineering persona material (gender, appearance, backstory, soul/lore, role-play flavor) is omitted. The second section `User-Pinned Must-Keep Items (verbatim)` keeps user-pinned items word-for-word and carries them across compactions: the model decides semantically which items the user wants kept, with deterministic fallback for lines starting with `必须保留：` or `MUST KEEP:`. Tool calls/results are compressed into `Tool Activity (compressed)` (tool → purpose → decisive outcome); raw outputs stay in the log and are retrievable via `kt_recall`.
-- **Setting switch**: Settings → "对话整理" → "智能压缩" → pick the *KT 交接压缩* engine card (pick *原生摘要* to switch back). Config field `compactReplaceNative` (default off, persisted through DSH Settings, effective immediately). When on, the host's native BasicCompactionEngine still decides timing/retention/locking/surface replace, but its `summarize()` hook is wrapped to generate the summary from our guide document; when off (or the plugin is disabled) the native prompt is used unchanged.
-- **Custom trigger threshold (`compactThresholdPercent`, blank/0 = native)**: a percent input next to the switch. Whenever set to 1–99, the plugin adjusts that engine's effective compaction threshold to `floor(min(contextWindow × p%, contextWindow − outputReservation − 12288))` (safe headroom 12288; summary `maxTokens` capped at ≤8192 and `minSummaryTokens` converged to `≤` the adjusted `maxTokens` as the host does); retained tail ratio is reduced to `min(original, p%/2)` so it stays below the threshold. Values above the safety ceiling are capped (e.g. ~84% on a 128k window with 8k output reserve). It applies independently of the takeover switch and takes effect on save.
-- **Engine-level deterministic preservation**: `lib/preservation.mjs` uses model semantic judgment for what to keep, plus a deterministic fallback for explicit `必须保留：` / `MUST KEEP:` line-start markers, writing `User-Pinned Must-Keep Items (verbatim)` with `MUST KEEP — user-stated` and a seq/message source; carries forward previous handoffs' `Agent Preset & Working Rules` and `User-Pinned Must-Keep Items` sections; and trims `role=tool` result text to 1200 head + 400 tail chars with a `kt_recall` pointer before sending it to the summarizer (session/log untouched). Host system head is not copied.
-- **Put what you want to keep into a document**: edit `<dataDir>/compaction-preserve.md` (default `~/.dsh/kt-rewind/compaction-preserve.md`). Its content is appended to the built-in `docs/compaction-guide.md` as "user preservation requirements (must be followed item by item)" for every compaction, both native-takeover and manual. It applies immediately on the next compaction.
-- Manual `/kt-rewind compact [focus]` and native-compaction takeover share one summary kernel (keeps system and a `compactKeepTokens` token tail, never splits tool pairs or the latest user turn, and batches complete exchanges incrementally); verbatim user hard rules and mechanical file/task lists are attached separately rather than paraphrased by the summarizer; evidence stays addressable via tool `kt_recall` (`seq` / `query`) and `/kt-rewind recall <seq|keyword>`.
-- Research basis: ACON (arXiv:2510.00615, compression guidelines) and Semantic Context Handoff (arXiv:2611.24357, state-evidence separation with on-demand evidence recovery).
+## Install & upgrade
 
-- **Director-mode live recovery card (`directorRecoveryEnabled`, default true)**: when a session is bound to a director-v2 project on disk, KT Rewind rebuilds a read-only live card (project, lock hash/stage, keyframe registry, production job states) and injects it through a dynamic `systemPrompt` section (`director:live-state-card`) plus a deduplicated durable message appended after `compaction/end`. It carries the current shot-length rules (5–8s whole-take coverage, single-window long_take ≤10.125s, multishot windows for >15s), never writes to the project or emits confirmation codes, and injects nothing when no director project is active. State lives in `<dataDir>/director-recovery/`.
+```sh
+dsh plugin --profile desktop add dsh-kt-rewind@latest
+# Use --profile web for Web; restart DSH to load the changes
+```
 
-- **Squad mode (`squadModeEnabled`, default true)**: injects the `squad` agent preset plus the squad-lead execution gate at runtime; turning it off (or disabling the plugin) unregisters the preset, and existing squad sessions need it enabled again.
+## Quick start
 
-- **Subagent model allowlist sync (`subagentModelSync`, default `off`)**: opt-in only via the Settings page ("对话整理" → "智能压缩" → "子 agent 模型授权" three-state selector) or the profile patch. When set to `mirror` or `prune-only`, the Host-side syncer writes `subagent-model-selection-settings.allowedModels` via the host `settings.mutate` (persisted to the profile patch, widening models selectable by subagents; turning sync off or uninstalling does not restore the previous manual list). See `docs/subagent-model-sync.md`.
+1. Run `/kt-rewind` to list checkpoints (one per user message), then `/kt-rewind <short>` to rewind before that message. A confirmation dialog shows the affected range.
+2. Hover a message row for icon actions: withdraw & resend, retry this turn, delete turn, delete message, rewind to here. Right-click a conversation in the sidebar to hand off, protect, archive, or move to trash.
+3. Run `/kt-rewind undo` to restore the last rewind, deletion, or withdrawal.
 
-Install: `dsh plugin --profile desktop add dsh-kt-rewind@0.4.0` (npm package `dsh-kt-rewind`, current 0.4.0), then restart DSH.
+Rewinds and deletions hide content from the model context and UI; original events stay in the append-only log and remain hidden across reloads/restarts. Clearing archives makes those operations non-undoable. Actions are rejected while the session is generating or running tools.
 
-Pure DSH plugin for conversation context operations: in-place rewind via the official surface `replace` primitive (model context is really cleared; old rows hidden with a "rewound to here" divider; log append-only), delete a single message, delete a whole turn (keeps later turns), withdraw & resend the last user message (refill draft), rewind-to-here (keeps the selected message and removes only what follows; icon-only action buttons with Chinese tooltips on hover), undo via structured replay of archived events, conversation handoff to a fresh same-workspace session (LLM tool `kt_handoff`, `/kt-rewind handoff` or the sidebar "交接…" menu), old-conversation tidy (official archive, plugin trash with restore, audit, optional auto checks, settings tab and sidebar actions, async trash title resolution via the `titles` op), and Context Guard (global MCP servers loaded on demand per conversation; `auto` / `keep` / `ask` modes, trigger-word matching on word boundaries, `minTools` threshold, idle unload). It never touches workspace files, git, host code, or forks (plugin switches are saved to this plugin's own profile config via DSH Settings). The sole exception: when the user explicitly sets `subagentModelSync` to `mirror` or `prune-only` (default `off`), it writes `subagent-model-selection-settings.allowedModels` through the host `settings.mutate`, which persists to the profile patch and is not auto-restored when disabled or uninstalled.
+## Commands & entry points
 
-Commands: `/kt-rewind [list | <short> | undo | compact [focus] | recall <seq|keyword> | archive … | tidy … | handoff [focus] | selfcheck]`, alias `/kt-handoff [focus]`, tools `kt_handoff`, `kt_recall`, `kt_load_mcp_tools`.
-- **Handoff target options, images & prebuilt drafts**: the handoff dialog offers new-conversation agent preset, model, reasoning effort and team collaboration (Agent Teams) toggle, pre-filled from the current conversation. CLI/tool handoffs inherit current choices by default. New sessions apply the chosen preset, model/effort and team mode before the first prompt. An "auto-send first message" toggle (default on, remembered) lets handoff fill the new session's input box without sending, keeping the session blank so you can pick a different agent preset before sending (auto-sent turns lock the preset natively in DSH). The dialog accepts images via picker, paste or drag-and-drop (PNG/JPEG/WebP/GIF, up to 6, with thumbnails): native image blocks when the target model supports image input, or saved to local `handoff-images/` with absolute paths in the first message otherwise. By default no background prebuilding runs (`handoffPrebuild` defaults to `false`), so opening the dialog or ending turns never spends extra model tokens: a single lean summary is written on submit (text-only input plus visible compaction summaries, maxTokens 3072), and its result is cached in memory by surface fingerprint so repeat handoffs on unchanged history reuse it at zero model cost. Set `handoffPrebuild: true` to opt into background prebuilding after turn end and on dialog open. Handoff summarization reads only the current surface, preserves deterministic pinned/working-rule items, and rejects failed/truncated summary finishes.
+| Entry | Action |
+|---|---|
+| `/kt-rewind` / `/kt-rewind <short>` | List checkpoints / rewind before a checkpoint |
+| `/kt-rewind undo` | Undo the last rewind, deletion, or withdrawal |
+| `/kt-rewind compact [focus]` | Generate a handoff compaction document replacing earlier history (keeps the latest 2 turns verbatim) |
+| `/kt-rewind recall <seq\|keyword>` | Retrieve original evidence hidden by rewind or compaction |
+| `/kt-rewind handoff [focus]` (`/kt-handoff`) | Hand off to a new session in the same workspace |
+| `/kt-rewind tidy …` | Preview, archive, trash, protect, and clean up old conversations |
+| `/kt-rewind archive list` / `clear [--all]` | List / clear archives |
+| `/kt-rewind selfcheck` | Compatibility selfcheck |
+| Message row icons / sidebar right-click | Withdraw & resend, retry this turn, delete turn/message, rewind to here; hand off, protect, archive, move to trash |
+| Tools `kt_handoff` / `kt_recall` / `kt_load_mcp_tools` | Hand off, evidence retrieval, on-demand MCP loading |
 
-See the Chinese `README.md` in this directory for the full documentation, data layout, configuration, Go CLI (`../vacuum`, build with `../scripts/build-vacuum.sh`) and compatibility notes (verified hosts: DSH 0.3.0-rc.4 and 0.4.0-rc.1; a runtime version gate disables the plugin on unsupported readable versions).
+## Configuration
+
+**Settings → "对话整理" (Conversation Tidy)**: 智能压缩 (KT handoff compaction engine, trigger percentage, preservation document), 会话整理 (archive/trash policies), 回收站 (trash), 上下文守护 (on-demand MCP loading). Changes apply immediately; restart DSH after first install or upgrade.
+
+`subagentModelSync` defaults to `off` (Settings → "对话整理" → "智能压缩" → "子 agent 模型授权"). Setting `mirror` or `prune-only` widens the models available to subagents and persists the allowlist to the profile patch; disabling sync or uninstalling does not restore the previous manual list. See [subagent model sync](docs/subagent-model-sync.md).
+
+Only conversation messages and the plugin's own data directory are touched — no workspace files, git, or host code. `subagentModelSync` is the sole exception.
+
+## Compatibility & license
+
+- Verified hosts: DSH `0.3.0-rc.4`, `0.4.0-rc.1` (Node 24, macOS); run `/kt-rewind selfcheck` after upgrading DSH. See [compatibility](docs/compatibility.md).
+- License: Apache-2.0 (see [LICENSE](LICENSE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+
+## Repository & feedback
+
+[GitHub repository](https://github.com/Johnson-Nie/dsh-kt-rewind) · [Report an issue](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new)
