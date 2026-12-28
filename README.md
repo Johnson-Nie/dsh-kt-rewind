@@ -47,4 +47,4 @@ cd plugin && npm test && npm run test:integration && node --test client/*.test.m
 cd ../vacuum && go test ./...
 ```
 
-已验证宿主：DSH `0.3.0-rc.4`（Node 24，macOS；Go 1.25）。许可证 Apache-2.0，保留底座归属（见 `plugin/LICENSE`、`plugin/THIRD_PARTY_NOTICES.md`）。
+已验证宿主：DSH `0.3.0-rc.4`、`0.4.0-rc.1`（Node 24，macOS；Go 1.25）。许可证 Apache-2.0，保留底座归属（见 `plugin/LICENSE`、`plugin/THIRD_PARTY_NOTICES.md`）。

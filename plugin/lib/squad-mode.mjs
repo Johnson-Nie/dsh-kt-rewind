@@ -71,7 +71,7 @@ function makeHeaderLookup(ctx) {
 
 /**
  * 判断一个调用者是否属于「小队家族子代理」（不可再派 subagent 的叶子节点）：
- * - 非根代理本身继承了 squad（workflow 子代理等）；或
+ * - 非根代理本身继承了 squad；或
  * - 沿 parentSession 向上追溯，祖先 session 的 header.agentPreset === 'squad'。
  * 注意：普通 engineer 根会话派出的子代理（父 session 预设为 engineer）不属于小队家族，不拦截。
  */

@@ -131,7 +131,7 @@ DSH 原生 `dsh-compaction-basic` 已有固定提示词的交接摘要压缩；�
 
 - `/kt-rewind compact [重点]`：保留 system 与尾部约 `compactKeepTokens`（默认 20,000 token）原文（切点落在助手或用户消息边界，绝不拆开工具调用与结果，最近一次真实用户输入整轮保留）；与「替代原生压缩」共用同一摘要内核，按完整轮次组分批增量合并生成 6 节结构化进度摘要，并将**用户硬规则原话**（`compactRuleBudgetTokens` 预算内整条保留）与代码统计的文件/任务清单独立拼在文档中；旧消息归档（`archive` 记录 `kind: 'compact'`）后写入当前上下文，文档在聊天界面显示为可折叠卡片，`/kt-rewind undo` 可撤销。记录超单批预算（`compactSummaryBatchTokens`）时按完整轮次分批摘要合并，全程不从消息中间剪断。失败关闭：会话忙、轮次不足、摘要模型结束状态异常（error/aborted/max-tokens）、模型返回空、生成期间有新消息时，不修改会话。
 - 证据按需取回：工具 `kt_recall`（参数 `seq` / `query` / `limit` 1–8）与命令 `/kt-rewind recall <seq|关键词>` 查本会话完整追加日志（含被压缩/回退隐藏的用户/助手消息、工具调用与结果），返回脱敏截断片段并标注是否在当前上下文。手动压缩会写 `〔seq:N〕` 引用；原生压缩模式下模型输入没有 seq 编号，指南要求它保留可检索的关键词/短语（路径、命令、错误码、数字、用户原话），`kt_recall` 按关键词同样能取回。
-- 原生引擎接管依赖 `@deepseek-ai/dsh-compaction-basic` 的 `summarize()` 定制钩子（本插件验证宿主 0.3.0-rc.4；不支持时不会破坏原生压缩，会自动回退）；压缩模型失败时插件记录警告并回退原生摘要。
+- 原生引擎接管依赖 `@deepseek-ai/dsh-compaction-basic` 的 `summarize()` 定制钩子（兼容 DSH 0.3.0-rc.4 与 0.4.0-rc.1；不支持时不会破坏原生压缩，会自动回退）；压缩模型失败时插件记录警告并回退原生摘要。
 
 ### 基准测试：长上下文主动压缩
 
@@ -195,7 +195,7 @@ scripts/build-vacuum.sh --install --data-dir ~/.dsh/kt-rewind   # 或 $DSH_HOME/
 
 ## 兼容性
 
-- 已验证宿主：DSH `0.3.0-rc.4`（Node 24，macOS）。详见 [docs/compatibility.md](docs/compatibility.md)。
+- 已验证宿主：DSH `0.3.0-rc.4`、`0.4.0-rc.1`（Node 24，macOS）。详见 [docs/compatibility.md](docs/compatibility.md)。
 - 运行时检查 `@deepseek-ai/dsh-session` 版本：可读到且不在已验证清单时插件记录警告并停用（不带着未知差异改会话）；读不到时按 API 能力探测降级。升级 DSH 后先跑 `/kt-rewind selfcheck` 与仓库 `docs/TEST-MATRIX.md` 的清单。
 
 ## 开发与测试

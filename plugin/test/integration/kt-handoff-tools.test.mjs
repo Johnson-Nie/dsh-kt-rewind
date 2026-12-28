@@ -7,7 +7,7 @@ import { ToolsService } from '@deepseek-ai/dsh-tools'
 import { mountPlugin } from '../helpers/ctx-harness.mjs'
 
 describe('kt_handoff 真实工具注册', () => {
-  it('ToolsService 挂载后 names/registered 可见 kt_handoff（independent，三个字符串参数）', async (t) => {
+  it('ToolsService 挂载后 names/getRegistration 可见 kt_handoff（independent，三个字符串参数）', async (t) => {
     const fakeSystemPrompt = {
       tools() { return () => {} },
       section() { return () => {} },
@@ -21,7 +21,7 @@ describe('kt_handoff 真实工具注册', () => {
     const tools = app.root.get('tools')
     assert.ok(tools, 'tools service mounted')
     assert.equal(tools.names().known.has('kt_handoff'), true)
-    const tool = tools.registered('kt_handoff', undefined)
+    const tool = tools.getRegistration('kt_handoff', undefined)
     assert.ok(tool, 'kt_handoff registered')
     assert.equal(tool.host, 'independent')
     assert.equal(tool.name, 'kt_handoff')

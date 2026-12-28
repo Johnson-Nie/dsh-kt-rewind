@@ -11,16 +11,18 @@ import {
 } from '../lib/compat.mjs'
 
 describe('lib/compat.mjs', () => {
-  it('按 semver 区间 >=0.3.0-0 <0.4.0-0 判断，保留已验证基线 0.3.0-rc.4', () => {
-    assert.deepEqual([...SUPPORTED_DSH_VERSIONS], ['0.3.0-rc.4'])
+  it('按 semver 区间 >=0.3.0-0 <0.5.0-0 判断，覆盖已验证基线 0.3.0-rc.4 与 0.4.0-rc.1', () => {
+    assert.deepEqual([...SUPPORTED_DSH_VERSIONS], ['0.3.0-rc.4', '0.4.0-rc.1'])
     assert.equal(HOST_VERSION_PACKAGE, '@deepseek-ai/dsh-session')
     assert.equal(isSupportedDshVersion('0.3.0-rc.4'), true)
     assert.equal(isSupportedDshVersion('0.3.0-rc.1'), true)
     assert.equal(isSupportedDshVersion('0.3.0'), true)
     assert.equal(isSupportedDshVersion('0.3.9'), true)
     assert.equal(isSupportedDshVersion('0.2.3'), false)
-    assert.equal(isSupportedDshVersion('0.4.0-0'), false)
-    assert.equal(isSupportedDshVersion('0.4.0'), false)
+    assert.equal(isSupportedDshVersion('0.4.0-rc.1'), true)
+    assert.equal(isSupportedDshVersion('0.4.0-0'), true)
+    assert.equal(isSupportedDshVersion('0.4.0'), true)
+    assert.equal(isSupportedDshVersion('0.5.0-0'), false)
     assert.equal(isSupportedDshVersion(undefined), false)
     assert.equal(isSupportedDshVersion(0.3), false)
   })
@@ -30,7 +32,11 @@ describe('lib/compat.mjs', () => {
     assert.equal(ok.ok, true)
     assert.equal(ok.unknown, false)
     assert.match(ok.detail, /dsh-session@0\.3\.0-rc\.4/u)
-    const denied = checkHostCompatibility('0.4.0')
+    const ok4 = checkHostCompatibility('0.4.0-rc.1')
+    assert.equal(ok4.ok, true)
+    assert.equal(ok4.unknown, false)
+    assert.match(ok4.detail, /dsh-session@0\.4\.0-rc\.1/u)
+    const denied = checkHostCompatibility('0.5.0')
     assert.equal(denied.ok, false)
     assert.equal(denied.unknown, false)
     assert.match(denied.detail, /不在支持区间/u)
@@ -43,7 +49,7 @@ describe('lib/compat.mjs', () => {
     }
   })
 
-  it('readHostDshVersion 在当前仓库解析到 0.3.0-rc.4；解析失败返回 undefined 不抛', () => {
+  it('readHostDshVersion 在当前仓库解析到 0.4.0-rc.1；解析失败返回 undefined 不抛', () => {
     const version = readHostDshVersion()
     assert.equal(typeof version, 'string')
     assert.match(version, /^\d+\.\d+\.\d+/u)

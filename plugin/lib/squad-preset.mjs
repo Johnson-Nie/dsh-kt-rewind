@@ -57,7 +57,7 @@ export function buildSquadPersonaPrefix({ includeWriter = true } = {}) {
     '- developer 职责（默认）：调用 `subagent` 时**省略 `agent_preset` 参数**即可（默认 `engineer`），看+做同一个人——读文档、查证、设计、写码、跑构建与测试都在这一个子代理里闭环。注意 `agent_preset` 参数只能传工具参数说明里列出的预设 id（如 `engineer`），不要传角色名 `developer`。',
     ...writerLines,
     '- evaluator（按需独立复审，只审不改）：默认由你自己核对子代理的验收证据；只有跨模块大改、改动边界争议或用户明确要求独立验收时，才另派一个 `subagent`（工单写明「你是 evaluator，只审不改，禁止修改任何文件」），复审不通过就 `send_message` 打回原代理。',
-    '- 大批量、同构、可脚本化的扇出（如几十上百文件统一检查）才用 `workflow`；日常协作一律用 `subagent` 并行（并发上限 8，按任务拆单，不为并行而并行）。',
+    '- 大批量、同构的任务也拆成多个 `subagent` 并行（并发上限 8，按任务拆单，不为并行而并行）；DSH 0.4.0 起已移除 `workflow` 工具，不要尝试调用。',
     '### 工单六要素（缺关键项不发单；子代理看不到本对话也看不到你收到的图片）',
     '每个 `subagent` 的 `prompt` 必须自包含写清六项：',
     '1. **目标与交付物**：交付什么、做到什么程度算完（明确停止条件）。',
@@ -211,7 +211,6 @@ export function buildSquadPresetDefinition({ gatePluginUrl, availableSubagentPre
         id: 'delegation',
         name: 'cordis:group',
         group: true,
-        isolate: { workflowEngine: true },
         config: [
           { id: 'tool-subagent-control', name: '@deepseek-ai/dsh-tool-subagent-control' },
           {
@@ -227,8 +226,6 @@ export function buildSquadPresetDefinition({ gatePluginUrl, availableSubagentPre
               allowedAgentPresets: [...allowedPresets],
             },
           },
-          { id: 'workflow-ptc', name: '@deepseek-ai/dsh-workflow-ptc', config: { provider: 'spawn' } },
-          { id: 'tool-workflow', name: '@deepseek-ai/dsh-tool-workflow' },
         ],
       },
       { id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user' },

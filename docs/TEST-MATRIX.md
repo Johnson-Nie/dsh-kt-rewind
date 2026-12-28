@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| DSH | `0.3.0-rc.4`（`@deepseek-ai/dsh-session` 版本口径，运行时白名单见 `plugin/lib/compat.mjs`） |
+| DSH | `0.3.0-rc.4`、`0.4.0-rc.1`（`@deepseek-ai/dsh-session` 版本口径，运行时兼容区间见 `plugin/lib/compat.mjs`） |
 | Node | 24.11.1（`engines.node`: >=24.9 <25） |
 | Go | 1.25.3（仅 `vacuum/` CLI） |
 | 平台 | macOS（arm64）实机；JS 侧不写死平台 |
