@@ -65,6 +65,7 @@ jobs:
           fi
 
       - name: Verify package version against tag
+        working-directory: plugin
         env:
           DISPATCH_VERSION: ${{ inputs.version }}
           REF_TYPE: ${{ github.ref_type }}
