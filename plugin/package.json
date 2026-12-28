@@ -4,12 +4,12 @@
   "version": "0.4.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Dangerous828/dsh-kt-rewind.git",
+    "url": "git+https://github.com/Johnson-Nie/dsh-kt-rewind.git",
     "directory": "plugin"
   },
-  "homepage": "https://github.com/Dangerous828/dsh-kt-rewind/tree/main/plugin#readme",
+  "homepage": "https://github.com/Johnson-Nie/dsh-kt-rewind/tree/main/plugin#readme",
   "bugs": {
-    "url": "https://github.com/Dangerous828/dsh-kt-rewind/issues"
+    "url": "https://github.com/Johnson-Nie/dsh-kt-rewind/issues"
   },
   "author": "KT Rewind contributors",
   "type": "module",
