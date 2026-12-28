@@ -893,6 +893,52 @@
     }
   }
 
+  function subagentModelSyncCardModel(current) {
+    var mode = current === 'mirror' || current === 'prune-only' ? current : 'off'
+    return {
+      mode: mode,
+      options: [
+        { value: 'off', label: '关闭（默认）' },
+        { value: 'mirror', label: '全量镜像' },
+        { value: 'prune-only', label: '仅清理下线' },
+      ].map(function (opt) { return Object.assign({}, opt, { selected: mode === opt.value }) }),
+      consequence: mode === 'mirror'
+        ? '将放宽子 agent 模型授权：目录中所有 provider/model 都会写入 allowedModels 并持久化到 profile patch；关闭同步不会自动恢复原手工白名单。'
+        : '',
+    }
+  }
+
+  function ktBtnProps(props) {
+    var p = props || {}
+    var cls = 'kt-r-btn'
+    var variant = p.variant || 'outline'
+    if (variant === 'primary') cls += ' kt-r-btn-primary'
+    else if (variant === 'ghost') cls += ' kt-r-btn-ghost'
+    else if (variant === 'dangerSolid') cls += ' kt-r-btn-danger-solid'
+    else if (variant === 'dangerGhost') cls += ' kt-r-btn-danger-ghost'
+    else if (variant === 'warnOutline') cls += ' kt-r-btn-warn-outline'
+    if (p.size === 'sm') cls += ' kt-r-btn-sm'
+    if (p.className) cls += ' ' + p.className
+    var btnProps = {
+      type: 'button',
+      className: cls,
+      disabled: p.disabled || p.loading === true,
+      title: p.title,
+      'aria-label': p['aria-label'],
+      'aria-expanded': p['aria-expanded'],
+      'aria-pressed': p['aria-pressed'],
+      'data-modal-autofocus': p.modalAutofocus ? true : undefined,
+      'data-kt-rewind-tidy-save': p.dataSave ? '' : undefined,
+      'data-kt-rewind-tidy-refresh': p.dataRefresh ? '' : undefined,
+      style: p.minWidth ? { minWidth: p.minWidth } : undefined,
+      onClick: p.onClick,
+    }
+    Object.keys(p).forEach(function (k) {
+      if (k.indexOf('data-') === 0 && btnProps[k] === undefined) btnProps[k] = p[k]
+    })
+    return btnProps
+  }
+
   function describeTidyEffect(policy) {
     var p = policy || {}
     var a = p.archiveAfterDays
@@ -1514,6 +1560,8 @@
     validateTidyPolicyDraft: validateTidyPolicyDraft,
     parseCompactThreshold: parseCompactThreshold,
     compactThresholdMeta: compactThresholdMeta,
+    subagentModelSyncCardModel: subagentModelSyncCardModel,
+    ktBtnProps: ktBtnProps,
     describeTidyEffect: describeTidyEffect,
     diffPolicyFields: diffPolicyFields,
     effectivePolicyFor: effectivePolicyFor,
@@ -4680,35 +4728,11 @@
       }
 
       function KtBtn(props) {
-        var cls = 'kt-r-btn'
-        var variant = props.variant || 'outline'
-        if (variant === 'primary') cls += ' kt-r-btn-primary'
-        else if (variant === 'ghost') cls += ' kt-r-btn-ghost'
-        else if (variant === 'dangerSolid') cls += ' kt-r-btn-danger-solid'
-        else if (variant === 'dangerGhost') cls += ' kt-r-btn-danger-ghost'
-        else if (variant === 'warnOutline') cls += ' kt-r-btn-warn-outline'
-        if (props.size === 'sm') cls += ' kt-r-btn-sm'
-        if (props.className) cls += ' ' + props.className
-        var iconNode = props.loading
+        var p = props || {}
+        var iconNode = p.loading
           ? ktSpin()
-          : (props.icon ? createElement('span', { key: 'b-ico', style: { display: 'inline-flex' }, 'aria-hidden': 'true' }, ktIcon(props.icon, props.size === 'sm' ? 13 : 14)) : null)
-        var btnProps = {
-          type: 'button',
-          className: cls,
-          disabled: props.disabled || props.loading === true,
-          title: props.title,
-          'aria-label': props['aria-label'],
-          'aria-expanded': props['aria-expanded'],
-          'data-modal-autofocus': props.modalAutofocus ? true : undefined,
-          'data-kt-rewind-tidy-save': props.dataSave ? '' : undefined,
-          'data-kt-rewind-tidy-refresh': props.dataRefresh ? '' : undefined,
-          style: props.minWidth ? { minWidth: props.minWidth } : undefined,
-          onClick: props.onClick,
-        }
-        Object.keys(props).forEach(function (k) {
-          if (k.indexOf('data-') === 0 && btnProps[k] === undefined) btnProps[k] = props[k]
-        })
-        return createElement('button', btnProps, [iconNode, createElement('span', { key: 'b-label' }, props.children)])
+          : (p.icon ? createElement('span', { key: 'b-ico', style: { display: 'inline-flex' }, 'aria-hidden': 'true' }, ktIcon(p.icon, p.size === 'sm' ? 13 : 14)) : null)
+        return createElement('button', ktBtnProps(p), [iconNode, createElement('span', { key: 'b-label' }, p.children)])
       }
 
       function KtBadge(props) {
@@ -5807,8 +5831,8 @@
           })
         }
 
-        function toggleCompactFlag(key, next) {
-          if (isPending(key)) return
+        function toggleCompactFlag(key, next, opts) {
+          if (isPending(key) || (opts && compactCfg && compactCfg[key] === next)) return
           setError(null)
           var previousVal = compactCfg ? compactCfg[key] : undefined
           setCompactCfg(function (prev) { if (!prev) return prev; var copy = Object.assign({}, prev); copy[key] = next; return copy })
@@ -5820,7 +5844,7 @@
               if (!out.ok) { setCompactCfg(function (prev) { if (!prev) return prev; var copy = Object.assign({}, prev); copy[key] = previousVal; return copy }); setError(out.error); notify(out.error, { kind: 'error' }); return }
               applyCompactPayload(out.data)
               var labels = { handoffEnabled: '对话交接', handoffAutoOpen: '交接后自动打开', handoffDialogPrebuild: '打开弹窗预写摘要' }
-              notify('已' + (next ? '开启' : '关闭') + (labels[key] || '设置'), { kind: 'ok' })
+              notify((opts && opts.success) || ('已' + (next ? '开启' : '关闭') + (labels[key] || '设置')), { kind: 'ok' })
             }, function (caught) { setCompactCfg(function (prev) { if (!prev) return prev; var copy = Object.assign({}, prev); copy[key] = previousVal; return copy }); setError(formatRemoteError(caught)); notify(formatRemoteError(caught), { kind: 'error' }) })
           })
         }
@@ -5846,6 +5870,28 @@
               return true
             }, function (caught) { setThresholdFieldErr(formatRemoteError(caught)); return false })
           })
+        }
+
+        function renderSubagentModelSyncCard() {
+          var model = subagentModelSyncCardModel(compactCfg.subagentModelSync)
+          return createElement(KtCard, {
+            title: '子 agent 模型授权',
+            icon: 'shield',
+            iconTone: model.mode === 'off' ? 'neutral' : 'accent',
+          },
+            createElement('div', { role: 'group', 'aria-label': '子 agent 模型同步', 'data-kt-subagent-sync-group': '', style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+              model.options.map(function (opt) {
+                return createElement(KtBtn, {
+                  key: opt.value,
+                  size: 'sm',
+                  variant: opt.selected ? 'primary' : 'outline',
+                  disabled: isPending('subagentModelSync') || opt.selected,
+                  'aria-pressed': opt.selected,
+                  'data-kt-subagent-sync': opt.value,
+                  onClick: function () { toggleCompactFlag('subagentModelSync', opt.value, { success: '已保存子 agent 模型同步设置' }) },
+                }, opt.label)
+              })),
+            model.consequence ? createElement('p', { className: 'kt-r-card-sub', 'data-kt-subagent-sync-consequence': '', style: { margin: '10px 0 0' } }, model.consequence) : null)
         }
 
         function onSliderInput(nextVal) {
@@ -6441,7 +6487,8 @@
                   checked: compactCfg.handoffDialogPrebuild === true,
                   disabled: isPending('handoffDialogPrebuild'),
                   onChange: function (next) { toggleCompactFlag('handoffDialogPrebuild', next) },
-                })))
+                }))),
+            renderSubagentModelSyncCard()
           )
         }
 

@@ -14,7 +14,7 @@
 
 - **Squad mode (`squadModeEnabled`, default true)**: injects the `squad` agent preset plus the squad-lead execution gate at runtime; turning it off (or disabling the plugin) unregisters the preset, and existing squad sessions need it enabled again.
 
-- **Subagent model allowlist sync (`subagentModelSync`, default `off`)**: opt-in only. When set to `mirror` or `prune-only`, the Host-side syncer writes `subagent-model-selection-settings.allowedModels` via the host `settings.mutate` (persisted to the profile patch, widening models selectable by subagents; turning sync off or uninstalling does not restore the previous manual list). See `docs/subagent-model-sync.md`.
+- **Subagent model allowlist sync (`subagentModelSync`, default `off`)**: opt-in only via the Settings page ("对话整理" → "智能压缩" → "子 agent 模型授权" three-state selector) or the profile patch. When set to `mirror` or `prune-only`, the Host-side syncer writes `subagent-model-selection-settings.allowedModels` via the host `settings.mutate` (persisted to the profile patch, widening models selectable by subagents; turning sync off or uninstalling does not restore the previous manual list). See `docs/subagent-model-sync.md`.
 
 Install: `dsh plugin --profile desktop add dsh-kt-rewind@0.4.0` (npm package `dsh-kt-rewind`, current 0.4.0), then restart DSH.
 

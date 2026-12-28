@@ -8,7 +8,7 @@ DSH 的 Host 平面设置 `subagent-model-selection-settings` 中，`allowedMode
 
 ## 开启方式与模式
 
-设置页开关字段：`subagentModelSync`（volatile，默认 `off`，可选值 `off` / `mirror` / `prune-only`）。切换后下一次目录/设置事件即生效，无需重启宿主（首次安装/升级插件代码后仍需重启 DSH App 加载新代码）。
+设置页开关：设置 →「对话整理」→「智能压缩」→「子 agent 模型授权」三态按钮（关闭 / 全量镜像 / 仅清理下线），对应 volatile 字段 `subagentModelSync`（默认 `off`，可选值 `off` / `mirror` / `prune-only`）。也可在 profile `cordis.patch.yml` 的 `- id: kt-rewind` 下手工设置 `subagentModelSync: mirror|prune-only`。切换后下一次目录/设置事件即生效，无需重启宿主（首次安装/升级插件代码后仍需重启 DSH App 加载新代码）。
 
 | 模式 | 行为 |
 |---|---|

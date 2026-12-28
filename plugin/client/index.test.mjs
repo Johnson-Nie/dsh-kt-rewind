@@ -10,6 +10,52 @@ test('client core is exposed for tests', () => {
   assert.equal(core.PROJECTION_KEY, 'kt-rewind')
 })
 
+test('subagentModelSyncCardModel exposes three states and mirror consequence', () => {
+  const off = core.subagentModelSyncCardModel(undefined)
+  assert.equal(off.mode, 'off')
+  assert.deepEqual(off.options.map(opt => [opt.value, opt.selected]), [
+    ['off', true], ['mirror', false], ['prune-only', false],
+  ])
+  assert.equal(off.consequence, '')
+
+  const mirror = core.subagentModelSyncCardModel('mirror')
+  assert.equal(mirror.mode, 'mirror')
+  assert.deepEqual(mirror.options.map(opt => [opt.value, opt.selected]), [
+    ['off', false], ['mirror', true], ['prune-only', false],
+  ])
+  assert.match(mirror.consequence, /allowedModels/u)
+  assert.match(mirror.consequence, /profile patch/u)
+  assert.match(mirror.consequence, /不会自动恢复/u)
+
+  const prune = core.subagentModelSyncCardModel('prune-only')
+  assert.equal(prune.mode, 'prune-only')
+  assert.deepEqual(prune.options.map(opt => [opt.value, opt.selected]), [
+    ['off', false], ['mirror', false], ['prune-only', true],
+  ])
+  assert.equal(prune.consequence, '')
+})
+
+test('ktBtnProps forwards aria-pressed and data-kt-* to the button DOM', () => {
+  const props = core.ktBtnProps({
+    size: 'sm',
+    variant: 'primary',
+    'aria-pressed': true,
+    'aria-label': '全量镜像',
+    'aria-expanded': false,
+    'data-kt-subagent-sync': 'mirror',
+    disabled: true,
+    children: '全量镜像',
+  })
+  assert.equal(props['aria-pressed'], true)
+  assert.equal(props['aria-label'], '全量镜像')
+  assert.equal(props['aria-expanded'], false)
+  assert.equal(props['data-kt-subagent-sync'], 'mirror')
+  assert.equal(props.disabled, true)
+  assert.match(props.className, /kt-r-btn-primary/u)
+  assert.match(props.className, /kt-r-btn-sm/u)
+  assert.equal(core.ktBtnProps({ 'aria-pressed': false })['aria-pressed'], false)
+})
+
 test('isRewindMarkerEvent recognizes only plugin replace user/message markers', () => {
   const marker = {
     type: 'user/message',
