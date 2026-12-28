@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.5 — 2026-12-28
+
+- **精简重写中英文 README**：`README.md` 与 `README-en.md` 去掉冗长的逐条功能说明，改为安装 / 快速上手 / 命令表 / 配置 / 链接的可扫读结构，中英文合计从 45KB 压到 6.5KB，便于 npm 页面直接阅读。
+
 ## 0.4.4 — 2026-12-28
 
 - **设置页 GitHub 仓库与反馈入口**：设置页底部新增「GitHub」与「反馈 / 提 issue」链接，分别指向 `https://github.com/Johnson-Nie/dsh-kt-rewind` 与 `issues/new`，新窗口打开（`target="_blank"`、`rel="noopener noreferrer"`）；以可见文案作为可访问名称，不额外设置 `aria-label` / `data-*` 属性。清理 `README.md` 中残留的旧仓库地址，统一为 `Johnson-Nie/dsh-kt-rewind`；`client/index.test.mjs` 补链接地址与可访问名称回归测试。
