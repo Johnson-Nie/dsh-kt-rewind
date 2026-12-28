@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.4 — 2026-12-28
+
+- **设置页 GitHub 仓库与反馈入口**：设置页底部新增「GitHub」与「反馈 / 提 issue」链接，分别指向 `https://github.com/Johnson-Nie/dsh-kt-rewind` 与 `issues/new`，新窗口打开（`target="_blank"`、`rel="noopener noreferrer"`）；以可见文案作为可访问名称，不额外设置 `aria-label` / `data-*` 属性。清理 `README.md` 中残留的旧仓库地址，统一为 `Johnson-Nie/dsh-kt-rewind`；`client/index.test.mjs` 补链接地址与可访问名称回归测试。
+
 ## 0.4.3 — 2026-12-28
 
 - **设置页「子 agent 模型授权」三态开关（`subagentModelSync`）**：在设置页「对话整理 → 智能压缩」新增「子 agent 模型授权」卡片，以「关闭（默认）/ 全量镜像 / 仅清理下线」三态按钮直接设置 `subagentModelSync`（`off` / `mirror` / `prune-only`），经 `compactSettingsGet` / `compactSettingsSet` 读写并校验取值，非法值整批原子拒绝；`ktBtnProps` 将 `aria-pressed` 透传到按钮 DOM，选中态对读屏可见。注意后果：`mirror` 会放宽子 agent 模型授权，把实时目录中所有 provider/model 写入 `subagent-model-selection-settings.allowedModels` 并持久化到 profile patch，关闭同步或卸载插件不会自动恢复原手工白名单；仅在 `mirror` 下显示该后果提示。同步更新 `README.md`、`README-en.md`、`docs/subagent-model-sync.md`，并在 `test/subagent-model-sync.test.mjs`、`client/index.test.mjs` 补桥接与按钮属性回归测试。

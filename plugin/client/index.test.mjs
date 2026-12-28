@@ -56,6 +56,26 @@ test('ktBtnProps forwards aria-pressed and data-kt-* to the button DOM', () => {
   assert.equal(core.ktBtnProps({ 'aria-pressed': false })['aria-pressed'], false)
 })
 
+test('settings page GitHub links render repo and new-issue anchors with visible text', () => {
+  const row = core.ktGithubLinksRow((type, props, children) => ({ type, props, children }))
+  assert.equal(row.type, 'div')
+  const anchors = row.children
+  assert.equal(anchors.length, 2)
+  assert.deepEqual(anchors.map(a => a.type), ['a', 'a'])
+  assert.deepEqual(anchors.map(a => a.children), ['GitHub', '反馈 / 提 issue'])
+  assert.deepEqual(anchors.map(a => a.props.href), [
+    'https://github.com/Johnson-Nie/dsh-kt-rewind',
+    'https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new',
+  ])
+  for (const anchor of anchors) {
+    assert.equal(anchor.props.target, '_blank')
+    assert.equal(anchor.props.rel, 'noopener noreferrer')
+    assert.equal(anchor.props['aria-label'], undefined)
+    assert.equal(anchor.props.label, undefined)
+    assert.equal(Object.keys(anchor.props).some(k => k.startsWith('data-')), false)
+  }
+})
+
 test('isRewindMarkerEvent recognizes only plugin replace user/message markers', () => {
   const marker = {
     type: 'user/message',

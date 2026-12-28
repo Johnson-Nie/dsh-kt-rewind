@@ -939,6 +939,25 @@
     return btnProps
   }
 
+  function ktGithubLinksRow(createElement) {
+    var repoUrl = 'https://github.com/Johnson-Nie/dsh-kt-rewind'
+    var entries = [
+      { label: 'GitHub', href: repoUrl },
+      { label: '反馈 / 提 issue', href: repoUrl + '/issues/new' },
+    ]
+    return createElement('div', {
+      style: { display: 'flex', justifyContent: 'flex-end', gap: '14px', padding: '10px 2px 2px' },
+    }, entries.map(function (entry) {
+      return createElement('a', {
+        key: entry.href,
+        href: entry.href,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        style: { fontSize: '12px', color: 'var(--kt-r-text-dim)', textDecoration: 'none' },
+      }, entry.label)
+    }))
+  }
+
   function describeTidyEffect(policy) {
     var p = policy || {}
     var a = p.archiveAfterDays
@@ -1562,6 +1581,7 @@
     compactThresholdMeta: compactThresholdMeta,
     subagentModelSyncCardModel: subagentModelSyncCardModel,
     ktBtnProps: ktBtnProps,
+    ktGithubLinksRow: ktGithubLinksRow,
     describeTidyEffect: describeTidyEffect,
     diffPolicyFields: diffPolicyFields,
     effectivePolicyFor: effectivePolicyFor,
@@ -7084,6 +7104,7 @@
               return renderCompactTab()
             },
           }),
+          ktGithubLinksRow(createElement),
           createElement('div', { key: 'modals', style: { display: 'contents' } }, renderConfirmModal(), renderWsModal()),
           toast && uiPrimitives && typeof uiPrimitives.Toast === 'function'
             ? createElement(uiPrimitives.Toast, {
