@@ -5,6 +5,7 @@
 
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { Context } from '@deepseek-ai/cordis'
 import * as plugin from '../index.mjs'
 
@@ -205,7 +206,7 @@ describe('Host apply 挂载契约（默认 off + 设置页热开关）', () => {
 
     try {
       root.emit('settings/document-updated', 'llm-pi-ai', 7)
-      await new Promise(resolve => setTimeout(resolve, 30))
+      await new Promise(resolve => setTimeout(resolve, 90))
       assert.equal(settings.state.mutations.length, 0)
       assertRouteSet(settings.state.allowedModels, [route('magpie', 'retired/model')])
 
@@ -228,7 +229,7 @@ describe('Host apply 挂载契约（默认 off + 设置页热开关）', () => {
       setMode('off')
       llm.state.modelsByProvider.set('magpie', ['kimi/k3'])
       root.emit('settings/document-updated', 'llm-pi-ai', 9)
-      await new Promise(resolve => setTimeout(resolve, 30))
+      await new Promise(resolve => setTimeout(resolve, 90))
       assert.equal(settings.state.mutations.length, before)
       assertRouteSet(settings.state.allowedModels, [
         route('magpie', 'kimi/k3'), route('magpie', 'kimi/k3.1-pro'),
@@ -314,7 +315,7 @@ describe('createSubagentModelSync 契约', () => {
         assert.equal(settings.state.mutations.length, 0, label)
         ctx.emit('settings/document-updated', 'llm-pi-ai', 1)
         ctx.emit('llm/models-updated', 'magpie')
-        await new Promise(resolve => setTimeout(resolve, 20))
+        await new Promise(resolve => setTimeout(resolve, 90))
         assert.equal(settings.state.mutations.length, 0, label)
         assertRouteSet(settings.state.allowedModels, [route('magpie', 'kimi/k3')], label)
       } finally {
@@ -391,7 +392,7 @@ describe('createSubagentModelSync 契约', () => {
       assert.equal(settings.state.mutations.length, 0)
       ctx.emit('settings/document-updated', NS, 0)
       ctx.emit('settings/document-updated', 'llm-pi-ai', 1)
-      await new Promise(resolve => setTimeout(resolve, 30))
+      await new Promise(resolve => setTimeout(resolve, 90))
       assert.equal(settings.state.mutations.length, 0)
     } finally {
       sync.dispose()
@@ -505,12 +506,12 @@ describe('createSubagentModelSync 契约', () => {
   it('空目录保护：整体为空或任一 provider 返回 [] 时不调用 mutate', async () => {
     const { createSubagentModelSync } = await loadModule()
     const catalogs = [
-      ['无 provider', [], {}],
-      ['某 provider 空 models', [{ id: 'magpie', name: 'Magpie' }, { id: 'deepseek', name: 'DeepSeek' }], { magpie: ['kimi/k3'], deepseek: [] }],
-      ['唯一 provider 空 models', [{ id: 'magpie', name: 'Magpie' }], { magpie: [] }],
+      ['无 provider', [], {}, true],
+      ['某 provider 空 models（其余目录与当前一致）', [{ id: 'magpie', name: 'Magpie' }, { id: 'deepseek', name: 'DeepSeek' }], { magpie: ['kimi/k3'], deepseek: [] }, false],
+      ['唯一 provider 空 models', [{ id: 'magpie', name: 'Magpie' }], { magpie: [] }, true],
     ]
     for (const mode of ['mirror', 'prune-only']) {
-      for (const [label, providers, modelsByProvider] of catalogs) {
+      for (const [label, providers, modelsByProvider, expectCatalogError] of catalogs) {
         const settings = createSettingsDouble({ allowedModels: [route('magpie', 'kimi/k3')] })
         const llm = createLlmDouble({ providers, modelsByProvider })
         const ctx = createFakeCtx({ settings, llm })
@@ -518,10 +519,10 @@ describe('createSubagentModelSync 契约', () => {
         const sync = createSubagentModelSync({ ctx, getMode: () => mode, warn: line => warnings.push(line) })
         try {
           ctx.emit('settings/document-updated', 'llm-pi-ai', 1)
-          await new Promise(resolve => setTimeout(resolve, 20))
+          await new Promise(resolve => setTimeout(resolve, 90))
           assert.equal(settings.state.mutations.length, 0, `${label} / ${mode}`)
           assertRouteSet(settings.state.allowedModels, [route('magpie', 'kimi/k3')], `${label} / ${mode}`)
-          assert.ok(warnings.some(line => line.includes('failed to read live LLM catalog')), `${label} / ${mode}`)
+          assert.equal(warnings.some(line => line.includes('failed to read live LLM catalog')), expectCatalogError, `${label} / ${mode}`)
         } finally {
           sync.dispose()
           ctx.dispose()
@@ -551,6 +552,69 @@ describe('createSubagentModelSync 契约', () => {
     }
   })
 
+  it('真机场景：宿主注册无模型的 provider（deepseek-official）时 mirror 仍能同步其余 provider', async () => {
+    const { createSubagentModelSync } = await loadModule()
+    const settings = createSettingsDouble({ allowedModels: [] })
+    const llm = createLlmDouble({
+      providers: [
+        { id: 'deepseek-official', name: 'DeepSeek Official' },
+        { id: 'deepseek-account', name: 'DeepSeek Account' },
+        { id: 'magpie', name: 'Magpie' },
+        { id: 'magpie-responses', name: 'Magpie Responses' },
+      ],
+      modelsByProvider: {
+        'deepseek-official': [],
+        'deepseek-account': ['deepseek-chat', 'deepseek-reasoner'],
+        magpie: ['kimi/k3', 'kimi/k3.1-pro'],
+        'magpie-responses': ['opencode-go/subq-savant-1.4-free'],
+      },
+    })
+    const ctx = createFakeCtx({ settings, llm })
+    const sync = createSubagentModelSync({ ctx, getMode: () => 'mirror' })
+    try {
+      const result = await sync.sync()
+      assert.equal(result.ok, true)
+      assert.equal(result.changed, true)
+      assert.equal(settings.state.mutations.length, 1)
+      assertRouteSet(settings.state.allowedModels, [
+        route('deepseek-account', 'deepseek-chat'),
+        route('deepseek-account', 'deepseek-reasoner'),
+        route('magpie', 'kimi/k3'),
+        route('magpie', 'kimi/k3.1-pro'),
+        route('magpie-responses', 'opencode-go/subq-savant-1.4-free'),
+      ])
+    } finally {
+      sync.dispose()
+      ctx.dispose()
+    }
+  })
+
+  it('空目录 provider 不得撤销其既有授权路由（mirror 与 prune-only）', async () => {
+    const { createSubagentModelSync } = await loadModule()
+    for (const mode of ['mirror', 'prune-only']) {
+      const settings = createSettingsDouble({
+        allowedModels: [route('magpie', 'kimi/k3'), route('deepseek-official', 'deepseek-chat')],
+      })
+      const llm = createLlmDouble({
+        providers: [{ id: 'magpie', name: 'Magpie' }, { id: 'deepseek-official', name: 'DeepSeek Official' }],
+        modelsByProvider: { magpie: ['kimi/k3'], 'deepseek-official': [] },
+      })
+      const ctx = createFakeCtx({ settings, llm })
+      const sync = createSubagentModelSync({ ctx, getMode: () => mode })
+      try {
+        const result = await sync.sync()
+        assert.equal(result.changed, false, mode)
+        assert.equal(settings.state.mutations.length, 0, mode)
+        assertRouteSet(settings.state.allowedModels, [
+          route('magpie', 'kimi/k3'), route('deepseek-official', 'deepseek-chat'),
+        ], mode)
+      } finally {
+        sync.dispose()
+        ctx.dispose()
+      }
+    }
+  })
+
   it('运行中切换模式后下一次同步生效', async () => {
     const { createSubagentModelSync } = await loadModule()
     const settings = createSettingsDouble({ allowedModels: [route('magpie', 'kimi/k3')] })
@@ -564,7 +628,7 @@ describe('createSubagentModelSync 契约', () => {
     try {
       llm.state.modelsByProvider.set('magpie', ['kimi/k3', 'kimi/k3.1-pro'])
       ctx.emit('settings/document-updated', 'llm-pi-ai', 1)
-      await new Promise(resolve => setTimeout(resolve, 20))
+      await new Promise(resolve => setTimeout(resolve, 90))
       assert.equal(settings.state.mutations.length, 0)
 
       mode = 'mirror'
@@ -575,7 +639,7 @@ describe('createSubagentModelSync 契约', () => {
       mode = 'off'
       llm.state.modelsByProvider.set('magpie', ['kimi/k3'])
       ctx.emit('settings/document-updated', 'llm-pi-ai', 3)
-      await new Promise(resolve => setTimeout(resolve, 20))
+      await new Promise(resolve => setTimeout(resolve, 90))
       assert.equal(settings.state.mutations.length, 1)
     } finally {
       sync.dispose()
@@ -595,7 +659,112 @@ describe('createSubagentModelSync 契约', () => {
     sync.dispose()
     llm.state.modelsByProvider.set('magpie', ['kimi/k3.1-pro'])
     ctx.emit('settings/document-updated', 'llm-pi-ai', 1)
-    await new Promise(resolve => setTimeout(resolve, 20))
+    await new Promise(resolve => setTimeout(resolve, 90))
+    assert.equal(settings.state.mutations.length, 0)
+    ctx.dispose()
+  })
+
+  it('在宿主 HMR ALS 事务内创建同步器并派发事件，写回不触发嵌套事务错误', async () => {
+    const { createSubagentModelSync } = await loadModule()
+    const hmr = new AsyncLocalStorage()
+    const settings = createSettingsDouble({ allowedModels: [route('magpie', 'retired/model')] })
+    const originalMutate = settings.mutate.bind(settings)
+    settings.mutate = async (...args) => {
+      // 复刻宿主 hmr.runExclusive 的嵌套事务守卫。
+      if (hmr.getStore() === true) throw new Error('HMR transactions cannot be nested')
+      return originalMutate(...args)
+    }
+    const llm = createLlmDouble({
+      providers: [{ id: 'magpie', name: 'Magpie' }],
+      modelsByProvider: { magpie: ['kimi/k3'] },
+    })
+    const ctx = createFakeCtx({ settings, llm })
+    const warnings = []
+    let sync
+    hmr.run(true, () => {
+      sync = createSubagentModelSync({
+        ctx,
+        getMode: () => 'mirror',
+        warn: line => warnings.push(line),
+      })
+      ctx.emit('settings/document-updated', 'llm-pi-ai', 1)
+    })
+    try {
+      await waitFor(() => settings.state.allowedModels.some(item => item.model === 'kimi/k3'))
+      assert.equal(warnings.length, 0)
+      assertRouteSet(settings.state.allowedModels, [route('magpie', 'kimi/k3')])
+    } finally {
+      sync.dispose()
+      ctx.dispose()
+    }
+  })
+
+  it('prune-only 清完所有已下线路由时返回 empty-desired 且不调用 mutate；current 与 desired 均空时正常跳过', async () => {
+    const { createSubagentModelSync } = await loadModule()
+    const settings = createSettingsDouble({ allowedModels: [route('magpie', 'offline/model')] })
+    const llm = createLlmDouble({
+      providers: [{ id: 'magpie', name: 'Magpie' }],
+      modelsByProvider: { magpie: ['kimi/k3'] },
+    })
+    const ctx = createFakeCtx({ settings, llm })
+    const warnings = []
+    const sync = createSubagentModelSync({ ctx, getMode: () => 'prune-only', warn: line => warnings.push(line) })
+    try {
+      const result = await sync.sync()
+      assert.equal(result.ok, false)
+      assert.equal(result.reason, 'empty-desired')
+      assert.equal(settings.state.mutations.length, 0)
+      assertRouteSet(settings.state.allowedModels, [route('magpie', 'offline/model')])
+      assert.ok(warnings.some(line => line.includes('empty allowedModels')))
+
+      settings.state.allowedModels = []
+      warnings.length = 0
+      const emptyResult = await sync.sync()
+      assert.deepEqual(emptyResult, { ok: true, changed: false, mode: 'prune-only' })
+      assert.equal(settings.state.mutations.length, 0)
+      assert.equal(warnings.length, 0)
+    } finally {
+      sync.dispose()
+      ctx.dispose()
+    }
+  })
+
+  it('空目录 provider 的既有非法空 model 路由不被保留', async () => {
+    const { createSubagentModelSync } = await loadModule()
+    const settings = createSettingsDouble({
+      allowedModels: [route('magpie', 'retired/model'), { provider: 'deepseek-official', model: '' }],
+    })
+    const llm = createLlmDouble({
+      providers: [{ id: 'magpie', name: 'Magpie' }, { id: 'deepseek-official', name: 'DeepSeek Official' }],
+      modelsByProvider: { magpie: ['kimi/k3'], 'deepseek-official': [] },
+    })
+    const ctx = createFakeCtx({ settings, llm })
+    const sync = createSubagentModelSync({ ctx, getMode: () => 'mirror' })
+    try {
+      const result = await sync.sync()
+      assert.equal(result.changed, true)
+      assert.equal(settings.state.mutations.length, 1)
+      assertRouteSet(settings.state.allowedModels, [route('magpie', 'kimi/k3')])
+      assert.ok(settings.state.allowedModels.every(item => item.model.length > 0))
+    } finally {
+      sync.dispose()
+      ctx.dispose()
+    }
+  })
+
+  it('dispose 后模块级 tick 不再执行该实例回调', async () => {
+    const { createSubagentModelSync } = await loadModule()
+    const settings = createSettingsDouble({ allowedModels: [route('magpie', 'kimi/k3')] })
+    const llm = createLlmDouble({
+      providers: [{ id: 'magpie', name: 'Magpie' }],
+      modelsByProvider: { magpie: ['kimi/k3'] },
+    })
+    const ctx = createFakeCtx({ settings, llm })
+    const sync = createSubagentModelSync({ ctx, getMode: () => 'mirror' })
+    sync.dispose()
+    llm.state.modelsByProvider.set('magpie', ['kimi/k3', 'kimi/k3.1-pro'])
+    sync.schedule()
+    await new Promise(resolve => setTimeout(resolve, 120))
     assert.equal(settings.state.mutations.length, 0)
     ctx.dispose()
   })

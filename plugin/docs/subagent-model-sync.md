@@ -12,7 +12,7 @@ DSH 的 Host 平面设置 `subagent-model-selection-settings` 中，`allowedMode
 
 | 模式 | 行为 |
 |---|---|
-| `off`（默认） | 不读目录、不写回，保持手工白名单；未知值、读取异常、空目录也一律按 `off` 处理 |
+| `off`（默认） | 不读目录、不写回，保持手工白名单；未知值、读取异常一律按 `off` 处理（空目录护栏见下文） |
 | `mirror` | 全量镜像 `llm.listProviders()` × `llm.listModels(provider)` 的精确路由 |
 | `prune-only` | 只从现有 `allowedModels` 删除已不在目录中的路由，不新增 |
 
@@ -28,7 +28,7 @@ DSH 的 Host 平面设置 `subagent-model-selection-settings` 中，`allowedMode
 ## 安全护栏
 
 - **fail-safe 默认 off**：`undefined` / `null` / `''` / 任何无法识别的模式值（如 `disable`、`no`、拼写错误）与 `getMode()` 读取异常一律返回 `off`，绝不 fail-open。
-- **空目录保护**：整体目录为空、任一 provider 的 `listModels()` 返回 `[]` 或读取抛错时跳过本次写回，绝不把 `allowedModels` 写空或丢掉某 provider 的路由（否则宿主 `enabled=true` 时会报 `INVALID_MODEL_SELECTION_SETTINGS`，手工白名单丢失）。
+- **空目录保护**：整体目录为空、`listModels()` 抛错或候选路由为空时跳过本次写回，绝不把 `allowedModels` 写空（否则宿主 `enabled=true` 时会报 `INVALID_MODEL_SELECTION_SETTINGS`，手工白名单丢失）。宿主会注册尚无模型的 provider（如 `deepseek-official`）：该 provider 从实时目录中跳过，且如果现有 `allowedModels` 已含其路由，会原样保留，绝不因空目录撤销既有授权。
 - **自触发循环**：`mutate` 会触发 `settings/document-updated(ns, revision)`；同步器比较 desired 与 current 的路由集合，**相等即跳过写回**，循环随即终止。
 - **revision 冲突**：收到 `SETTINGS_CONFLICT` 时重读最新 `revision` 与当前白名单，最多重试 4 次；仍冲突只告警，不向事件发射器抛异常，后续事件会重新对齐。
 
