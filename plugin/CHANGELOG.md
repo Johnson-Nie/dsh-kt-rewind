@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2 — 2026-12-28
+
+- **子 agent 模型白名单同步器真机修复（`subagentModelSync`）**：① 修复宿主 HMR 事务嵌套写回失败——事件回调里 `setImmediate` 会继承宿主的 `AsyncLocalStorage` 事务上下文，使 `settings.mutate()` 报 `HMR transactions cannot be nested`；改为模块加载期创建一次 50ms `unref` 定时器与干净 tick 通道派发写回，事件回调只置 `dirty` 标记，实例创建/释放只增删回调。② 修复空 provider 护栏与行为口径——宿主会注册尚无模型的 provider（如 `deepseek-official`），此前 `mirror` 与 `prune-only` 读到其空目录即跳过写回、导致其余 provider 无法同步；现仅跳过该 provider 的空目录（整体目录为空或读取抛错仍 fail-safe 不写回），且现有 `allowedModels` 中属于空目录 provider 的合法路由原样保留，绝不因空目录撤销既有授权；`desired` 为空时只告警并拒绝写空。同步修订 `docs/subagent-model-sync.md`，并在 `test/subagent-model-sync.test.mjs` 补 ALS 事务内创建、空 provider 非法路由、prune-only 空 desired、dispose 生命周期等回归测试。
+
 ## 0.4.1 — 2026-12-28
 
 - **修复自定义压缩阈值下的 `minSummaryTokens` 冲突**：`buildThresholdAdjustedConfig`（`lib/compaction-engine.mjs`）在压低摘要 `maxTokens` 到 ≤8192 时，按宿主 `resolveMinSummaryTokens` 口径把顶层与 `modelPolicies` 的 `minSummaryTokens` 同步收敛到 `≤` 调整后的 `maxTokens`，避免 `resolveCompactSpec` 因 `summaryTokens >= minSummaryTokens` 抛错；补对应回归测试。

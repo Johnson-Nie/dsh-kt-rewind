@@ -38,6 +38,18 @@ const SYNC_EVENTS = Object.freeze([
   'ready',
 ])
 
+// 宿主 HMR 的 runExclusive 用 AsyncLocalStorage 标记事务；settings/document-updated
+// 等事件在该事务内派发，从事件回调里 setTimeout/setImmediate 会继承事务上下文，
+// 导致 settings.mutate() 报 "HMR transactions cannot be nested"。
+// 模块加载（含 HMR partialReload 重新 import）发生在 runExclusive 之外，
+// 此时创建一次的 unref 定时器不继承事务上下文；用模块级干净 tick 通道
+// 把实际写回切出事件的事务上下文，且同步器创建/释放只增删回调。
+const tickCallbacks = new Set()
+const tickTimer = setInterval(() => {
+  for (const callback of tickCallbacks) callback()
+}, 50)
+tickTimer.unref?.()
+
 /**
  * 归一化同步模式（fail-safe）：只有明确启用值才启用，其余一律 off。
  * 启用字面量：true / "mirror" / "full" / "all" / "on" / "true"；
@@ -98,11 +110,13 @@ function sameRouteSet(left, right) {
 }
 
 /**
- * 从实时 llm 服务读取完整目录；空目录、空 provider 或读取失败一律抛错，
- * 避免把 allowedModels 写空、丢掉某个 provider 的路由或触发宿主
+ * 从实时 llm 服务读取完整目录；整体空目录或读取失败一律抛错，
+ * 避免把 allowedModels 写空或触发宿主
  * INVALID_MODEL_SELECTION_SETTINGS（enabled=true 时必须至少一条路由）。
+ * 宿主会注册尚无模型的 provider（如 deepseek-official）：此类 provider 从目录中跳过，
+ * 但以 emptyProviders 返回，供写回时保留其既有授权路由，不因空目录撤销授权。
  * @param {any} llm - 宿主 llm 服务。
- * @returns {Promise<{routes: {provider: string, model: string}[], keys: Set<string>}>} 目录路由与键集合。
+ * @returns {Promise<{routes: {provider: string, model: string}[], keys: Set<string>, emptyProviders: Set<string>}>} 目录路由、键集合与空目录 provider。
  */
 async function readLiveCatalog(llm) {
   const providers = llm.listProviders?.()
@@ -111,14 +125,15 @@ async function readLiveCatalog(llm) {
   }
   /** @type {{provider: string, model: string}[]} */
   const collected = []
+  const emptyProviders = new Set()
   for (const provider of providers) {
     const providerId = provider?.id
     if (typeof providerId !== 'string' || providerId.length === 0) {
       throw new Error('llm.listProviders() returned a provider without id')
     }
     const models = await llm.listModels(providerId)
-    if (!Array.isArray(models) || models.length === 0) {
-      throw new Error(`llm.listModels(${providerId}) returned no models`)
+    if (!Array.isArray(models)) {
+      throw new Error(`llm.listModels(${providerId}) did not return an array`)
     }
     /** @type {{provider: string, model: string}[]} */
     const valid = []
@@ -129,13 +144,14 @@ async function readLiveCatalog(llm) {
       valid.push({ provider: providerId, model: modelId })
     }
     if (valid.length === 0) {
-      throw new Error(`llm.listModels(${providerId}) returned no valid models`)
+      emptyProviders.add(providerId)
+      continue
     }
     collected.push(...valid)
   }
   const routes = canonicalRoutes(collected)
   if (routes.length === 0) throw new Error('live LLM catalog is empty')
-  return { routes, keys: new Set(routes.map(routeKey)) }
+  return { routes, keys: new Set(routes.map(routeKey)), emptyProviders }
 }
 
 /**
@@ -162,9 +178,8 @@ export function createSubagentModelSync(options) {
   const ns = SUBAGENT_MODEL_SETTINGS_NS
 
   let disposed = false
-  let timer = null
+  let dirty = false
   let inFlight = false
-  let rerun = false
   /** @type {Array<() => void>} */
   const offs = []
 
@@ -208,15 +223,25 @@ export function createSubagentModelSync(options) {
       const descriptor = settings.describe()?.find?.(/** @type {any} */ (row) => row?.ns === ns)
       if (!descriptor) return { ok: false, changed: false, mode, reason: 'no-descriptor' }
       const currentRaw = descriptor.value?.allowedModels
+      const isValidRoute = (/** @type {any} */ row) => row
+        && typeof row.provider === 'string' && row.provider.length > 0
+        && typeof row.model === 'string' && row.model.length > 0
       const current = Array.isArray(currentRaw)
-        ? currentRaw.filter((/** @type {any} */ row) => row && typeof row.provider === 'string' && typeof row.model === 'string')
+        ? currentRaw.filter(isValidRoute)
         : []
+      // 宿主可能注册尚无模型的 provider（如 deepseek-official）：跳过其空目录，
+      // 但保留现有授权中属于该 provider 的路由，绝不因空目录撤销既有授权。
+      const preserveEmpty = (/** @type {any} */ row) => catalog.emptyProviders.has(row.provider)
       const desired = mode === 'prune-only'
-        ? current.filter((/** @type {any} */ row) => catalog.keys.has(routeKey(row)))
-        : catalog.routes
+        ? current.filter((/** @type {any} */ row) => catalog.keys.has(routeKey(row)) || preserveEmpty(row))
+        : canonicalRoutes([...catalog.routes, ...current.filter(preserveEmpty)])
 
       // desired 与 current 相等时跳过写回：打断 mutate → settings/document-updated 自触发循环。
       if (sameRouteSet(desired, current)) return { ok: true, changed: false, mode }
+      if (desired.length === 0) {
+        warn(`subagent-model-sync: refusing to write an empty allowedModels for "${ns}"`)
+        return { ok: false, changed: false, mode, reason: 'empty-desired' }
+      }
 
       try {
         await settings.mutate(ns, [{ op: 'set', path: ['allowedModels'], value: desired }], descriptor.revision)
@@ -236,21 +261,20 @@ export function createSubagentModelSync(options) {
     return { ok: false, changed: false, mode, reason: 'conflict' }
   }
 
-  /** 合并同一 tick 内的多次事件，避免重复读取目录与并发写回。 */
+  /** 事件回调只置脏标记，实际同步由模块级干净 tick 执行。 */
   function schedule() {
-    if (disposed || timer !== null) return
-    if (inFlight) {
-      rerun = true
-      return
-    }
-    timer = setImmediate(() => {
-      timer = null
-      void runScheduled()
-    })
+    if (disposed) return
+    dirty = true
+  }
+
+  function runDirty() {
+    if (disposed || !dirty || inFlight) return
+    void runScheduled()
   }
 
   async function runScheduled() {
     if (disposed) return
+    dirty = false
     inFlight = true
     try {
       await sync()
@@ -258,26 +282,21 @@ export function createSubagentModelSync(options) {
       warn(`subagent-model-sync: unexpected sync failure: ${String(error)}`)
     } finally {
       inFlight = false
-      if (rerun && !disposed) {
-        rerun = false
-        schedule()
-      }
+      if (dirty && !disposed) void runScheduled()
     }
   }
 
   for (const event of SYNC_EVENTS) {
     offs.push(ctx.on(event, () => schedule()))
   }
-  // 宿主未发 ready 或测试直挂时，下一 tick 做一次初始对齐（off 模式下无副作用）。
+  tickCallbacks.add(runDirty)
+  // 下一 tick 做一次初始对齐（off 模式下无副作用）。
   schedule()
 
   function dispose() {
     if (disposed) return
     disposed = true
-    if (timer !== null) {
-      clearImmediate(timer)
-      timer = null
-    }
+    tickCallbacks.delete(runDirty)
     for (const off of offs.splice(0)) {
       try { off() } catch (error) {
         warn(`subagent-model-sync: listener dispose failed: ${String(error)}`)
