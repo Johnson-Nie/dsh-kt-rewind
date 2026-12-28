@@ -9,7 +9,7 @@ import path from 'node:path'
 import YAML, { parseDocument } from 'yaml'
 import { createContextGuard, parsePatchServerNames, resolveProfileName, LOAD_MCP_TOOL_NAME } from '../lib/context-guard.mjs'
 import { mountPlugin } from './helpers/ctx-harness.mjs'
-import { readFigmaStatus, writeFigmaPatch } from '/Users/cpuser/.dsh/profiles/desktop/node_modules/dsh-figma-mcp/lib/patch.js'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 
 const FIGMA_MARK_START = '# --- figma-mcp managed (auto-generated; do not edit) ---'
 const FIGMA_MARK_END = '# --- end figma-mcp managed ---'
@@ -378,6 +378,82 @@ const withTempDshHome = async (root, fn) => {
     if (prev === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prev
   }
+}
+
+// 与官方 dsh-figma-mcp/lib/patch.js 的 home patch 读写语义保持一致；
+// 测试内自持一份，避免依赖本机 ~/.dsh/profiles/desktop 下安装的外部插件。
+const figmaPatchFile = () => path.join(process.env.DSH_HOME?.trim() || path.join(os.homedir(), '.dsh'), 'cordis.patch.yml')
+
+const readFigmaStatus = () => {
+  const file = figmaPatchFile()
+  const text = existsSync(file) ? readFileSync(file, 'utf8') : ''
+  const lines = text.split('\n')
+  const openIdx = lines.findIndex(line => line.includes(FIGMA_MARK_START))
+  if (openIdx === -1) return { connected: false }
+  const closeIdx = lines.findIndex((line, index) => index > openIdx && line.includes(FIGMA_MARK_END))
+  if (closeIdx === -1) return { connected: false }
+  const block = lines.slice(openIdx + 1, closeIdx).join('\n')
+  const token = block.match(/Authorization:\s*Bearer\s+(\S+)/u)?.[1]
+  const expiresAt = block.match(/^#\s*figma-token-expires:\s*(\S+)\s*$/mu)?.[1]
+  const refreshB64 = block.match(/^#\s*figma-refresh-b64:\s*(\S+)\s*$/mu)?.[1]
+  let refresh
+  if (refreshB64) {
+    try {
+      const json = JSON.parse(Buffer.from(refreshB64, 'base64').toString('utf8'))
+      if (
+        typeof json === 'object' &&
+        json !== null &&
+        typeof json.client_id === 'string' &&
+        typeof json.client_secret === 'string' &&
+        typeof json.refresh_token === 'string'
+      ) refresh = json
+    } catch {
+      /* malformed base64 / json */
+    }
+  }
+  return {
+    connected: token !== undefined,
+    ...(token !== undefined ? { token } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(refresh !== undefined ? { refresh } : {}),
+  }
+}
+
+const writeFigmaPatch = (config, expiresAt, refresh) => {
+  const file = figmaPatchFile()
+  const text = existsSync(file) ? readFileSync(file, 'utf8') : '# dsh home patch layer\n'
+  const lines = text.split('\n')
+  const openIdx = lines.findIndex(line => line.includes(FIGMA_MARK_START))
+  const closeIdx = openIdx === -1 ? -1 : lines.findIndex((line, index) => index > openIdx && line.includes(FIGMA_MARK_END))
+  const inner = [
+    `# figma-token-expires: ${expiresAt}`,
+    ...(refresh !== undefined ? [`# figma-refresh-b64: ${Buffer.from(JSON.stringify(refresh), 'utf8').toString('base64')}`] : []),
+    '- insert:',
+    '    - id: mcp-figma',
+    "      name: '@deepseek-ai/dsh-mcp-client'",
+    '      config:',
+    `        serverName: ${config.serverName}`,
+    `        transport: ${config.transport}`,
+    `        url: ${config.url}`,
+    '        headers:',
+    `          Authorization: ${config.headers.Authorization}`,
+    `        toolCallTimeoutMs: ${String(config.toolCallTimeoutMs)}`,
+    '        reconnect:',
+    `          enabled: ${String(config.reconnect.enabled)}`,
+    `          initialDelayMs: ${String(config.reconnect.initialDelayMs)}`,
+    `          maxDelayMs: ${String(config.reconnect.maxDelayMs)}`,
+    `          maxAttempts: ${String(config.reconnect.maxAttempts)}`,
+    '',
+  ].join('\n')
+  const framed = `${FIGMA_MARK_START}\n${inner}${FIGMA_MARK_END}\n`
+  const next = openIdx === -1
+    ? text.replace(/\s*$/u, '') + (text.trim() === '' ? '' : '\n') + '\n' + framed
+    : (closeIdx === -1
+      ? [...lines.slice(0, openIdx), ...framed.split('\n'), ...lines.slice(openIdx + 1)].join('\n')
+      : [...lines.slice(0, openIdx), ...framed.split('\n'), ...lines.slice(closeIdx + 1)].join('\n'))
+  const tmp = path.join(path.dirname(file), `.cordis.patch.yml.${process.pid}.tmp`)
+  writeFileSync(tmp, next)
+  renameSync(tmp, file)
 }
 
 describe('Context Guard 首启收编与 defaultMode / modeExplicit', () => {
