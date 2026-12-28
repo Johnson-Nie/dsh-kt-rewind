@@ -45,6 +45,7 @@ describe('Config schema（最小 settings）', () => {
     assert.equal(value.handoffDialogPrebuild.get(), false)
     assert.equal(value.squadModeEnabled.get(), true)
     assert.equal(value.directorRecoveryEnabled.get(), true)
+    assert.equal(value.subagentModelSync.get(), 'off')
     assert.equal(value.tidyArchiveAfterDays.get(), 30)
     assert.equal(value.tidyDeleteAfterDays.get(), 30)
     assert.equal(value.tidyTrashRetentionDays.get(), 7)
@@ -95,6 +96,11 @@ describe('Config schema（最小 settings）', () => {
     assert.throws(() => resolveConfig({ squadModeEnabled: 'yes' }), /squadModeEnabled/u)
     assert.equal(resolveConfig({ directorRecoveryEnabled: false }).directorRecoveryEnabled, false)
     assert.throws(() => resolveConfig({ directorRecoveryEnabled: 'yes' }), /directorRecoveryEnabled/u)
+    assert.equal(resolveConfig({ subagentModelSync: 'mirror' }).subagentModelSync, 'mirror')
+    assert.equal(resolveConfig({ subagentModelSync: 'prune-only' }).subagentModelSync, 'prune-only')
+    assert.equal(resolveConfig({ subagentModelSync: 'off' }).subagentModelSync, 'off')
+    assert.throws(() => resolveConfig({ subagentModelSync: 'auto' }), /subagentModelSync/u)
+    assert.throws(() => validateKtRewindSettings({ ...plain(ktRewindSettingsSchema({})), subagentModelSync: 'auto' }), /subagentModelSync/u)
   })
 
   it('工具裁剪与压缩预算配置：默认值、volatile 解包与范围校验', () => {

@@ -19,7 +19,7 @@ DeepSeek Harness（DSH）的纯插件对话上下文工具，一个包、一套�
 - **上下文守护（Context Guard）**：把全局 MCP 收编为按对话按需挂载，支持 `auto`（触发后自动加载）/ `keep`（始终全局）/ `ask`（达到 `minTools` 门槛时在界面询问）三态；触发词按词边界匹配；状态条提供「关闭」按钮（不卸载工具；关闭状态按 sessionId + `serverName:status` 存 `localStorage` 的 `kt-rewind:cg-dismissed:<sessionId>`）。
 - **兼容自检**：`/kt-rewind selfcheck`。
 
-只针对对话消息：不修改工作区文件、git、宿主代码/宿主配置文件、不做 fork；插件的开关与阈值只通过 DSH Settings 保存到本插件自己的 profile 配置项。
+只针对对话消息：不修改工作区文件、git、宿主代码、不做 fork；插件的开关与阈值只通过 DSH Settings 保存到本插件自己的 profile 配置项。唯一例外：用户主动把 `subagentModelSync` 设为 `mirror` 或 `prune-only`（默认 `off`）后，同步器会经宿主 `settings.mutate` 写 `subagent-model-selection-settings.allowedModels`（持久化到 profile patch，放宽子 agent 可用模型；关闭/卸载不自动恢复原手工白名单，详见 `docs/subagent-model-sync.md`）。
 
 ## 安装（生产）
 
@@ -101,7 +101,7 @@ DSH 原生 `dsh-compaction-basic` 已有固定提示词的交接摘要压缩；�
   - 去重只在对应受保护节内判断：模型把点名内容写进普通章节不算已保留，引擎仍会补进 `User-Pinned Must-Keep Items`；模型漏写部分条目也只补缺失项。
 - **新增工程状态章节**：`## Workspace & Runtime State`（当前目录、分支、改动/未跟踪文件、运行服务/端口、环境约束；密钥只写名称/位置不抄值）与 `## Task Checklist, Verification & Next Step`（`[done]/[in progress]/[pending]` 清单、验证结果、当前工作与下一步）。
 - **触发压缩的上下文占比（%）**：同一区块的数字输入框（`compactThresholdPercent`，默认空/0）。填 `1–99` 即由插件控制原生压缩的触发点，**用户自己填**（例如 40、50、67、10）；留空或 0 = 使用宿主原生阈值。
-  - 实际触发阈值按宿主公式 `floor(min(窗口 × p%, 窗口 − 输出预留 − 12288))` 计算：插件把该引擎的 `headroomTokens` 调成安全余量 `12288`（比宿主默认 65536 小，不把阈值过早压低），同时把摘要输出上限 `maxTokens` 压到 `min(原值, 8192)`，给摘要调用留出「输出 ≤8192 + 指南/指令约 4096」的空间，避免调高百分比后摘要请求自己撑爆窗口。若填的值高于 `(窗口 − 输出预留 − 12288) / 窗口` 的安全上限，会先顶到上限（例如 128k 窗口、主请求预留 8k 时最高约 84%）。
+  - 实际触发阈值按宿主公式 `floor(min(窗口 × p%, 窗口 − 输出预留 − 12288))` 计算：插件把该引擎的 `headroomTokens` 调成安全余量 `12288`（比宿主默认 65536 小，不把阈值过早压低），同时把摘要输出上限 `maxTokens` 压到 `min(原值, 8192)`、`minSummaryTokens` 按宿主口径同步收敛到 `≤ 调整后 maxTokens`，给摘要调用留出「输出 ≤8192 + 指南/指令约 4096」的空间，避免调高百分比后摘要请求自己撑爆窗口或与宿主校验冲突。若填的值高于 `(窗口 − 输出预留 − 12288) / 窗口` 的安全上限，会先顶到上限（例如 128k 窗口、主请求预留 8k 时最高约 84%）。
   - 同时把保留尾部的比例降到 `min(原保留比例, p% / 2)`（例如填 10% → 保留最近约 5%），保证「保留 < 阈值」；所以填很小（如 10%）会压缩得很频繁。
   - 该设置**独立生效**，不要求打开上方「替代原生压缩」开关；打开时两者叠加（早触发 + 指南摘要）。修改保存后立即生效，无需重启。
 
@@ -160,7 +160,7 @@ DSH 原生 `dsh-compaction-basic` 已有固定提示词的交接摘要压缩；�
 
 ## 配置（插件 Config）
 
-`enabled`、`confirmVia`（auto/userQuestions/approval）、`maxArchives`、`maxArchiveBytes`、`dataDir`、`handoffEnabled`、`handoffMaxBytes`（默认 16KB）、`handoffAutoOpen`、`handoffPrebuild`（默认 false，回合结束后台预写交接底稿）、`handoffDialogPrebuild`（默认 false，设置页可勾选：打开交接弹窗时预写底稿）、`goCliPath`、`squadModeEnabled`（默认 true：注入 squad 小队模式预设与队长执行门禁）、`directorRecoveryEnabled`（默认 true：导演模式现场恢复卡）、`compactReplaceNative`（默认 false）、`compactThresholdPercent`（默认 0 = 宿主原生；1–99 自填百分比），以及整理策略的首次默认值 `tidyArchiveAfterDays` / `tidyDeleteAfterDays` / `tidyTrashRetentionDays` / `tidyAutoArchive` / `tidyAutoDelete` / `tidyCheckIntervalMinutes`。
+`enabled`、`confirmVia`（auto/userQuestions/approval）、`maxArchives`、`maxArchiveBytes`、`dataDir`、`handoffEnabled`、`handoffMaxBytes`（默认 16KB）、`handoffAutoOpen`、`handoffPrebuild`（默认 false，回合结束后台预写交接底稿）、`handoffDialogPrebuild`（默认 false，设置页可勾选：打开交接弹窗时预写底稿）、`goCliPath`、`squadModeEnabled`（默认 true：注入 squad 小队模式预设与队长执行门禁）、`directorRecoveryEnabled`（默认 true：导演模式现场恢复卡）、`subagentModelSync`（默认 `off`；设为 `mirror` 全量镜像实时模型目录、`prune-only` 仅清理已下线路由，经宿主 `settings.mutate` 写 `subagent-model-selection-settings.allowedModels` 并持久化到 profile patch，开启即放宽子 agent 可用模型，详见 `docs/subagent-model-sync.md`）、`compactReplaceNative`（默认 false）、`compactThresholdPercent`（默认 0 = 宿主原生；1–99 自填百分比），以及整理策略的首次默认值 `tidyArchiveAfterDays` / `tidyDeleteAfterDays` / `tidyTrashRetentionDays` / `tidyAutoArchive` / `tidyAutoDelete` / `tidyCheckIntervalMinutes`。
 
 > 整理策略首次从上述配置取默认，之后以 `<dataDir>/tidy/state.json`（设置页保存）为准；交接两个开关实时读取配置。
 

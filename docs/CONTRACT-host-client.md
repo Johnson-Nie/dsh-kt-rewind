@@ -135,4 +135,4 @@
   - `compactSettingsSet` 同时支持可选布尔字段 `handoffEnabled`、`handoffAutoOpen`（经 `settings.update('kt-rewind', …)` 持久化并立即回显），返回完整设置载荷；失败返回 `{ ok: false, error }`，客户端保留原开关状态并提示。
 - 原生压缩接管：包装各 `BasicCompactionEngine.summarize(input, agent, signal)`；开关打开时走指南摘要（prefix 保持 `input.messages` + `tools` + `toolHistory`，末尾追加指南 user 消息），失败/不可用回退原生 `summarize`；关闭或卸载时还原。
 
-- 触发阈值：配置字段 `compactThresholdPercent`（0–99 整数，0=原生；1–99 时引擎 `config` getter 返回 `thresholdRatio=p/100, headroomTokens=12288, maxTokens=min(orig,8192), retainRatio=min(orig,p/200)`、去 `retainTokens`，`modelPolicies` 同步）。同一 `tidyCall` op `compactSettingsSet` 可带 `thresholdPercent`（也可与 `replaceNative` 同次）；`compactSettingsGet` 返回 `thresholdPercent`。
+- 触发阈值：配置字段 `compactThresholdPercent`（0–99 整数，0=原生；1–99 时引擎 `config` getter 返回 `thresholdRatio=p/100, headroomTokens=12288, maxTokens=min(orig,8192), minSummaryTokens=min(orig,调整后maxTokens), retainRatio=min(orig,p/200)`、去 `retainTokens`，`modelPolicies` 同步）。同一 `tidyCall` op `compactSettingsSet` 可带 `thresholdPercent`（也可与 `replaceNative` 同次）；`compactSettingsGet` 返回 `thresholdPercent`。

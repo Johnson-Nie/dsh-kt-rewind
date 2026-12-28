@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 — 2026-12-28
+
+- **修复自定义压缩阈值下的 `minSummaryTokens` 冲突**：`buildThresholdAdjustedConfig`（`lib/compaction-engine.mjs`）在压低摘要 `maxTokens` 到 ≤8192 时，按宿主 `resolveMinSummaryTokens` 口径把顶层与 `modelPolicies` 的 `minSummaryTokens` 同步收敛到 `≤` 调整后的 `maxTokens`，避免 `resolveCompactSpec` 因 `summaryTokens >= minSummaryTokens` 抛错；补对应回归测试。
+
+- **可选子 agent 模型白名单实时同步（`subagentModelSync`，默认 `off`）**：新增 Host 侧同步器 `lib/subagent-model-sync.mjs`，挂载在 `index.mjs` 的 `apply()`；用户在设置页显式设为 `mirror`（全量镜像实时 `llm.listProviders()` × `llm.listModels()`）或 `prune-only`（只清理已下线路由）后，经宿主 `settings.mutate` 写 `subagent-model-selection-settings.allowedModels`，实时生效并持久化到 profile patch（关闭/卸载不自动恢复原手工白名单）。默认 `off`、未知值/读取异常/空目录均 fail-safe 不写回；处理 `settings/document-updated` 自触发循环与 `SETTINGS_CONFLICT` revision 重试。同步修订 `AGENTS.md`、`README.md`、`README-en.md`、`SECURITY.md`、`PRIVACY.md`、`package.json` 中「不改宿主配置」的表述并补配置清单与 `docs/subagent-model-sync.md`；测试 `test/subagent-model-sync.test.mjs`、`test/settings-schema.test.mjs`。
+
 - **DSH 0.4.0-rc.1 适配**：扩展 `engines.dsh` 与 peerDependencies / `dshWorkshop.compatibility` 到 `0.4.0-rc.1`（兼容区间 `>=0.3.0-0 <0.5.0-0`）；squad 预设移除 0.4.0 已删除的 `workflow-ptc` / `tool-workflow` 与 `workflowEngine` isolation，队长人设改为引导用 `subagent` 并行；集成测试改用 `tools.getRegistration`（`ToolsService.registered()` 在 0.4.0 已移除）；devDependencies 升至 Cordis 4.3.0 / DSH 0.4.0-rc.1 相关包；同步 `docs/compatibility.md`、README 与测试矩阵中的已验证宿主。
 
 ## 0.4.0 — 2026-12-25

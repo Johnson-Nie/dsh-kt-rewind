@@ -4,4 +4,5 @@
 - 文件写入限定在插件 `<dataDir>`；回收站移动/恢复前校验路径位于会话根内、拒绝符号链接、修复冲突；归档 id/路径净化防穿越。
 - 回退/删除/撤回只在会话空闲时执行；删除/整理展示影响数量与字节并走确认；受保护/置顶/使用中的会话不删除。
 - 交接正文做常见密钥/口令脱敏与 16KB 字节截断；来源会话只读；子代理/侧边会话不提供交接。
+- 宿主配置唯一例外：`subagentModelSync` 默认 `off`；仅用户主动设为 `mirror` / `prune-only` 后，Host 侧同步器经宿主 `settings.mutate` 写 `subagent-model-selection-settings.allowedModels`（放宽子 agent 可用模型并持久化到 profile patch）；关闭/卸载不自动恢复原手工白名单，空目录或读取异常时跳过写回。详见 `docs/subagent-model-sync.md`。
 - 发现问题请私下告知维护者，并在报告前移除令牌、密钥与真实对话内容。
