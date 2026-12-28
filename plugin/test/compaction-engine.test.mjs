@@ -388,6 +388,36 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
     assert.equal(t32 + O8 <= W32, true)
   })
 
+  it('压低 maxTokens 时同步收敛 minSummaryTokens，满足宿主 resolveCompactSpec 校验（67% + 1M 窗口）', () => {
+    // 宿主 ResolvedConfig 口径：未显式配置 minSummaryTokens 时解析为 min(16384, maxTokens)
+    const hostConfig = {
+      thresholdRatio: 0.9,
+      headroomTokens: 65536,
+      retainRatio: 0.16,
+      maxTokens: 65536,
+      minSummaryTokens: 16384,
+      summarizationProvider: '',
+      summarizationModel: '',
+      modelPolicies: [
+        { provider: 'magpie/group', model: 'freekimi', maxTokens: 65536, minSummaryTokens: 16384 },
+      ],
+    }
+    const adjusted = buildThresholdAdjustedConfig(hostConfig, 67)
+    // 宿主 resolveTargetPolicy + resolveCompactSpec + fittedOutputCap 的等价计算
+    const checkPolicy = (policy, contextWindow) => {
+      const thresholdTokens = Math.floor(Math.min(contextWindow * policy.thresholdRatio, contextWindow - policy.headroomTokens))
+      const room = contextWindow - thresholdTokens
+      const margin = Math.min(32768, room / 4)
+      const summaryTokens = Math.min(policy.maxTokens, Math.floor(room - margin))
+      assert.ok(summaryTokens >= policy.minSummaryTokens,
+        `summaryTokens (${summaryTokens}) < minSummaryTokens (${policy.minSummaryTokens})`)
+      assert.ok(policy.minSummaryTokens <= policy.maxTokens, 'minSummaryTokens 不得超过 maxTokens')
+      return thresholdTokens
+    }
+    assert.equal(checkPolicy(adjusted, 1000000), 670000, '67% 触发意图仍生效')
+    assert.equal(checkPolicy(adjusted.modelPolicies[0], 1000000), 670000)
+  })
+
   it('effectiveThresholdPercent 只接受 1–99 整数；其余视为不控制（0）', () => {
     assert.equal(effectiveThresholdPercent(40), 40)
     assert.equal(effectiveThresholdPercent(10), 10)

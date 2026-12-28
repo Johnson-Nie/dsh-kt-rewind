@@ -1,7 +1,7 @@
 {
   "name": "dsh-kt-rewind",
-  "description": "KT Rewind: pure-plugin in-place conversation rewind + conversation handoff + old-conversation tidy for DeepSeek Harness — auto checkpoints per user message, official surface replace to remove model-visible history, compressed archive with undo, LLM/right-click handoff to a fresh session, official archive + plugin trash + audit for old sessions, and a compatibility selfcheck. Never touches workspace files, git, config, or forks.",
-  "version": "0.4.0",
+  "description": "KT Rewind: pure-plugin in-place conversation rewind + conversation handoff + old-conversation tidy for DeepSeek Harness — auto checkpoints per user message, official surface replace to remove model-visible history, compressed archive with undo, LLM/right-click handoff to a fresh session, official archive + plugin trash + audit for old sessions, and a compatibility selfcheck. Never touches workspace files, git, or forks; the only host-config write is the opt-in subagentModelSync (default off) updating subagent-model-selection-settings.allowedModels via host settings.mutate, persisted to the profile patch.",
+  "version": "0.4.1",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Johnson-Nie/dsh-kt-rewind.git",
@@ -41,6 +41,7 @@
     "README-en.md",
     "docs/compatibility.md",
     "docs/compaction-guide.md",
+    "docs/subagent-model-sync.md",
     "ARCHITECTURE.md",
     "CHANGELOG.md",
     "SECURITY.md",

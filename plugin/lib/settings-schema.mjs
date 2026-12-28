@@ -1,7 +1,7 @@
 // lib/settings-schema.mjs — 'kt-rewind' 最小配置 schema（单一真源）。
 
 import z from '@deepseek-ai/schemastery'
-import { CONFIRM_CHANNELS, DEFAULTS, LIMITS, SETTINGS_NS } from './constants.mjs'
+import { CONFIRM_CHANNELS, DEFAULTS, LIMITS, SETTINGS_NS, SUBAGENT_MODEL_SYNC_MODES } from './constants.mjs'
 
 const NAMESPACE_PATTERN = /^[a-z][a-z0-9-]*$/
 
@@ -91,6 +91,7 @@ function buildKtRewindSettingsSchema(mark) {
     toolPruneMinPruneTokens: mark(z.number().min(1000).max(50000).step(1).default(DEFAULTS.TOOL_PRUNE_MIN_PRUNE_TOKENS)),
     squadModeEnabled: mark(z.boolean().default(DEFAULTS.SQUAD_MODE_ENABLED)),
     directorRecoveryEnabled: mark(z.boolean().default(DEFAULTS.DIRECTOR_RECOVERY_ENABLED)),
+    subagentModelSync: mark(z.union([...SUBAGENT_MODEL_SYNC_MODES]).default(DEFAULTS.SUBAGENT_MODEL_SYNC)),
   })
 }
 
@@ -142,6 +143,9 @@ export function validateKtRewindSettings(value) {
   if (typeof value.handoffPrebuild !== 'boolean') throw new Error('kt-rewind settings: handoffPrebuild must be a boolean')
   if (typeof value.squadModeEnabled !== 'boolean') throw new Error('kt-rewind settings: squadModeEnabled must be a boolean')
   if (typeof value.directorRecoveryEnabled !== 'boolean') throw new Error('kt-rewind settings: directorRecoveryEnabled must be a boolean')
+  if (!SUBAGENT_MODEL_SYNC_MODES.includes(/** @type {any} */ (value.subagentModelSync))) {
+    throw new Error(`kt-rewind settings: subagentModelSync ${JSON.stringify(value.subagentModelSync)} must be one of ${SUBAGENT_MODEL_SYNC_MODES.join('|')}`)
+  }
   for (const [key, min, max] of [
     ['compactKeepTokens', 2000, 200000],
     ['compactRuleBudgetTokens', 2000, 64000],

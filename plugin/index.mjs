@@ -36,6 +36,7 @@ import {
   PLUGIN_NAME,
   RECALL_TOOL_NAME,
   SETTINGS_NS,
+  SUBAGENT_MODEL_SYNC_MODES,
   REWIND_MARKER_TEXT,
   RETRY_MARKER_TEXT, HIDE_RANGE_RECORD_TYPE } from './lib/constants.mjs'
 import { badConfig, messageOf, registryUnavailable } from './lib/errors.mjs'
@@ -71,6 +72,7 @@ import { createContextGuard } from './lib/context-guard.mjs'
 import { createToolStatusController } from './lib/tool-status.mjs'
 import { createSquadMode } from './lib/squad-mode.mjs'
 import { installDirectorRecovery } from './lib/director-recovery.mjs'
+import { createSubagentModelSync } from './lib/subagent-model-sync.mjs'
 import { checkHostCompatibility, readHostDshVersion } from './lib/compat.mjs'
 
 export const name = PLUGIN_NAME
@@ -171,11 +173,15 @@ export function resolveConfig(config = {}) {
     toolPruneMinPruneTokens: readConfigField(raw.toolPruneMinPruneTokens) ?? DEFAULTS.TOOL_PRUNE_MIN_PRUNE_TOKENS,
     squadModeEnabled: readConfigField(raw.squadModeEnabled) ?? DEFAULTS.SQUAD_MODE_ENABLED,
     directorRecoveryEnabled: readConfigField(raw.directorRecoveryEnabled) ?? DEFAULTS.DIRECTOR_RECOVERY_ENABLED,
+    subagentModelSync: readConfigField(raw.subagentModelSync) ?? DEFAULTS.SUBAGENT_MODEL_SYNC,
   }
   if (resolved.enabled === false) return resolved
   if (typeof resolved.enabled !== 'boolean') throw badConfig('enabled must be a boolean')
   if (!Object.values(CONFIRM_CHANNELS).includes(/** @type {any} */ (resolved.confirmVia))) {
     throw badConfig(`confirmVia ${JSON.stringify(resolved.confirmVia)} must be one of auto|userQuestions|approval`)
+  }
+  if (!SUBAGENT_MODEL_SYNC_MODES.includes(/** @type {any} */ (resolved.subagentModelSync))) {
+    throw badConfig(`subagentModelSync ${JSON.stringify(resolved.subagentModelSync)} must be one of ${SUBAGENT_MODEL_SYNC_MODES.join('|')}`)
   }
   if (!Number.isInteger(resolved.maxArchives) || resolved.maxArchives < LIMITS.MIN_MAX_ARCHIVES || resolved.maxArchives > LIMITS.MAX_MAX_ARCHIVES) {
     throw badConfig(`maxArchives must be an integer in [${LIMITS.MIN_MAX_ARCHIVES}, ${LIMITS.MAX_MAX_ARCHIVES}]`)
@@ -256,6 +262,18 @@ export async function apply(ctx, config = {}) {
     ctx.effect(() => () => directorRecovery.dispose(), 'kt-rewind.director-recovery.dispose')
   } catch (error) {
     warn(`director recovery init failed: ${messageOf(error)}`)
+  }
+  // 子 agent 模型白名单实时同步：跟随 DSH 模型目录写回 Host 平面 volatile allowedModels。
+  // 失败隔离：服务缺失/目录异常仅告警，不影响回退、交接与整理主功能。
+  try {
+    const subagentModelSync = createSubagentModelSync({
+      ctx,
+      getMode: () => getLive().subagentModelSync,
+      warn,
+    })
+    ctx.effect(() => () => subagentModelSync.dispose(), 'kt-rewind.subagent-model-sync.dispose')
+  } catch (error) {
+    warn(`subagent-model-sync init failed: ${messageOf(error)}`)
   }
   const toolStatus = createToolStatusController({ ctx, getContextGuard: () => contextGuard })
   ctx.effect(() => () => toolStatus.dispose(), 'kt-rewind.tool-status.dispose')

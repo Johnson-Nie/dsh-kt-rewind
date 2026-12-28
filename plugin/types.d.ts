@@ -89,6 +89,8 @@ export interface KtRewindConfig {
   toolPruneMinPruneTokens?: number
   squadModeEnabled?: boolean
   directorRecoveryEnabled?: boolean
+  /** 子 agent 模型白名单实时同步模式（默认 off；mirror / prune-only 需显式开启）。 */
+  subagentModelSync?: 'off' | 'mirror' | 'prune-only'
 }
 
 export interface KtRewindHandoffResult {

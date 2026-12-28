@@ -121,11 +121,24 @@ function cappedSummaryMaxTokens(value) {
 }
 
 /**
+ * 取某处配置的摘要输出下限：跟随宿主 resolveMinSummaryTokens 口径，收敛到调整后的 maxTokens 以内。
+ * @param {unknown} value - 原 minSummaryTokens。
+ * @param {number} maxTokens - 调整后的 maxTokens。
+ * @returns {number} 1..maxTokens。
+ */
+function fittedMinSummaryTokens(value, maxTokens) {
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.trunc(n), maxTokens) : maxTokens
+}
+
+/**
  * 按用户填写的百分比构造调整后的压缩引擎配置（仅内存副本，不改宿主冻结的原配置）。
  * - thresholdRatio = percent/100；
  * - headroomTokens = 12288（安全余量）：比宿主默认 65536 小，避免过早把阈值压低，同时给摘要调用留出
  *   输出上限(≤8192) + 指南文本(~4096) 的空间，避免调高百分比后摘要请求自己超出上下文窗口；
- * - maxTokens 上限压到 ≤8192（保留用户更小的显式值），modelPolicies 同样处理；
+ * - maxTokens 上限压到 ≤8192（保留用户更小的显式值），minSummaryTokens 随宿主口径同步收敛到
+ *   ≤ 调整后的 maxTokens，避免 resolveCompactSpec 要求 summaryTokens >= minSummaryTokens 时抛错；
+ *   modelPolicies 同样处理；
  * - 保留尾部比例降到 min(原 retainRatio, ratio/2)，并去掉绝对 retainTokens，保证 retain < threshold（例如 10% → 保留最近 5%）；
  * - modelPolicies 中的阈值/余量/保留/摘要上限逐项同步覆盖，其余字段（summarization 等）原样保留。
  * 实际触发阈值仍由宿主公式 floor(min(W×ratio, W−输出预留−headroomTokens)) 计算，
@@ -139,16 +152,20 @@ export function buildThresholdAdjustedConfig(config, percent) {
   const baseRetain = typeof config?.retainRatio === 'number' ? config.retainRatio : 0.16
   const safeRetain = Math.min(baseRetain, ratio / 2)
   const { retainTokens: _ignoredRetainTokens, ...rest } = config ?? {}
+  const topMaxTokens = cappedSummaryMaxTokens(config?.maxTokens)
+  const topMinSummaryTokens = fittedMinSummaryTokens(config?.minSummaryTokens, topMaxTokens)
   const adjustPolicy = (policy) => {
     if (policy === null || typeof policy !== 'object') return policy
     const policyRetainBase = typeof policy.retainRatio === 'number' ? policy.retainRatio : baseRetain
+    const policyMaxTokens = cappedSummaryMaxTokens(policy.maxTokens ?? config?.maxTokens)
     const { retainTokens: _policyRetainTokens, ...policyRest } = policy
     return {
       ...policyRest,
       thresholdRatio: ratio,
       headroomTokens: SAFE_COMPACTION_HEADROOM_TOKENS,
       retainRatio: Math.min(policyRetainBase, ratio / 2),
-      maxTokens: cappedSummaryMaxTokens(policy.maxTokens ?? config?.maxTokens),
+      maxTokens: policyMaxTokens,
+      minSummaryTokens: fittedMinSummaryTokens(policy.minSummaryTokens ?? config?.minSummaryTokens, policyMaxTokens),
     }
   }
   return {
@@ -156,7 +173,8 @@ export function buildThresholdAdjustedConfig(config, percent) {
     thresholdRatio: ratio,
     headroomTokens: SAFE_COMPACTION_HEADROOM_TOKENS,
     retainRatio: safeRetain,
-    maxTokens: cappedSummaryMaxTokens(config?.maxTokens),
+    maxTokens: topMaxTokens,
+    minSummaryTokens: topMinSummaryTokens,
     ...(Array.isArray(config?.modelPolicies) ? { modelPolicies: config.modelPolicies.map(adjustPolicy) } : {}),
   }
 }

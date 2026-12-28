@@ -46,6 +46,9 @@ export const CONFIRM_CHANNELS = Object.freeze({
   APPROVAL: 'approval',
 })
 
+/** 子 agent 模型白名单同步模式（默认 off，需用户显式开启）。 */
+export const SUBAGENT_MODEL_SYNC_MODES = Object.freeze(['off', 'mirror', 'prune-only'])
+
 /** 确认问题稳定 id 与选项标签。 */
 export const CONFIRM_QUESTION_ID = 'kt-rewind-confirm'
 export const CONFIRM_APPROVE_LABEL = '回退'
@@ -88,6 +91,7 @@ export const DEFAULTS = Object.freeze({
   TOOL_PRUNE_MIN_PRUNE_TOKENS: 8000,
   SQUAD_MODE_ENABLED: true,
   DIRECTOR_RECOVERY_ENABLED: true,
+  SUBAGENT_MODEL_SYNC: 'off',
 })
 
 /** 合法性与边界。 */
