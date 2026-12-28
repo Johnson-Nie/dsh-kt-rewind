@@ -1,6 +1,6 @@
 # KT Rewind · 对话上下文回退与整理
 
-GitHub：[Dangerous828/dsh-kt-rewind](https://github.com/Dangerous828/dsh-kt-rewind) · npm：`dsh-kt-rewind@0.4.0`
+GitHub：[Johnson-Nie/dsh-kt-rewind](https://github.com/Johnson-Nie/dsh-kt-rewind) · npm：`dsh-kt-rewind@0.4.0`
 
 生产安装：`dsh plugin --profile desktop add dsh-kt-rewind@0.4.0`（装完重启 DSH 桌面端）；或见 [`plugin/README.md`](plugin/README.md#安装生产)。
 
