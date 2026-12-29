@@ -11,8 +11,8 @@ import {
 } from '../lib/compat.mjs'
 
 describe('lib/compat.mjs', () => {
-  it('按 semver 区间 >=0.3.0-0 <0.5.0-0 判断，覆盖已验证基线 0.3.0-rc.4 与 0.4.0-rc.1', () => {
-    assert.deepEqual([...SUPPORTED_DSH_VERSIONS], ['0.3.0-rc.4', '0.4.0-rc.1'])
+  it('按 semver 区间 >=0.3.0-0 <0.5.0-0 判断，覆盖已验证基线 0.3.0-rc.4、0.4.0-rc.1、0.4.0-rc.2 与 0.4.1-alpha.1', () => {
+    assert.deepEqual([...SUPPORTED_DSH_VERSIONS], ['0.3.0-rc.4', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.1-alpha.1'])
     assert.equal(HOST_VERSION_PACKAGE, '@deepseek-ai/dsh-session')
     assert.equal(isSupportedDshVersion('0.3.0-rc.4'), true)
     assert.equal(isSupportedDshVersion('0.3.0-rc.1'), true)
@@ -22,6 +22,8 @@ describe('lib/compat.mjs', () => {
     assert.equal(isSupportedDshVersion('0.4.0-rc.1'), true)
     assert.equal(isSupportedDshVersion('0.4.0-0'), true)
     assert.equal(isSupportedDshVersion('0.4.0'), true)
+    assert.equal(isSupportedDshVersion('0.4.0-rc.2'), true)
+    assert.equal(isSupportedDshVersion('0.4.1-alpha.1'), true)
     assert.equal(isSupportedDshVersion('0.5.0-0'), false)
     assert.equal(isSupportedDshVersion(undefined), false)
     assert.equal(isSupportedDshVersion(0.3), false)
@@ -49,10 +51,11 @@ describe('lib/compat.mjs', () => {
     }
   })
 
-  it('readHostDshVersion 在当前仓库解析到 0.4.0-rc.1；解析失败返回 undefined 不抛', () => {
+  it('readHostDshVersion 在当前仓库解析到 0.4.1-alpha.1；解析失败返回 undefined 不抛', () => {
     const version = readHostDshVersion()
     assert.equal(typeof version, 'string')
     assert.match(version, /^\d+\.\d+\.\d+/u)
+    assert.equal(version, '0.4.1-alpha.1')
     assert.equal(checkHostCompatibility(version).ok, true)
     assert.equal(readHostDshVersion('data:text/javascript,export const x = 1'), undefined)
   })

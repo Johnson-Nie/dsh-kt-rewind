@@ -42,7 +42,7 @@ Only conversation messages and the plugin's own data directory are touched — n
 
 ## Compatibility & license
 
-- Verified hosts: DSH `0.3.0-rc.4`, `0.4.0-rc.1` (Node 24, macOS); run `/kt-rewind selfcheck` after upgrading DSH. See [compatibility](docs/compatibility.md).
+- Verified hosts: DSH `0.3.0-rc.4`, `0.4.0-rc.1`, `0.4.0-rc.2`, `0.4.1-alpha.1` (Node 24, macOS); run `/kt-rewind selfcheck` after upgrading DSH. See [compatibility](docs/compatibility.md).
 - License: Apache-2.0 (see [LICENSE](LICENSE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 ## Repository & feedback

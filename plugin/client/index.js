@@ -1531,6 +1531,18 @@
     return Math.round(bottom)
   }
 
+  // 会话忙闲判定：DSH 0.4.1-alpha.1 起 SessionSnapshot.pendingSubmissions 移除，改读 inbox.hasUnsettled；
+  // 旧宿主仍用 pendingSubmissions，两条路径都保留。
+  function sessionBusyOf(snapshot) {
+    if (!snapshot) return false
+    var inbox = snapshot.inbox
+    var inboxUnsettled = !!(inbox && (inbox.hasUnsettled === true
+      || (Array.isArray(inbox.queue) && inbox.queue.length > 0)
+      || (Array.isArray(inbox.steering) && inbox.steering.length > 0)))
+    var legacyPending = Array.isArray(snapshot.pendingSubmissions) && snapshot.pendingSubmissions.length > 0
+    return !!(snapshot.running === true || inboxUnsettled || legacyPending || snapshot.awaitingFirstTurn === true)
+  }
+
   var core = Object.freeze({
     PACKAGE: PACKAGE,
     PROJECTION_KEY: PROJECTION_KEY,
@@ -1596,6 +1608,7 @@
     filterToolList: filterToolList,
     computeEffectiveUiRanges: computeEffectiveUiRanges,
     computeOverlayStackBottom: computeOverlayStackBottom,
+    sessionBusyOf: sessionBusyOf,
     toolStatusPillInfo: toolStatusPillInfo,
     toolStatusPillVisible: toolStatusPillVisible,
     toolServerStatusText: toolServerStatusText,
@@ -2574,9 +2587,7 @@
         var node = chatInfo ? chatInfo.node : undefined
         var seq = seqOfNode(node)
         var busy = useSession(function (snapshot) {
-          return !!(snapshot && (snapshot.running === true
-            || (Array.isArray(snapshot.pendingSubmissions) && snapshot.pendingSubmissions.length > 0)
-            || snapshot.awaitingFirstTurn === true))
+          return sessionBusyOf(snapshot)
         })
         var projection = useProjection(PROJECTION_KEY)
         var ranges = useMemo(function () { return extractHiddenRanges(projection) }, [projection])

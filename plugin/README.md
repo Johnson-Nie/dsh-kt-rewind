@@ -42,7 +42,7 @@ dsh plugin --profile desktop add dsh-kt-rewind@latest
 
 ## 兼容性与许可证
 
-- 已验证宿主：DSH `0.3.0-rc.4`、`0.4.0-rc.1`（Node 24，macOS）；升级后先跑 `/kt-rewind selfcheck`。详见[兼容性说明](docs/compatibility.md)。
+- 已验证宿主：DSH `0.3.0-rc.4`、`0.4.0-rc.1`、`0.4.0-rc.2`、`0.4.1-alpha.1`（Node 24，macOS）；升级后先跑 `/kt-rewind selfcheck`。详见[兼容性说明](docs/compatibility.md)。
 - 许可证：Apache-2.0（见 [LICENSE](LICENSE)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
 
 ## 仓库与反馈
