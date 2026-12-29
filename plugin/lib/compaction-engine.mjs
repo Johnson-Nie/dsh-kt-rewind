@@ -72,10 +72,15 @@ export function effectiveThresholdPercent(value) {
   return Number.isInteger(n) && n >= 1 && n <= 99 ? n : 0
 }
 
-/** 摘要输出安全上限：调阈值时绝不能把摘要请求本身撑爆上下文。 */
-export const SAFE_SUMMARY_MAX_TOKENS = 8192
-/** 压缩余量：给摘要调用预留 输出上限(8192) + 指南/指令文本(~4096) 的空间。 */
-export const SAFE_COMPACTION_HEADROOM_TOKENS = 12288
+/**
+ * 摘要输出安全上限：与宿主 BasicCompactionEngine 默认输出上限同量级，给推理模型的 reasoning + 摘要正文留足空间。
+ * 旧值 8192 会把推理 token 计入输出的模型（如 kimi-k3.2-flash / deepseek-v4.1-flash）摘要截断，导致压缩每次失败关闭。
+ */
+export const SAFE_SUMMARY_MAX_TOKENS = 32768
+/** 压缩余量：给摘要调用预留输出空间 + 指南/指令文本的空间，同时保证宿主 fittedOutputCap >= minSummaryTokens。 */
+export const SAFE_COMPACTION_HEADROOM_TOKENS = 16384
+/** 宿主 resolveCompactSpec 校验用的最小摘要下限：高百分比 / 小窗口时 fittedOutputCap 最低 12288，不再被宿主默认 16384 拒绝。 */
+export const SAFE_MIN_SUMMARY_TOKENS = 12288
 
 function stableMessageKey(message) {
   if (!message || typeof message !== 'object') return ''
@@ -113,7 +118,7 @@ export function resolveShadowedSeqsFromInput(session, input) {
 /**
  * 取某处配置的摘要 maxTokens 上限：不超过原值，也不超过安全上限。
  * @param {unknown} value - 原 maxTokens。
- * @returns {number} 1..8192。
+ * @returns {number} 1..SAFE_SUMMARY_MAX_TOKENS。
  */
 function cappedSummaryMaxTokens(value) {
   const n = Number(value)
@@ -124,25 +129,26 @@ function cappedSummaryMaxTokens(value) {
  * 取某处配置的摘要输出下限：跟随宿主 resolveMinSummaryTokens 口径，收敛到调整后的 maxTokens 以内。
  * @param {unknown} value - 原 minSummaryTokens。
  * @param {number} maxTokens - 调整后的 maxTokens。
- * @returns {number} 1..maxTokens。
+ * @returns {number} 1..min(maxTokens, SAFE_MIN_SUMMARY_TOKENS)。
  */
 function fittedMinSummaryTokens(value, maxTokens) {
   const n = Number(value)
-  return Number.isFinite(n) && n > 0 ? Math.min(Math.trunc(n), maxTokens) : maxTokens
+  const base = Number.isFinite(n) && n > 0 ? Math.trunc(n) : maxTokens
+  return Math.min(base, maxTokens, SAFE_MIN_SUMMARY_TOKENS)
 }
 
 /**
  * 按用户填写的百分比构造调整后的压缩引擎配置（仅内存副本，不改宿主冻结的原配置）。
  * - thresholdRatio = percent/100；
- * - headroomTokens = 12288（安全余量）：比宿主默认 65536 小，避免过早把阈值压低，同时给摘要调用留出
- *   输出上限(≤8192) + 指南文本(~4096) 的空间，避免调高百分比后摘要请求自己超出上下文窗口；
- * - maxTokens 上限压到 ≤8192（保留用户更小的显式值），minSummaryTokens 随宿主口径同步收敛到
+ * - headroomTokens = 16384（安全余量）：比宿主默认 65536 小，避免过早把阈值压低，同时保证调高百分比后
+ *   宿主 fittedOutputCap 仍 >= minSummaryTokens（12288）；
+ * - maxTokens 上限压到 ≤32768（保留用户更小的显式值），minSummaryTokens 随宿主口径同步收敛到 ≤12288，
  *   ≤ 调整后的 maxTokens，避免 resolveCompactSpec 要求 summaryTokens >= minSummaryTokens 时抛错；
  *   modelPolicies 同样处理；
  * - 保留尾部比例降到 min(原 retainRatio, ratio/2)，并去掉绝对 retainTokens，保证 retain < threshold（例如 10% → 保留最近 5%）；
  * - modelPolicies 中的阈值/余量/保留/摘要上限逐项同步覆盖，其余字段（summarization 等）原样保留。
  * 实际触发阈值仍由宿主公式 floor(min(W×ratio, W−输出预留−headroomTokens)) 计算，
- * 因此填得过高时会先顶到 (W−输出预留−12288)/W 的安全上限。
+ * 因此填得过高时会先顶到 (W−输出预留−16384)/W 的安全上限。
  * @param {Record<string, any>} config - 原 ResolvedConfig。
  * @param {number} percent - 1–99 的整数。
  * @returns {Record<string, any>} 调整后的配置副本。
