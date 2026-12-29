@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.7 — 2026-12-29
+
+- **适配 DSH 0.4.1-alpha.1 / Cordis 4.3.1-alpha.1**：子插件挂载优先走 `ctx.use()`（旧宿主回退 `ctx.plugin()`）；fiber 失效判断优先读 `isDisposed`（旧宿主回退 `uid === null`）；客户端消息动作的忙闲判断改读 `SessionSnapshot.inbox.hasUnsettled`（兼容旧版 `pendingSubmissions`）。devDependencies 升到 `0.4.1-alpha.1`，peer/engines 显式声明 `>=0.4.1-alpha.1 <0.5.0-0`。
+- 验证：新依赖下 `npm run verify` 489 单测 + 7 集成 + 52 客户端全过、lint 0 警告；隔离 profile 实机 DSH `0.4.1-alpha.1` 模式菜单出现「小队模式」，`/kt-rewind selfcheck` PASS；已把 `0.4.0-rc.2`、`0.4.1-alpha.1` 加入已验证宿主清单与 manifest。
+- 说明：`0.4.0-rc.2` 只有新文本文件权限变更，不涉及本插件；`subagent-model-selection-settings` 在 `0.4.1-alpha.1` 新增的可选 `allowParentModel` 由同步器原样保留，只写 `allowedModels`。
+
 ## 0.4.6 — 2026-12-29
 
 - **修复子代理 / 超长单回合旧工具输出永不清理**：`pruneOldToolResults` 不再以 `source.kind === 'user'` 的真实用户轮为前置条件与整轮豁免边界；改为无条件保留最近一个 `assistant/message` 之后的最新一步工具结果，其余在最近摘要边界之后按 token 保护窗（`toolPruneKeepTokens`，受模型窗口 10% 封顶）与 `toolPruneKeepRecent` 清理。子代理会话（只有 `agent-message` 任务消息）与单个长回合内超出保护窗的旧工具输出现在同样替换为 `kt_recall` 占位符。

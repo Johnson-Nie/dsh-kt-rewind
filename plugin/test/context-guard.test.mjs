@@ -7,7 +7,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import YAML, { parseDocument } from 'yaml'
-import { createContextGuard, parsePatchServerNames, resolveProfileName, LOAD_MCP_TOOL_NAME } from '../lib/context-guard.mjs'
+import { createContextGuard, parsePatchServerNames, resolveProfileName, LOAD_MCP_TOOL_NAME, mountScopedPlugin, isFiberDisposed } from '../lib/context-guard.mjs'
 import { mountPlugin } from './helpers/ctx-harness.mjs'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 
@@ -29,6 +29,28 @@ const makeFigmaConfig = (token = INITIAL_TOKEN) => ({
   headers: { Authorization: `Bearer ${token}` },
   toolCallTimeoutMs: 60000,
   reconnect: { enabled: true, initialDelayMs: 500, maxDelayMs: 30000, maxAttempts: 10 },
+})
+
+describe('Cordis 4.3.1-alpha.1 / DSH 0.4.1-alpha.1 兼容辅助', () => {
+  it('mountScopedPlugin：新宿主有 ctx.use 时优先 use，旧宿主仅 ctx.plugin 时回退 plugin', () => {
+    const calls = []
+    const plugin = () => {}
+    const config = { serverName: 'demo' }
+    const modern = { use(p, c) { calls.push(['use', p, c]); return 'modern-fiber' }, plugin() { calls.push(['plugin']); return 'legacy-fiber' } }
+    const legacy = { plugin(p, c) { calls.push(['plugin', p, c]); return 'legacy-fiber' } }
+    assert.equal(mountScopedPlugin(modern, plugin, config), 'modern-fiber')
+    assert.equal(mountScopedPlugin(legacy, plugin, config), 'legacy-fiber')
+    assert.deepEqual(calls.map(call => call[0]), ['use', 'plugin'])
+    assert.throws(() => mountScopedPlugin({}, plugin, config), /ctx\.use \/ ctx\.plugin/)
+  })
+
+  it('isFiberDisposed：新宿主读 isDisposed，旧宿主回退 uid === null', () => {
+    assert.equal(isFiberDisposed({ id: 1, isDisposed: false, uid: 1 }), false)
+    assert.equal(isFiberDisposed({ id: 1, isDisposed: true, uid: 1 }), true)
+    assert.equal(isFiberDisposed({ uid: 1 }), false)
+    assert.equal(isFiberDisposed({ uid: null }), true)
+    assert.equal(isFiberDisposed(undefined), true)
+  })
 })
 
 const renderStandardFigmaPatch = (token = INITIAL_TOKEN, expiresAt = INITIAL_EXPIRES, refreshB64 = INITIAL_REFRESH_B64) => [

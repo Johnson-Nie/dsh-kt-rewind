@@ -4,8 +4,8 @@
 
 | 项 | 值 |
 |---|---|
-| DSH | `0.3.0-rc.4`、`0.4.0-rc.1`（`@deepseek-ai/dsh-session` 版本口径，运行时兼容区间见 `plugin/lib/compat.mjs`） |
-| Node | 24.11.1（`engines.node`: >=24.9 <25） |
+| DSH | `0.3.0-rc.4`、`0.4.0-rc.1`、`0.4.0-rc.2`、`0.4.1-alpha.1`（`@deepseek-ai/dsh-session` 版本口径，运行时兼容区间见 `plugin/lib/compat.mjs`） |
+| Node | 24.11.1（既有基线）；24.22.1（`0.4.1-alpha.1` 隔离实测）；`engines.node`: >=24.9 <25 |
 | Go | 1.25.3（仅 `vacuum/` CLI） |
 | 平台 | macOS（arm64）实机；JS 侧不写死平台 |
 
@@ -20,6 +20,8 @@
 | 静态 | `cd plugin && npm run lint`（0 errors）；`bash -n scripts/*.sh`；`go vet ./...` | — |
 
 ## 真实界面验收（`docs/TEST-PROFILE.md`）
+
+- 2026-12-29 DSH `0.4.1-alpha.1` 隔离 profile 复验：模式菜单出现「小队模式」；`/kt-rewind selfcheck` PASS（`dsh-session`/`dsh-session-store`/`dsh-session-projection`/`dsh-storage-domain`/`dsh-commands` 均为 `0.4.1-alpha.1`；session API、`kt_rewind` 存储表、`kt-rewind` projection、命令、remote service 10 方法、归档目录全 `[ok]`）。`0.4.0-rc.2` 升级说明仅文本文件权限模型变更，未单独起实机。
 
 - M1：回退、模型上下文清空、界面隐藏 + 分隔线、刷新/重启仍生效、undo、生成中拒绝、selfcheck。
 - 消息级：删除整轮（保留后轮）、撤回重发（仅最后一条用户消息、原文回填不自动发送）。

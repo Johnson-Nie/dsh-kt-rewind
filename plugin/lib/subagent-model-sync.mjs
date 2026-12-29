@@ -5,6 +5,8 @@
 // `subagentModelSync` 设为 `mirror` 或 `prune-only` 后，本模块在 Host 侧用实时
 // llm.listProviders() + llm.listModels(provider) 计算路由，经宿主 settings.mutate()
 // 写回 volatile 字段并持久化到 profile patch（实时生效，关闭/卸载不自动恢复原白名单）。
+// DSH 0.4.1-alpha.1 新增的可选 `allowParentModel` 与 UI 锁定默认项不归本同步器管：
+// 写回只替换 allowedModels 字段，其余字段（含 allowParentModel）原样保留。
 //
 // 三种模式（默认 off，fail-safe）：
 // - off（默认）：完全不读目录、不写回；undefined / 未知值 / 读取异常都视为 off。

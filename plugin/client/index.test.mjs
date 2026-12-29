@@ -10,6 +10,18 @@ test('client core is exposed for tests', () => {
   assert.equal(core.PROJECTION_KEY, 'kt-rewind')
 })
 
+test('sessionBusyOf：兼容 DSH 0.4.1-alpha.1 的 snapshot.inbox 与旧版 pendingSubmissions', () => {
+  assert.equal(core.sessionBusyOf(null), false)
+  assert.equal(core.sessionBusyOf({ running: false, inbox: { hasUnsettled: false, queue: [], steering: [] } }), false)
+  assert.equal(core.sessionBusyOf({ running: false, inbox: { hasUnsettled: true, queue: [], steering: [] } }), true)
+  assert.equal(core.sessionBusyOf({ running: false, inbox: { hasUnsettled: false, queue: [{ id: 'q' }], steering: [] } }), true)
+  assert.equal(core.sessionBusyOf({ running: false, inbox: { hasUnsettled: false, queue: [], steering: [{ id: 's' }] } }), true)
+  assert.equal(core.sessionBusyOf({ running: false, pendingSubmissions: [{ id: 'p' }] }), true)
+  assert.equal(core.sessionBusyOf({ running: false, pendingSubmissions: [], inbox: { hasUnsettled: false, queue: [], steering: [] } }), false)
+  assert.equal(core.sessionBusyOf({ running: true }), true)
+  assert.equal(core.sessionBusyOf({ running: false, awaitingFirstTurn: true }), true)
+})
+
 test('subagentModelSyncCardModel exposes three states and mirror consequence', () => {
   const off = core.subagentModelSyncCardModel(undefined)
   assert.equal(off.mode, 'off')

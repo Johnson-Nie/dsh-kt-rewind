@@ -1764,7 +1764,8 @@ export async function apply(ctx, config = {}) {
       return tidyHost.callOp(opJson, 'ui')
     },
   }
-  await ctx.plugin(KtRewindRemoteService, remoteDeps)
+  const mountService = typeof ctx.use === 'function' ? ctx.use.bind(ctx) : ctx.plugin.bind(ctx)
+  await mountService(KtRewindRemoteService, remoteDeps)
 
   // 可选自动整理：启动 5 秒后一次 + 按 checkIntervalMinutes 定时（timer unref，不阻塞退出）。
   try {

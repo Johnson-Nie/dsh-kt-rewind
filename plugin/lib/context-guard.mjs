@@ -6,7 +6,7 @@
 //   完整捕获 config 进 state.servers[name].config（含 command/args/env/url/headers 等），从所在 patch 文件
 //   （home 或 profile cordis.patch.yml）的 insert 撤下，并通过 Loader Entry `update({ disabled: true })` 卸载全局实例。
 //   Figma managed 块保留注释 token/expires/refresh 与 `- insert: []`，兼容官方 readFigmaStatus。
-// - 真正用到时通过 `agent.ctx.plugin(McpClientPlugin, resolvedConfig)` 只挂载到当前对话 agent 的作用域，
+// - 真正用到时通过 `mountScopedPlugin(agent.ctx, McpClientPlugin, resolvedConfig)`（新宿主 ctx.use，旧宿主回退 ctx.plugin）只挂载到当前对话 agent 的作用域，
 //   用完 `await handle.dispose()` 彻底卸载，支持并发去重与闲置自动卸载。
 // - 持久化在 <dataDir>/context-guard.json（tmp + rename 原子写）。
 
@@ -23,6 +23,31 @@ export const LOAD_MCP_TOOL_NAME = 'kt_load_mcp_tools'
 const VALID_MODES = new Set(['keep', 'auto', 'ask'])
 const DISPLAY_NAME_MAP = { figma: 'Figma' }
 const MCP_PLUGIN_NAME = '@deepseek-ai/dsh-mcp-client'
+
+/**
+ * 挂载作用域子插件：DSH 0.4.1-alpha.1 / Cordis 4.3.1-alpha.1 起重命名 `ctx.use()`，
+ * 旧宿主仍只有 `ctx.plugin()`（新宿主保留弃用别名）；优先 use，缺失时回退 plugin。
+ * @param {any} scope - agent 作用域上下文。
+ * @param {any} plugin - 插件定义。
+ * @param {any} config - 插件配置。
+ * @returns {any} 可 await 的 fiber 句柄。
+ */
+export function mountScopedPlugin(scope, plugin, config) {
+  if (scope && typeof scope.use === 'function') return scope.use(plugin, config)
+  if (scope && typeof scope.plugin === 'function') return scope.plugin(plugin, config)
+  throw new TypeError('宿主上下文不支持 ctx.use / ctx.plugin')
+}
+
+/**
+ * fiber 是否已开始永久释放：新 Cordis 用 `isDisposed`，旧宿主只有 `uid === null`。
+ * @param {any} fiber - 插件 fiber。
+ * @returns {boolean} 是否已失效。
+ */
+export function isFiberDisposed(fiber) {
+  if (!fiber || typeof fiber !== 'object') return true
+  if (typeof fiber.isDisposed === 'boolean') return fiber.isDisposed
+  return fiber.uid === null || fiber.uid === undefined
+}
 const FIGMA_MARK_START = '# --- figma-mcp managed (auto-generated; do not edit) ---'
 const FIGMA_MARK_END = '# --- end figma-mcp managed ---'
 const FIGMA_DEFAULT_URL = 'https://mcp.figma.com/mcp'
@@ -1105,7 +1130,7 @@ export function createContextGuard({ ctx, dataDir, logger, warn: warnOpt, patchF
   const isSessionMounted = (sid, serverName) => {
     const rec = sessionMounts.get(sid)?.get(serverName)
     if (!rec || rec.status !== 'connected') return false
-    if (rec.handle && rec.handle.fiber && (rec.handle.fiber.uid === null || rec.handle.fiber.uid === undefined)) return false
+    if (rec.handle && rec.handle.fiber && isFiberDisposed(rec.handle.fiber)) return false
     return true
   }
 
@@ -1271,7 +1296,7 @@ export function createContextGuard({ ctx, dataDir, logger, warn: warnOpt, patchF
     }
 
     const agent = opts.agent && typeof opts.agent === 'object' ? opts.agent : findAgentBySessionId(sid)
-    if (!agent || !agent.ctx || typeof agent.ctx.plugin !== 'function') {
+    if (!agent || !agent.ctx || (typeof agent.ctx.use !== 'function' && typeof agent.ctx.plugin !== 'function')) {
       return { ok: false, pending: true, server: serverName, toolCount: 0, loadedTools: [], message: 'agent 尚未就绪，已登记待创建后自动挂载' }
     }
     if (sessionIdOfAgent(agent)) extraAgents.set(sessionIdOfAgent(agent), agent)
@@ -1299,14 +1324,14 @@ export function createContextGuard({ ctx, dataDir, logger, warn: warnOpt, patchF
         const resolvedConfig = buildResolvedConfig(serverName)
         const McpClientPlugin = await resolveMcpClientPlugin()
         if (disposed || rec.handle) return { ok: false, server: serverName, toolCount: 0, loadedTools: [] }
-        const handle = agent.ctx.plugin(McpClientPlugin, resolvedConfig)
+        const handle = mountScopedPlugin(agent.ctx, McpClientPlugin, resolvedConfig)
         rec.handle = handle
         const timeoutMs = Number.isFinite(resolvedConfig.startupTimeoutMs) && resolvedConfig.startupTimeoutMs > 0
           ? resolvedConfig.startupTimeoutMs
           : 30000
         await withTimeout(handle, timeoutMs, `挂载 ${serverName} 超时（${timeoutMs}ms）`)
-        if (handle?.fiber && (handle.fiber.uid === null || handle.fiber.uid === undefined)) {
-          throw new Error('挂载后 fiber 已失效（uid 为空）')
+        if (handle?.fiber && isFiberDisposed(handle.fiber)) {
+          throw new Error('挂载后 fiber 已失效（已释放）')
         }
         rec.status = 'connected'
         rec.lastUsedAt = Date.now()
