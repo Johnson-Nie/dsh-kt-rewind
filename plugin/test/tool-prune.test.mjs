@@ -92,6 +92,28 @@ function makeFakeSession(entries) {
 const replacedStartSeqs = appended => appended.filter(entry => entry.type === 'tool/result').map(entry => entry.opts.surfaceOp.startSeq)
 
 describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
+  it('子代理会话（无 source.kind=user，只有 agent-message 任务消息）同样清理超出保护窗的旧工具输出', () => {
+    const entries = [
+      { user: true, kind: 'agent-message' },
+      ...Array.from({ length: 24 }, () => ({ chars: 3000, tokens: 1000 })),
+    ]
+    const { session, appended, toolResults } = makeFakeSession(entries)
+    const result = pruneOldToolResults({ session, tokenMeter: null })
+    assert.equal(result.pruned, 8, '24 条各 1000 tokens：最新一步 1 条额外保留 + 更早 15 条（15000）保护，最早 8 条（8000 >= 8000）应被清理')
+    assert.deepEqual(replacedStartSeqs(appended), toolResults.slice(0, 8).map(item => item.seq))
+  })
+
+  it('单个长回合内旧工具输出超出保护窗也会清理，不再按真实用户轮整轮豁免', () => {
+    const entries = [
+      'user',
+      ...Array.from({ length: 24 }, () => ({ chars: 3000, tokens: 1000 })),
+    ]
+    const { session, appended, toolResults } = makeFakeSession(entries)
+    const result = pruneOldToolResults({ session, tokenMeter: null })
+    assert.equal(result.pruned, 8, '同一真实用户轮里最新一步额外保留 1 条，更早保护 15 条，最早 8 条应被清理')
+    assert.deepEqual(replacedStartSeqs(appended), toolResults.slice(0, 8).map(item => item.seq))
+  })
+
   it('常量与豁免名单：keepRecent 默认 100；skill 与协作工具豁免', () => {
     assert.equal(TOOL_OUTPUT_PRUNE_KEEP_RECENT, 100)
     for (const name of ['send_message', 'team_task_create', 'team_task_update', 'team_task_list', 'team_task_get', 'subagent', 'subagent_fork', 'list_agents', 'wait_agent', 'skill']) {
@@ -121,7 +143,7 @@ describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
     assert.equal(isClearedToolContent(undefined), false)
   })
 
-  it('最新 1 个真实用户轮一律不清；插件注入 user/message 不算轮次边界；无真实用户轮直接返回未清理', () => {
+  it('按 token 保护窗清理，不依赖真实用户轮次边界；插件注入 user/message 不打断扫描', () => {
     const entries = [
       'user',
       ...Array.from({ length: 10 }, () => ({ chars: 3000 })),
@@ -131,30 +153,25 @@ describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
       ...Array.from({ length: 20 }, () => ({ chars: 3000 })),
     ]
     const { session, appended, toolResults } = makeFakeSession(entries)
-    const currentTurn = toolResults.slice(15)
     const result = pruneOldToolResults({ session, tokenMeter: null, keepTokens: 0, minPruneTokens: 0 })
-    assert.equal(result.pruned, 15, '旧轮 15 条（含 skill-catalog 后的 5 条）被清，最新真实用户轮 20 条全保留')
-    for (const item of currentTurn) {
-      assert.equal(session.surface.nodes.includes(item.seq), true, `当前轮工具结果 seq=${item.seq} 必须保留在 surface`)
+    assert.equal(result.pruned, 34, '35 条中只有最新一步（最后 1 条）无条件保留，其余全部进入待清理')
+    for (const item of toolResults.slice(0, 34)) {
+      assert.equal(session.surface.nodes.includes(item.seq), false, `旧工具结果 seq=${item.seq} 应被替换出 surface`)
     }
-    assert.equal(replacedStartSeqs(appended).length, 15)
-    assert.ok(replacedStartSeqs(appended).every(seq => toolResults.slice(0, 15).some(item => item.seq === seq)))
-
-    const noRealUser = makeFakeSession([{ user: true, kind: 'skill-catalog' }, ...Array.from({ length: 20 }, () => ({ chars: 5000 }))])
-    const res2 = pruneOldToolResults({ session: noRealUser.session, tokenMeter: null, keepTokens: 0, minPruneTokens: 0 })
-    assert.equal(res2.pruned, 0)
-    assert.equal(noRealUser.appended.length, 0, '无真实用户轮时不追加任何事件')
+    assert.equal(session.surface.nodes.includes(toolResults[34].seq), true, '最新一步工具结果必须保留在 surface')
+    assert.equal(replacedStartSeqs(appended).length, 34)
+    assert.ok(replacedStartSeqs(appended).every(seq => toolResults.slice(0, 34).some(item => item.seq === seq)))
   })
 
   it('15K token 默认保护窗：窗内保护不动，超出部分累计满 8K 才整批清理', () => {
-    // 16 条 × 2000 tokens = 32000 tokens。最新 7 条 = 14000 <= 15000 受保护，第 8 条起超出 → 最早 9 条（18000 >= 8000）进待清。
+    // 16 条 × 2000 tokens = 32000 tokens。最新一步 1 条额外保护 + 更早 7 条 = 14000 <= 15000 受保护，再往前超出 → 最早 8 条（16000 >= 8000）进待清。
     const { session, appended, tokenMeter, toolResults } = makeFakeSession([
       'user', ...Array.from({ length: 16 }, () => ({ chars: 2000, tokens: 2000 })), 'user',
     ])
     const result = pruneOldToolResults({ session, tokenMeter })
-    assert.equal(result.pruned, 9)
-    assert.deepEqual(replacedStartSeqs(appended), toolResults.slice(0, 9).map(item => item.seq))
-    for (const item of toolResults.slice(9)) {
+    assert.equal(result.pruned, 8)
+    assert.deepEqual(replacedStartSeqs(appended), toolResults.slice(0, 8).map(item => item.seq))
+    for (const item of toolResults.slice(8)) {
       assert.equal(session.surface.nodes.includes(item.seq), true, '保护窗内最近工具输出保持完整')
     }
     assert.equal(result.totalBefore, 16 * 2000)
@@ -165,32 +182,33 @@ describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
   })
 
   it('modelContextWindow 的 maxTokensCapWindowRatio（默认 10%）封顶保护窗且不抬高 keepTokens', () => {
-    // 窗口 100000 的 10% = 10000 tokens：16 × 2000 中最新 5 条（10000）保护，最老 11 条进待清。
+    // 窗口 100000 的 10% = 10000 tokens：16 × 2000 中最新一步 1 条额外保护 + 更早 5 条（10000）保护，最老 10 条进待清。
     const capped = makeFakeSession(['user', ...Array.from({ length: 16 }, () => ({ chars: 2000, tokens: 2000 })), 'user'])
     const res1 = pruneOldToolResults({ session: capped.session, tokenMeter: capped.tokenMeter, modelContextWindow: 100000, minPruneTokens: 0 })
-    assert.equal(res1.pruned, 11)
-    assert.deepEqual(replacedStartSeqs(capped.appended), capped.toolResults.slice(0, 11).map(item => item.seq))
+    assert.equal(res1.pruned, 10)
+    assert.deepEqual(replacedStartSeqs(capped.appended), capped.toolResults.slice(0, 10).map(item => item.seq))
 
     // 窗口很大时 Math.min(keepTokens=15000, 100000*0.2) = 15000，不会放大保护窗。
     const largeWindow = makeFakeSession(['user', ...Array.from({ length: 16 }, () => ({ chars: 2000, tokens: 2000 })), 'user'])
     const res2 = pruneOldToolResults({ session: largeWindow.session, tokenMeter: largeWindow.tokenMeter, modelContextWindow: 100000, maxTokensCapWindowRatio: 0.2, minPruneTokens: 0 })
-    assert.equal(res2.pruned, 9)
+    assert.equal(res2.pruned, 8)
 
     // 自定义 modelContextWindow 很小时保护窗随之收紧。
     const tinyWindow = makeFakeSession(['user', ...Array.from({ length: 16 }, () => ({ chars: 2000, tokens: 2000 })), 'user'])
     const res3 = pruneOldToolResults({ session: tinyWindow.session, tokenMeter: tinyWindow.tokenMeter, modelContextWindow: 10000, minPruneTokens: 0 })
-    assert.equal(res3.pruned, 16)
+    assert.equal(res3.pruned, 15, '最新一步 1 条无条件保留，其余 15 条因 1000 token 保护窗装不下最新旧结果而清理')
+    assert.equal(tinyWindow.session.surface.nodes.includes(tinyWindow.toolResults[15].seq), true)
   })
 
   it('起清批量 minPruneTokens：默认 8000，不够一批一条不清（保护前缀缓存），凑够整批清理', () => {
-    // 15 条 × 1500 tokens：最新 10 条（15000）保护，超出 5 条 = 7500 < 8000 → 一条都不清。
+    // 15 条 × 1500 tokens：最新一步额外 1 条 + 更早 10 条（15000）保护，只剩 4 条 = 6000 < 8000 → 一条都不清。
     const below = makeFakeSession(['user', ...Array.from({ length: 15 }, () => ({ chars: 2000, tokens: 1500 })), 'user'])
     const res1 = pruneOldToolResults({ session: below.session, tokenMeter: below.tokenMeter })
     assert.equal(res1.pruned, 0)
     assert.equal(below.appended.length, 0, '不足 8K 批量时不写入任何 prune/replace 事件')
 
-    // 16 条 × 1500 tokens：超出 6 条 = 9000 >= 8000 → 整批 6 条一次清掉。
-    const enough = makeFakeSession(['user', ...Array.from({ length: 16 }, () => ({ chars: 2000, tokens: 1500 })), 'user'])
+    // 17 条 × 1500 tokens：最新一步额外 1 条 + 更早 10 条保护，剩余 6 条 = 9000 >= 8000 → 整批 6 条一次清掉。
+    const enough = makeFakeSession(['user', ...Array.from({ length: 17 }, () => ({ chars: 2000, tokens: 1500 })), 'user'])
     const res2 = pruneOldToolResults({ session: enough.session, tokenMeter: enough.tokenMeter })
     assert.equal(res2.pruned, 6)
     assert.deepEqual(replacedStartSeqs(enough.appended), enough.toolResults.slice(0, 6).map(item => item.seq))
@@ -214,12 +232,12 @@ describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
         ...Array.from({ length: 3 }, () => ({ chars: 3000 })),
       ]
       const { session, appended, tokenMeter, toolResults } = makeFakeSession(entries)
-      // toolResults: 0..2 是 A，3..8 是 B（3,4 在 skill-catalog 前，5..8 在后），9..11 是当前轮 C
+      // toolResults: 0..2 是 A，3..8 是 B（3,4 在 skill-catalog 前，5..8 在后），9..11 是最后 3 条（最新一步为 11）
       const result = pruneOldToolResults({ session, tokenMeter, keepTokens: 0, minPruneTokens: 0 })
-      assert.equal(result.pruned, 6, `${compactKind}：只清摘要后、最新真实用户前的 6 条旧工具`)
-      assert.deepEqual(replacedStartSeqs(appended), toolResults.slice(3, 9).map(item => item.seq))
-      for (const item of [...toolResults.slice(0, 3), ...toolResults.slice(9)]) {
-        assert.equal(session.surface.nodes.includes(item.seq), true, '摘要前历史与当前轮工具均保留在 surface')
+      assert.equal(result.pruned, 8, `${compactKind}：摘要后共 9 条，除最新一步外清 8 条`)
+      assert.deepEqual(replacedStartSeqs(appended), toolResults.slice(3, 11).map(item => item.seq))
+      for (const item of [...toolResults.slice(0, 3), toolResults[11]]) {
+        assert.equal(session.surface.nodes.includes(item.seq), true, '摘要前历史与最新一步工具均保留在 surface')
       }
     }
   })
@@ -235,7 +253,7 @@ describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
     assert.equal(resAll.pruned, 0)
     assert.equal(allExempt.appended.length, 0)
 
-    // 混排：豁免项既不占 2000 token 保护窗，也不占 keepRecent=2 名额；只有最老的 bash#1 被挤出保护窗。
+    // 混排：豁免项既不占 2000 token 保护窗，也不占 keepRecent=2 名额；最新一步 bash#4 额外无条件保留且不占保护额，旧 bash#3 占满保护窗，bash#1/#2 被清理。
     const mixed = makeFakeSession([
       'user',
       { chars: 3000, toolName: 'bash' }, // bash#1
@@ -262,6 +280,7 @@ describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
       { chars: 3000, toolName: 'skill', sourceOnly: true },
       { chars: 3000, toolName: 'team_task_get' },
       { chars: 3000, toolName: 'bash', noAssistant: true }, // 查不到名字 → 非豁免
+      { chars: 3000, toolName: 'skill' }, // 最新一步（豁免），让 bash 不再位于最新一步
       'user',
     ])
     const result = pruneOldToolResults({ session, tokenMeter, keepTokens: 0, minPruneTokens: 0 })
@@ -270,6 +289,7 @@ describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
     assert.equal(session.surface.nodes.includes(toolResults[0].seq), true)
     assert.equal(session.surface.nodes.includes(toolResults[1].seq), true)
     assert.equal(session.surface.nodes.includes(toolResults[2].seq), false)
+    assert.equal(session.surface.nodes.includes(toolResults[3].seq), true)
   })
 
   it('keepRecent 硬上限：默认 100 生效，自定义正整数生效，非法值回退 100，旧调用只传 keepRecent 安全运行', () => {
@@ -280,37 +300,37 @@ describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
 
     const def2 = makeFakeSession(['user', ...Array.from({ length: 120 }, () => ({ chars: 600, tokens: 50 })), 'user'])
     const resDefault = pruneOldToolResults({ session: def2.session, tokenMeter: def2.tokenMeter, minPruneTokens: 0 })
-    assert.equal(resDefault.pruned, 20, '默认 keepRecent=100 硬上限挤出最老 20 条')
-    for (const item of def2.toolResults.slice(20)) assert.equal(def2.session.surface.nodes.includes(item.seq), true)
-    for (const item of def2.toolResults.slice(0, 20)) assert.equal(def2.session.surface.nodes.includes(item.seq), false)
+    assert.equal(resDefault.pruned, 19, '最新一步额外保留 1 条，默认 keepRecent=100 硬上限再挤出最老 19 条')
+    for (const item of def2.toolResults.slice(19)) assert.equal(def2.session.surface.nodes.includes(item.seq), true)
+    for (const item of def2.toolResults.slice(0, 19)) assert.equal(def2.session.surface.nodes.includes(item.seq), false)
 
     const custom = makeFakeSession(['user', ...Array.from({ length: 10 }, () => ({ chars: 600, tokens: 50 })), 'user'])
     const resCustom = pruneOldToolResults({ session: custom.session, tokenMeter: custom.tokenMeter, keepRecent: 5, minPruneTokens: 0 })
-    assert.equal(resCustom.pruned, 5)
+    assert.equal(resCustom.pruned, 4)
 
     for (const bad of [0, -1, 1.5, NaN, Infinity, '10', null, false]) {
       const invalid = makeFakeSession(['user', ...Array.from({ length: 120 }, () => ({ chars: 600, tokens: 50 })), 'user'])
       const res = pruneOldToolResults({ session: invalid.session, tokenMeter: invalid.tokenMeter, keepRecent: bad, minPruneTokens: 0 })
-      assert.equal(res.pruned, 20, `非法 keepRecent=${String(bad)} 回退默认 100`)
+      assert.equal(res.pruned, 19, `非法 keepRecent=${String(bad)} 回退默认 100`)
     }
 
-    // 旧调用只传 keepRecent（不传新参数）也能安全按新逻辑运行（15 条里 keepRecent=5 挤出 10 条，批量足够则清）。
+    // 旧调用只传 keepRecent（不传新参数）也能安全按新逻辑运行（15 条里最新一步额外保留 1 条 + keepRecent=5 保留 5 条，挤出 9 条，批量足够则清）。
     const legacy = makeFakeSession(['user', ...Array.from({ length: 15 }, () => ({ chars: 3000 })), 'user'])
     const resLegacy = pruneOldToolResults({ session: legacy.session, tokenMeter: legacy.tokenMeter, keepRecent: 5 })
-    assert.equal(resLegacy.pruned, 10, '10 条超出 keepRecent=5 的候选累计 10000 tokens >= 8000 → 清 10 条')
+    assert.equal(resLegacy.pruned, 9, '9 条超出 keepRecent=5 的候选累计 9000 tokens >= 8000 → 清 9 条')
   })
 
   it('tokenMeter 缺失或抛错时按 Math.ceil(chars / 3) 估算保护窗与 shadowedTokenCount', () => {
     const { session, appended, toolResults } = makeFakeSession(['user', { chars: 30000 }, { chars: 30000 }, { chars: 30000 }, 'user'])
-    // 每条 30000 字符 → 10000 tokens。默认保护窗 15000：最新 1 条（10000）保护，次新的加上变 20000 > 15000 → 最老 2 条进待清（20000 >= 8000）。
+    // 每条 30000 字符 → 10000 tokens。最新一步 1 条额外保护；更早的保护窗 15000 只容得下 1 条（10000），最老 1 条进待清（10000 >= 8000）。
     const res = pruneOldToolResults({ session, tokenMeter: null })
-    assert.equal(res.pruned, 2)
-    assert.deepEqual(replacedStartSeqs(appended), toolResults.slice(0, 2).map(item => item.seq))
+    assert.equal(res.pruned, 1)
+    assert.deepEqual(replacedStartSeqs(appended), toolResults.slice(0, 1).map(item => item.seq))
     assert.equal(appended[0].data.shadowedTokenCount, 10000)
 
     const throwing = makeFakeSession(['user', { chars: 30000 }, { chars: 30000 }, { chars: 30000 }, 'user'])
     const meter = { estimateMessage() { throw new Error('meter down') } }
-    assert.equal(pruneOldToolResults({ session: throwing.session, tokenMeter: meter }).pruned, 2)
+    assert.equal(pruneOldToolResults({ session: throwing.session, tokenMeter: meter }).pruned, 1)
   })
 
   it('写入协议：先 prune 影子价格再 replace（带 sourceEventSeqs），占位含 seq 与 kt_recall、保留非文本块、原事件不改、幂等', () => {
@@ -370,7 +390,7 @@ describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
       maxEvents: 0,
       ageTurns: 99,
     })
-    assert.equal(result.pruned, 10, '手动调用不受 autoPruneToolResults / minChars 等历史参数拦截')
+    assert.equal(result.pruned, 9, '手动调用不受 autoPruneToolResults / minChars 等历史参数拦截；最新一步 1 条无条件保留')
 
     assert.equal(pruneOldToolResults({ session: null }).skipped, 'session API 不可用')
     assert.equal(pruneOldToolResults({ session: {} }).skipped, 'session API 不可用')
@@ -398,7 +418,7 @@ describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
     const warnings2 = []
     const res2 = pruneOldToolResults({ session: failReplace.session, tokenMeter: failReplace.tokenMeter, keepTokens: 0, minPruneTokens: 0, warn: m => warnings2.push(m) })
     assert.equal(res2.pruned, 0)
-    assert.equal(failReplace.appended.length, 10)
+    assert.equal(failReplace.appended.length, 9)
     assert.ok(failReplace.appended.every(entry => entry.type === 'compaction/prune'))
     assert.ok(warnings2.some(m => /replace failed/u.test(m)))
   })

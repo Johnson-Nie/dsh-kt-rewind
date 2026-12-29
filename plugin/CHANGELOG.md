@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.6 — 2026-12-29
+
+- **修复子代理 / 超长单回合旧工具输出永不清理**：`pruneOldToolResults` 不再以 `source.kind === 'user'` 的真实用户轮为前置条件与整轮豁免边界；改为无条件保留最近一个 `assistant/message` 之后的最新一步工具结果，其余在最近摘要边界之后按 token 保护窗（`toolPruneKeepTokens`，受模型窗口 10% 封顶）与 `toolPruneKeepRecent` 清理。子代理会话（只有 `agent-message` 任务消息）与单个长回合内超出保护窗的旧工具输出现在同样替换为 `kt_recall` 占位符。
+- **修复自动压缩每次被 8192 输出上限截断而失败关闭**：`SAFE_SUMMARY_MAX_TOKENS` 8192→32768、`SAFE_COMPACTION_HEADROOM_TOKENS` 12288→16384，并将调整配置的 `minSummaryTokens` 收敛到 ≤12288，兼顾宿主 `fittedOutputCap >= minSummaryTokens` 校验；推理模型的 reasoning + 摘要正文不再挤爆输出上限。
+
 ## 0.4.5 — 2026-12-28
 
 - **精简重写中英文 README**：`README.md` 与 `README-en.md` 去掉冗长的逐条功能说明，改为安装 / 快速上手 / 命令表 / 配置 / 链接的可扫读结构，中英文合计从 45KB 压到 6.5KB，便于 npm 页面直接阅读。

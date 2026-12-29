@@ -1,7 +1,8 @@
-// lib/tool-prune.mjs — 日常旧工具输出预算裁剪（按真实用户轮次 + token 保护窗 + 批量阈值）。
+// lib/tool-prune.mjs — 日常旧工具输出预算裁剪（最新一步 + token 保护窗 + 批量阈值）。
 //
-//   - 最新真实用户轮次（source.kind === 'user'）内所有工具结果一律不清；无真实用户轮不清；
-//   - 只在最近一次压缩交接摘要（source.kind 含 'compact'）之后、最新真实用户之前的旧轮里扫描；
+//   - 不依赖真实用户轮次边界：根会话、子代理会话（只有 agent-message）与超长单回合同样清理；
+//   - 最近一个 assistant/message 之后的工具结果（最新一步）一律保留，其余按 token 保护窗与条数上限保护；
+//   - 只在最近一次压缩交接摘要（source.kind 含 'compact'）之后扫描；
 //   - 协作/派单/技能加载工具（team_task_*、subagent、skill 等）豁免：不清也不占保护窗额度；
 //   - 非豁免候选从新到旧按 token 累加，保护窗预算（默认 15000，受模型窗口比例封顶）与条数硬上限
 //     （keepRecent 默认 100）内的保留，超出的更老候选累计 token 达到 minPruneTokens（默认 8000）才整批清理；
@@ -131,7 +132,8 @@ function surfaceToolNames(session, nodes) {
 }
 
 /**
- * 清理旧轮工具输出（surface replace；不改原事件/日志）。
+ * 清理旧工具输出（surface replace；不改原事件/日志）。
+ * 最新一步（最近一个 assistant/message 之后）的工具结果无条件保留；更早的从新到旧按保护窗保留。
  * keepRecent 为保护窗内最大保留条数硬上限（默认 100），主预算为 keepTokens（默认 15000，受模型窗口 maxTokensCapWindowRatio 封顶）。
  * 豁免工具（协作/派单/skill 等）既不清理也不计入保护窗；超出保护窗的候选累计 token < minPruneTokens（默认 8000）时本轮不清。
  * 手动传入的历史参数（autoPruneToolResults / minChars 等）不拦截本函数。
@@ -153,12 +155,11 @@ export function pruneOldToolResults({
     return { ...empty, skipped: 'session API 不可用' }
   }
   const nodes = session.surface.nodes
-  let lastRealUserIndex = -1
+  let lastAssistantIndex = -1
   for (let index = 0; index < nodes.length; index += 1) {
     const event = session.eventAt(nodes[index])
-    if (event?.type === 'user/message' && event?.data?.source?.kind === 'user') lastRealUserIndex = index
+    if (event?.type === 'assistant/message') lastAssistantIndex = index
   }
-  if (lastRealUserIndex < 0) return { ...empty }
 
   const baseKeepTokens = Number.isFinite(keepTokens) && keepTokens >= 0 ? keepTokens : 15000
   const capRatio = Number.isFinite(maxTokensCapWindowRatio) && maxTokensCapWindowRatio > 0 ? maxTokensCapWindowRatio : 0.1
@@ -170,7 +171,7 @@ export function pruneOldToolResults({
 
   const nameByCallId = surfaceToolNames(session, nodes)
   const candidatesNewestFirst = []
-  for (let index = lastRealUserIndex - 1; index >= 0; index -= 1) {
+  for (let index = nodes.length - 1; index >= 0; index -= 1) {
     const seq = nodes[index]
     const event = session.eventAt(seq)
     if (event?.type === 'user/message' && String(event?.data?.source?.kind ?? '').includes('compact')) break
@@ -182,16 +183,19 @@ export function pruneOldToolResults({
     if (!message || message.role !== 'tool') continue
     if (isClearedToolContent(message.content)) continue
     const chars = textCharsOfContent(message.content)
-    candidatesNewestFirst.push({ seq, event, message, chars, tokens: estimateTokens(tokenMeter, message, chars) })
+    candidatesNewestFirst.push({ seq, index, event, message, chars, tokens: estimateTokens(tokenMeter, message, chars) })
   }
 
-  // 从新到旧保护窗口与条数硬上限内的候选；一旦越界，该条及更老候选全部进入待清理集合。
+  // 最新一步的工具结果无条件保留；其余从新到旧落在保护窗与条数硬上限内的保留，越界后全部进入待清理集合。
   const pruneCandidates = []
   let protectedTokens = 0
   let protectedCount = 0
   let windowOpen = true
   for (const item of candidatesNewestFirst) {
-    if (windowOpen && protectedCount < keep && protectedTokens + item.tokens <= effectiveKeepTokens) {
+    if (item.index > lastAssistantIndex) {
+      // 最新一步额外无条件保留，不占用更早输出的 keepTokens / keepRecent 保护额。
+      continue
+    } else if (windowOpen && protectedCount < keep && protectedTokens + item.tokens <= effectiveKeepTokens) {
       protectedTokens += item.tokens
       protectedCount += 1
     } else {

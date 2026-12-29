@@ -80,9 +80,9 @@ function makePruneSession(entries) {
   let callCounter = 0
   for (const entry of entries) {
     const chars = typeof entry === 'number' ? entry : entry?.chars ?? 0
-    const toolName = typeof entry === 'object' && entry !== null ? entry.toolName : undefined
+    const toolName = (typeof entry === 'object' && entry !== null && entry.toolName) || 'bash'
     const callId = `call_${++callCounter}`
-    if (entry !== 'user' && toolName) {
+    if (entry !== 'user') {
       const aSeq = nextSeq++
       nodes.push(aSeq)
       events.set(aSeq, { seq: aSeq, type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: callId, name: toolName, arguments: '{}' }] } } })
@@ -98,7 +98,7 @@ function makePruneSession(entries) {
       type: 'tool/result',
       data: { message: { id: `m${seq}`, role: 'tool', toolCallId: callId, source: { kind: 'tool', callId }, content: [{ type: 'text', text: 'A'.repeat(chars) }] } },
     })
-    toolResults.push({ seq, toolName })
+    toolResults.push({ seq, toolName: typeof entry === 'object' && entry !== null && entry.toolName ? entry.toolName : undefined })
   }
   const session = {
     surface: { nodes },
@@ -236,7 +236,7 @@ describe('installCompactionOverride（替代原生压缩的摘要提示词）', 
     h3.dispose()
   })
 
-  it('tokenMeter 不可用时的工具裁剪遵循「只清最新用户轮之前、攒够起清批量才清」规则', async (t) => {
+  it('tokenMeter 不可用时的工具裁剪遵循「最新一步保留、其余按保护窗清理、攒够起清批量才清」规则', async (t) => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-compact-engine-nometer-'))
     t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
     const env = makeEnv()
@@ -246,12 +246,12 @@ describe('installCompactionOverride（替代原生压缩的摘要提示词）', 
     const preStep = env.listeners.find(entry => entry.name === 'agent/pre-step')
     assert.ok(preStep)
 
-    // 旧轮 2 条 + 最新轮 12 条：保护窗 0 + 起清 0 → 只清旧轮 2 条，最新轮 12 条一条不动
+    // 共 14 条：最新一步 1 条额外保留，其余 13 条按保护窗 0 + 起清 0 清理
     const preSession = makePruneSession(['user', 1000, 1000, 'user', ...Array(12).fill(1000)])
     let nextCalls = 0
     await preStep.listener({ agent: { session: preSession.session } }, () => { nextCalls += 1 })
     assert.equal(nextCalls, 1)
-    assert.equal(preSession.appended.filter(entry => entry.type === 'tool/result').length, 2)
+    assert.equal(preSession.appended.filter(entry => entry.type === 'tool/result').length, 13)
     assert.ok(warnings.some(message => /before step/u.test(message)))
 
     // 起清批量调大（攒不够不清）
@@ -263,7 +263,7 @@ describe('installCompactionOverride（替代原生压缩的摘要提示词）', 
     live.toolPruneMinPruneTokens = 0
     const compactSession = makePruneSession(['user', 1000, 'user', 1000])
     await env.engine.compactRegion(1, 2, { session: compactSession.session })
-    assert.equal(compactSession.appended.filter(entry => entry.type === 'tool/result').length, 1, '压缩后也只清理旧轮 1 条')
+    assert.equal(compactSession.appended.filter(entry => entry.type === 'tool/result').length, 1, '压缩后也只清理最新一步之外的 1 条')
     handle.dispose()
   })
 
@@ -312,7 +312,7 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
       thresholdRatio: 0.8,
       headroomTokens: 65536,
       retainRatio: 0.16,
-      maxTokens: 8192,
+      maxTokens: 65536,
       summarizationProvider: 'p',
       compactionRetries: 1,
       modelPolicies: [
@@ -322,23 +322,23 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
     }
     const a40 = buildThresholdAdjustedConfig(orig, 40)
     assert.equal(a40.thresholdRatio, 0.4)
-    assert.equal(a40.headroomTokens, 12288)
+    assert.equal(a40.headroomTokens, 16384)
     assert.equal(a40.retainRatio, 0.16)
-    assert.equal(a40.maxTokens, 8192)
+    assert.equal(a40.maxTokens, 32768)
     assert.equal(a40.summarizationProvider, 'p')
     assert.equal(a40.compactionRetries, 1)
     assert.equal('retainTokens' in a40, false)
     assert.equal(a40.modelPolicies[0].thresholdRatio, 0.4)
-    assert.equal(a40.modelPolicies[0].headroomTokens, 12288)
+    assert.equal(a40.modelPolicies[0].headroomTokens, 16384)
     assert.equal(a40.modelPolicies[0].retainRatio, 0.2)
     assert.equal(a40.modelPolicies[0].maxTokens, 4096)
     assert.equal(a40.modelPolicies[1].thresholdRatio, 0.4)
-    assert.equal(a40.modelPolicies[1].headroomTokens, 12288)
+    assert.equal(a40.modelPolicies[1].headroomTokens, 16384)
     assert.equal('retainTokens' in a40.modelPolicies[1], false)
     assert.equal(a40.modelPolicies[1].retainRatio, 0.16)
-    assert.equal(a40.maxTokens, 8192, '摘要输出上限被压到安全值')
+    assert.equal(a40.maxTokens, 32768, '摘要输出上限保留足够空间给推理 + 摘要正文')
     assert.equal(a40.modelPolicies[0].maxTokens, 4096, '显式更小的 maxTokens 保留')
-    assert.equal(a40.modelPolicies[1].maxTokens, 8192)
+    assert.equal(a40.modelPolicies[1].maxTokens, 32768)
     // 原配置对象保持冻结/不变
     assert.equal(orig.thresholdRatio, 0.8)
     assert.equal(orig.headroomTokens, 65536)
@@ -368,24 +368,24 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
     // 保留 token 数随阈值下降：10% 时 0.05*(W-O)=9800 < 20000
     assert.equal(Math.floor((W - O) * p10.retainRatio) < 20000, true)
 
-    // 调高百分比时不能把摘要请求自己撑爆：128k 窗口、主请求预留 8k、填 90/99% 会被安全余量 12288 封顶
+    // 调高百分比时由安全余量 16384 封顶；宿主校验 fittedOutputCap >= minSummaryTokens 在常见窗口下仍满足
     const W128 = 128000
-    const O8 = 8000
     const p90 = buildThresholdAdjustedConfig(orig, 90)
-    const t90 = Math.floor(Math.min(W128 * p90.thresholdRatio, W128 - O8 - p90.headroomTokens))
-    assert.equal(t90, 107712)
-    assert.equal(t90 + p90.maxTokens <= W128 - O8, true, '阈值 + 摘要输出 ≤ 窗口 − 主请求预留')
-    assert.equal(t90 + p90.maxTokens + 4096 <= W128, true, '再留 4096 指令余量仍 ≤ 窗口')
+    const t90 = Math.floor(Math.min(W128 * p90.thresholdRatio, W128 - p90.headroomTokens))
+    assert.equal(t90, 111616)
     const p99 = buildThresholdAdjustedConfig(orig, 99)
-    const t99 = Math.floor(Math.min(W128 * p99.thresholdRatio, W128 - O8 - p99.headroomTokens))
-    assert.equal(t99, 107712)
-    assert.equal(t99 + p99.maxTokens + 4096 <= W128, true)
-    // 小窗口 32k / 主请求预留 8k 仍能满足：阈值 + 摘要输出 + 指令余量 ≤ 窗口
+    const t99 = Math.floor(Math.min(W128 * p99.thresholdRatio, W128 - p99.headroomTokens))
+    assert.equal(t99, 111616)
     const W32 = 32000
-    const t32 = Math.floor(Math.min(W32 * p90.thresholdRatio, W32 - O8 - p90.headroomTokens))
-    assert.equal(t32, 11712)
-    assert.equal(t32 + p90.maxTokens + 4096 <= W32, true)
-    assert.equal(t32 + O8 <= W32, true)
+    const t32 = Math.floor(Math.min(W32 * p90.thresholdRatio, W32 - p90.headroomTokens))
+    assert.equal(t32, 15616)
+    for (const [W, policy] of [[W128, p90], [W128, p99], [W32, p90]]) {
+      const threshold = Math.floor(Math.min(W * policy.thresholdRatio, W - policy.headroomTokens))
+      const room = W - threshold
+      const fitted = Math.min(policy.maxTokens, Math.floor(room - Math.min(32768, room / 4)))
+      assert.ok(fitted >= policy.minSummaryTokens, `fitted ${fitted} < minSummaryTokens ${policy.minSummaryTokens}`)
+      assert.ok(policy.minSummaryTokens <= policy.maxTokens)
+    }
   })
 
   it('压低 maxTokens 时同步收敛 minSummaryTokens，满足宿主 resolveCompactSpec 校验（67% + 1M 窗口）', () => {
@@ -416,6 +416,15 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
     }
     assert.equal(checkPolicy(adjusted, 1000000), 670000, '67% 触发意图仍生效')
     assert.equal(checkPolicy(adjusted.modelPolicies[0], 1000000), 670000)
+    assert.equal(adjusted.maxTokens, 32768)
+    assert.equal(adjusted.minSummaryTokens, 12288, 'minSummaryTokens 收敛到安全下限，避免高百分比被宿主校验拒绝')
+    for (const percent of [67, 90, 99]) {
+      const p = buildThresholdAdjustedConfig(hostConfig, percent)
+      for (const contextWindow of [1000000, 128000, 32000]) {
+        checkPolicy(p, contextWindow)
+        checkPolicy(p.modelPolicies[0], contextWindow)
+      }
+    }
   })
 
   it('effectiveThresholdPercent 只接受 1–99 整数；其余视为不控制（0）', () => {
@@ -477,19 +486,20 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
     const originalConfig = env.engine.config
     const live = { compactReplaceNative: true, compactThresholdPercent: 0 }
     const kernelArgs = []
-    const handle = installCompactionOverride({ ctx: env.ctx, getLive: () => live, dataDirOf: () => dataDir, warn: () => {}, runProgressSummaryImpl: async (args) => { kernelArgs.push(args); return { ok: true, markdown: '## Goal\n摘要', maxTokens: 8192 } } })
+    const handle = installCompactionOverride({ ctx: env.ctx, getLive: () => live, dataDirOf: () => dataDir, warn: () => {}, runProgressSummaryImpl: async (args) => { kernelArgs.push(args); return { ok: true, markdown: '## Goal\n摘要', maxTokens: 32768 } } })
     assert.equal(env.engine.config, originalConfig)
     assert.equal(env.engine.config.thresholdRatio, 0.8)
 
     live.compactThresholdPercent = 40
     assert.equal(env.engine.config.thresholdRatio, 0.4)
-    assert.equal(env.engine.config.headroomTokens, 12288)
+    assert.equal(env.engine.config.headroomTokens, 16384)
     assert.equal(env.engine.config.retainRatio, 0.16)
-    assert.equal(env.engine.config.maxTokens, 8192)
+    assert.equal(env.engine.config.maxTokens, 32768)
     assert.equal(env.engine.config.summarizationProvider, originalConfig.summarizationProvider)
+    assert.equal(env.engine.config.minSummaryTokens, 12288)
     const r = await env.engine.summarize(env.input, env.agent)
     assert.equal(kernelArgs.length, 1)
-    assert.equal(r.maxTokens, 8192)
+    assert.equal(r.maxTokens, 32768)
 
     live.compactThresholdPercent = 10
     assert.equal(env.engine.config.thresholdRatio, 0.1)
@@ -670,10 +680,10 @@ describe('工具输出自动裁剪与 compactReplaceNative 解耦（token 保护
 
     const manual = makePruneSession(['user', 1000, 'user', ...Array(5).fill(1000)])
     const manualResult = pruneOldToolResults({ session: manual.session, keepTokens: 0, minPruneTokens: 0 })
-    assert.equal(manualResult.pruned, 1, '手动 pruneOldToolResults 只清旧轮 1 条')
+    assert.equal(manualResult.pruned, 5, '手动 pruneOldToolResults 清掉 5 条，只留最新一步 1 条')
   })
 
-  it('compactReplaceNative: false 且 autoPruneToolResults 未设时 pre-step 与压缩后都裁剪旧轮、最新用户轮不动', async (t) => {
+  it('compactReplaceNative: false 且 autoPruneToolResults 未设时 pre-step 与压缩后都裁剪旧工具输出、最新一步不动', async (t) => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-prune-default-on-'))
     t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
     const env = makeEnv()
@@ -683,7 +693,7 @@ describe('工具输出自动裁剪与 compactReplaceNative 解耦（token 保护
 
     const pre = makePruneSession(['user', 1000, 1000, 'user', ...Array(30).fill(1000)])
     await runPreStep(env, pre.session)
-    assert.equal(countPruned(pre.appended), 2, '旧轮 2 条清掉，最新用户轮 30 条全部保留')
+    assert.equal(countPruned(pre.appended), 31, '32 条中除最新一步 1 条外全部清理，不再按真实用户轮整轮豁免')
 
     const post = makePruneSession(['user', 1000, 'user', 1000])
     await env.engine.compactRegion(1, 2, { session: post.session })

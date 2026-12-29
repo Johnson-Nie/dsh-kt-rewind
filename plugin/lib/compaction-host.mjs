@@ -97,7 +97,7 @@ function completeRouteOf(provider, model) {
 }
 
 /**
- * 解析压缩策略：与宿主 BasicCompactionEngine 对齐（会话目标路由 → modelPolicies / 顶层 summarizationProvider/Model → 默认模型），maxTokens 封顶 8192。
+ * 解析压缩策略：与宿主 BasicCompactionEngine 对齐（会话目标路由 → modelPolicies / 顶层 summarizationProvider/Model → 默认模型），maxTokens 封顶 SAFE_SUMMARY_MAX_TOKENS（32768）。
  * @param {any} ctx - 插件上下文。
  * @param {any} engine - 原生压缩引擎实例。
  * @param {any} agent - agent（可空）。
@@ -171,7 +171,7 @@ function findCompactionEngine(ctx) {
 }
 
 /**
- * 手动/引擎共用的摘要路由解析：引擎 policy（含 summarizationProvider/modelPolicies）优先，否则 agentDefaultModel + 4096；上限一律 <= 8192。
+ * 手动/引擎共用的摘要路由解析：引擎 policy（含 summarizationProvider/modelPolicies）优先，否则 agentDefaultModel + 4096；上限一律 <= SAFE_SUMMARY_MAX_TOKENS（32768）。
  * @param {any} ctx - 插件上下文。
  * @returns {{provider?: string, model?: string, maxTokens?: number, error?: string}} 选择或错误。
  */
@@ -235,7 +235,7 @@ async function iterateStream(streamLike) {
 }
 
 /**
- * 单次压缩摘要模型调用：绝不传 tools/toolHistory，传 purpose='compaction' 与 sessionId（若有），maxTokens<=8192。
+ * 单次压缩摘要模型调用：绝不传 tools/toolHistory，传 purpose='compaction' 与 sessionId（若有），maxTokens<=32768。
  * 超时与外部队 abort 联动中止内部 AbortController；任何非完整正常结果一律返回 { ok:false, error }。
  */
 async function callProgressModelOnce({ llm, selection, system, user, timeoutMs, sessionId, signal }) {

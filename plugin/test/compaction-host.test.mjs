@@ -388,7 +388,7 @@ const kToolResult = (seq, text, callId) => ({
 })
 
 describe('runProgressSummary（共享进度摘要内核）', () => {
-  it('单次请求硬约束：不传 tools/toolHistory，传 sessionId/purpose/maxTokens<=8192；剥离 markdown 围栏并返回纯进度摘要（无硬规则区/无标签包装）与 usage', async (t) => {
+  it('单次请求硬约束：不传 tools/toolHistory，传 sessionId/purpose/maxTokens<=32768；剥离 markdown 围栏并返回纯进度摘要（无硬规则区/无标签包装）与 usage', async (t) => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-kernel-'))
     t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
     for (const withPrepareCall of [false, true]) {
@@ -417,8 +417,8 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
       assert.equal('toolHistory' in opt, false)
       assert.equal(opt.sessionId, 'sess-kernel-1')
       assert.equal(opt.purpose, 'compaction')
-      assert.equal(opt.maxTokens, 8192, 'maxTokens 封顶 8192')
-      assert.ok(opt.maxTokens <= 8192)
+      assert.equal(opt.maxTokens, 32768, 'maxTokens 封顶 32768，不再压到 8192 导致含推理的摘要被截断')
+      assert.ok(opt.maxTokens <= 32768)
       assert.match(opt.messages.at(-1).content[0].text, /〔seq:2〕 \[User\] 实现 X 的需求/u)
       assert.equal(opt.messages.at(-1).content[0].text.includes('<previous-summary>'), false, '无 previousSummary 用 initial 模式')
     }
@@ -726,7 +726,7 @@ describe('summarizeEngineWithGuide（兼容包装：内部走共享内核）', (
     return { args: { ctx, engine, input, agent, signal: undefined, dataDir: '/tmp/kt-test-nonexistent-dir' }, msgs, llm }
   }
 
-  it('调用 llm.stream 不传 tools 与 toolHistory，传 purpose/sessionId，maxTokens 封顶 8192', async () => {
+  it('调用 llm.stream 不传 tools 与 toolHistory，传 purpose/sessionId，maxTokens 封顶 32768', async () => {
     const llm = makeEngineStreamLlm()
     const { args } = makeEngineArgs(llm, {
       tools: [{ name: 'bash', description: 'run shell', parameters: { type: 'object' } }],
@@ -739,8 +739,8 @@ describe('summarizeEngineWithGuide（兼容包装：内部走共享内核）', (
     assert.equal('toolHistory' in llm.calls[0], false)
     assert.equal(llm.calls[0].purpose, 'compaction')
     assert.equal(llm.calls[0].sessionId, 'session-engine-test')
-    assert.equal(llm.calls[0].maxTokens, 8192)
-    assert.equal(res.result.maxTokens, 8192)
+    assert.equal(llm.calls[0].maxTokens, 32768)
+    assert.equal(res.result.maxTokens, 32768)
   })
 
   it('兼容契约：返回 { ok:true, result: { summary:[{type:"text",text:markdown}], ... } }，不拼机械保留附录', async () => {
