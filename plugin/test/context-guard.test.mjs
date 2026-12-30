@@ -7,7 +7,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import YAML, { parseDocument } from 'yaml'
-import { createContextGuard, parsePatchServerNames, resolveProfileName, LOAD_MCP_TOOL_NAME, mountScopedPlugin, isFiberDisposed } from '../lib/context-guard.mjs'
+import { createContextGuard, parsePatchServerNames, resolveProfileName, LOAD_MCP_TOOL_NAME, mountScopedPlugin, canMountScopedPlugin, isFiberDisposed } from '../lib/context-guard.mjs'
 import { mountPlugin } from './helpers/ctx-harness.mjs'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 
@@ -42,6 +42,22 @@ describe('Cordis 4.3.1-alpha.1 / DSH 0.4.1-alpha.1 兼容辅助', () => {
     assert.equal(mountScopedPlugin(legacy, plugin, config), 'legacy-fiber')
     assert.deepEqual(calls.map(call => call[0]), ['use', 'plugin'])
     assert.throws(() => mountScopedPlugin({}, plugin, config), /ctx\.use \/ ctx\.plugin/)
+  })
+
+  it('mountScopedPlugin / canMountScopedPlugin：旧 Cordis 4.3.0 受限代理读取 ctx.use 抛错时仍安全回退 ctx.plugin', () => {
+    const calls = []
+    const plugin = () => {}
+    const legacyProxy = new Proxy({ plugin(p, c) { calls.push(['plugin', p, c]); return 'legacy-proxy-fiber' } }, {
+      get(target, prop, receiver) {
+        if (prop === 'use') throw new Error('cannot get property "use" without inject')
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    assert.equal(canMountScopedPlugin(legacyProxy), true)
+    assert.equal(mountScopedPlugin(legacyProxy, plugin, { a: 1 }), 'legacy-proxy-fiber')
+    assert.deepEqual(calls, [['plugin', plugin, { a: 1 }]])
+    const badProxy = new Proxy({}, { get(target, prop, receiver) { if (prop === 'use') throw new Error('boom'); return Reflect.get(target, prop, receiver) } })
+    assert.equal(canMountScopedPlugin(badProxy), false)
   })
 
   it('isFiberDisposed：新宿主读 isDisposed，旧宿主回退 uid === null', () => {

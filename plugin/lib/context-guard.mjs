@@ -33,9 +33,24 @@ const MCP_PLUGIN_NAME = '@deepseek-ai/dsh-mcp-client'
  * @returns {any} 可 await 的 fiber 句柄。
  */
 export function mountScopedPlugin(scope, plugin, config) {
-  if (scope && typeof scope.use === 'function') return scope.use(plugin, config)
-  if (scope && typeof scope.plugin === 'function') return scope.plugin(plugin, config)
+  // 注意：旧 Cordis 4.3.0 的 ctx 是受限代理，直接读取不存在的 `ctx.use` 会抛
+  // `cannot get property "use" without inject`，所以必须先用 `in` 安全探测再取值。
+  if (scope && (typeof scope === 'object' || typeof scope === 'function')) {
+    if ('use' in scope && typeof scope.use === 'function') return scope.use(plugin, config)
+    if ('plugin' in scope && typeof scope.plugin === 'function') return scope.plugin(plugin, config)
+  }
   throw new TypeError('宿主上下文不支持 ctx.use / ctx.plugin')
+}
+
+/**
+ * 宿主上下文是否具备挂载子插件的能力（同样先用 `in` 探测，避免旧 Cordis 受限代理抛错）。
+ * @param {any} scope - 上下文。
+ * @returns {boolean} 是否可挂载。
+ */
+export function canMountScopedPlugin(scope) {
+  if (!scope || (typeof scope !== 'object' && typeof scope !== 'function')) return false
+  if ('use' in scope && typeof scope.use === 'function') return true
+  return 'plugin' in scope && typeof scope.plugin === 'function'
 }
 
 /**
@@ -1296,7 +1311,7 @@ export function createContextGuard({ ctx, dataDir, logger, warn: warnOpt, patchF
     }
 
     const agent = opts.agent && typeof opts.agent === 'object' ? opts.agent : findAgentBySessionId(sid)
-    if (!agent || !agent.ctx || (typeof agent.ctx.use !== 'function' && typeof agent.ctx.plugin !== 'function')) {
+    if (!agent || !agent.ctx || !canMountScopedPlugin(agent.ctx)) {
       return { ok: false, pending: true, server: serverName, toolCount: 0, loadedTools: [], message: 'agent 尚未就绪，已登记待创建后自动挂载' }
     }
     if (sessionIdOfAgent(agent)) extraAgents.set(sessionIdOfAgent(agent), agent)

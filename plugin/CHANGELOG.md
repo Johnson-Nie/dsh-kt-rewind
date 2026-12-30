@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.8 — 2026-12-30
+
+- **修复旧宿主 Cordis 4.3.0 读取 `ctx.use` 抛错导致插件加载失败**：`mountScopedPlugin` / `canMountScopedPlugin` 改为先用 `in` 安全探测 `use` / `plugin` 再取值，避免旧 Cordis 受限代理直接读取不存在的 `ctx.use` 时抛 `cannot get property "use" without inject`；`index.mjs` 的 Remote 服务挂载统一复用该 helper。
+- 验证：在 `@deepseek-ai/dsh-*@0.4.0-rc.2` + `@deepseek-ai/cordis@4.3.0` 依赖下 `npm run verify` 490 单测 + 7 集成 + 52 客户端全过、lint 0 警告；新增旧 Cordis 受限代理回归用例。
+
 ## 0.4.7 — 2026-12-29
 
 - **适配 DSH 0.4.1-alpha.1 / Cordis 4.3.1-alpha.1**：子插件挂载优先走 `ctx.use()`（旧宿主回退 `ctx.plugin()`）；fiber 失效判断优先读 `isDisposed`（旧宿主回退 `uid === null`）；客户端消息动作的忙闲判断改读 `SessionSnapshot.inbox.hasUnsettled`（兼容旧版 `pendingSubmissions`）。devDependencies 升到 `0.4.1-alpha.1`，peer/engines 显式声明 `>=0.4.1-alpha.1 <0.5.0-0`。
