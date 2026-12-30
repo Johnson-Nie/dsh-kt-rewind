@@ -58,6 +58,7 @@ describe('Cordis 4.3.1-alpha.1 / DSH 0.4.1-alpha.1 兼容辅助', () => {
     assert.deepEqual(calls, [['plugin', plugin, { a: 1 }]])
     const badProxy = new Proxy({}, { get(target, prop, receiver) { if (prop === 'use') throw new Error('boom'); return Reflect.get(target, prop, receiver) } })
     assert.equal(canMountScopedPlugin(badProxy), false)
+    assert.throws(() => mountScopedPlugin(badProxy, plugin, {}), /ctx\.use \/ ctx\.plugin/)
   })
 
   it('isFiberDisposed：新宿主读 isDisposed，旧宿主回退 uid === null', () => {

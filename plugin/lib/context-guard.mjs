@@ -32,14 +32,23 @@ const MCP_PLUGIN_NAME = '@deepseek-ai/dsh-mcp-client'
  * @param {any} config - 插件配置。
  * @returns {any} 可 await 的 fiber 句柄。
  */
+/**
+ * 解析上下文可用的子插件挂载方法。旧 Cordis 4.3.0 的 ctx 是受限代理，直接读取不存在的
+ * `ctx.use` 会抛 `cannot get property "use" without inject`，所以必须先用 `in` 安全探测再取值。
+ * @param {any} scope - 上下文。
+ * @returns {'use' | 'plugin' | null} 可用方法名。
+ */
+function resolveMountMethod(scope) {
+  if (!scope || (typeof scope !== 'object' && typeof scope !== 'function')) return null
+  if ('use' in scope && typeof scope.use === 'function') return 'use'
+  if ('plugin' in scope && typeof scope.plugin === 'function') return 'plugin'
+  return null
+}
+
 export function mountScopedPlugin(scope, plugin, config) {
-  // 注意：旧 Cordis 4.3.0 的 ctx 是受限代理，直接读取不存在的 `ctx.use` 会抛
-  // `cannot get property "use" without inject`，所以必须先用 `in` 安全探测再取值。
-  if (scope && (typeof scope === 'object' || typeof scope === 'function')) {
-    if ('use' in scope && typeof scope.use === 'function') return scope.use(plugin, config)
-    if ('plugin' in scope && typeof scope.plugin === 'function') return scope.plugin(plugin, config)
-  }
-  throw new TypeError('宿主上下文不支持 ctx.use / ctx.plugin')
+  const method = resolveMountMethod(scope)
+  if (!method) throw new TypeError('宿主上下文不支持 ctx.use / ctx.plugin')
+  return scope[method](plugin, config)
 }
 
 /**
@@ -48,9 +57,7 @@ export function mountScopedPlugin(scope, plugin, config) {
  * @returns {boolean} 是否可挂载。
  */
 export function canMountScopedPlugin(scope) {
-  if (!scope || (typeof scope !== 'object' && typeof scope !== 'function')) return false
-  if ('use' in scope && typeof scope.use === 'function') return true
-  return 'plugin' in scope && typeof scope.plugin === 'function'
+  return resolveMountMethod(scope) !== null
 }
 
 /**
