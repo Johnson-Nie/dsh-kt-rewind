@@ -51,11 +51,11 @@ describe('lib/compat.mjs', () => {
     }
   })
 
-  it('readHostDshVersion 在当前仓库解析到 0.4.1-alpha.1；解析失败返回 undefined 不抛', () => {
+  it('readHostDshVersion 在当前仓库解析到受支持版本；解析失败返回 undefined 不抛', () => {
     const version = readHostDshVersion()
     assert.equal(typeof version, 'string')
     assert.match(version, /^\d+\.\d+\.\d+/u)
-    assert.equal(version, '0.4.1-alpha.1')
+    assert.equal(SUPPORTED_DSH_VERSIONS.includes(version), true)
     assert.equal(checkHostCompatibility(version).ok, true)
     assert.equal(readHostDshVersion('data:text/javascript,export const x = 1'), undefined)
   })

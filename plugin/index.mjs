@@ -68,7 +68,7 @@ import { createPrecompactManager, sameSeqList } from './lib/precompact.mjs'
 import { pruneOldToolResults } from './lib/tool-prune.mjs'
 import { truncateChars } from './lib/handoff.mjs'
 import { createTidyHost } from './lib/tidy-host.mjs'
-import { createContextGuard } from './lib/context-guard.mjs'
+import { createContextGuard, mountScopedPlugin } from './lib/context-guard.mjs'
 import { createToolStatusController } from './lib/tool-status.mjs'
 import { createSquadMode } from './lib/squad-mode.mjs'
 import { installDirectorRecovery } from './lib/director-recovery.mjs'
@@ -1764,8 +1764,7 @@ export async function apply(ctx, config = {}) {
       return tidyHost.callOp(opJson, 'ui')
     },
   }
-  const mountService = typeof ctx.use === 'function' ? ctx.use.bind(ctx) : ctx.plugin.bind(ctx)
-  await mountService(KtRewindRemoteService, remoteDeps)
+  await mountScopedPlugin(ctx, KtRewindRemoteService, remoteDeps)
 
   // 可选自动整理：启动 5 秒后一次 + 按 checkIntervalMinutes 定时（timer unref，不阻塞退出）。
   try {
