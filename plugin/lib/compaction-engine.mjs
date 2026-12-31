@@ -198,7 +198,7 @@ function fittedMinSummaryTokens(value, maxTokens) {
  *   modelPolicies 同样处理；
  * - 保留尾部比例降到 min(原 retainRatio, ratio/2)，并去掉绝对 retainTokens，保证 retain < threshold（例如 10% → 保留最近 5%）；
  * - modelPolicies 中的阈值/余量/保留/摘要上限逐项同步覆盖，其余字段（summarization 等）原样保留。
- * 实际触发阈值仍由宿主公式 floor(min(W×ratio, W−输出预留−headroomTokens)) 计算，
+ * 实际触发阈值仍由宿主公式 floor(min(W×ratio, W−headroomTokens)) 计算，
  * 因此填得过高时会先顶到 (W−输出预留−16384)/W 的安全上限。
  * @param {Record<string, any>} config - 原 ResolvedConfig。
  * @param {number | {percent?: unknown, tokens?: unknown, contextWindow?: number}} percentOrOptions - 百分比（兼容旧调用）或绝对 token 选项。

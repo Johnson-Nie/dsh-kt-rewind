@@ -11,13 +11,13 @@ export const SUMMARY_DOC_HEADINGS = Object.freeze([
 
 export function isHandoffDocumentText(text) {
   const source = String(text ?? '').trimStart()
-  return source.startsWith('## 交接') && source.includes('来源会话 ID：')
+  return source.startsWith('## 交接') && (source.includes('来源会话 ID：') || source.includes('## 下一步任务'))
 }
 
 export function isGeneratedSummaryLike(text) {
   const source = String(text ?? '').trimStart()
   if (source === '') return false
-  if (source.startsWith('<compacted-summary>') || source.includes('</compacted-summary>')) return true
+  if (source.startsWith('<compacted-summary>')) return true
   // 必须 7 个标题各自独占一整行、按模板顺序全部出现；普通用户消息里顺手提到几个小标题不会被误判。
   const lines = source.split('\n').map(line => line.trimEnd())
   let next = 0

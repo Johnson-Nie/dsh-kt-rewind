@@ -77,7 +77,9 @@ export interface KtRewindConfig {
   /** 压缩后保留的尾部原文 token 数，整数 2000–200000（默认 20000）。 */
   compactKeepTokens?: number
   /** 压缩规则块预算 token 数，整数 2000–64000（默认 16000）。 */
-  compactRuleBudgetTokens?: number
+  pressureWarnSteps?: boolean
+  pressureWarnImages?: boolean
+  pressureWarnTokens?: boolean
   /** 压缩摘要单批 token 上限，整数 10000–200000（默认 80000）。 */
   compactSummaryBatchTokens?: number
   /** 压缩在后台执行（默认 true）。 */

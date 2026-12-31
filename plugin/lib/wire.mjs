@@ -2,7 +2,7 @@
 // REWIND_INVOCATIONS 描述符同形；host ./typert 清单与 client Remote 共用）。
 //
 // service/namespace: 'ktRewind'
-// 14 个描述符：
+// 13 个描述符：
 //   listCheckpoints(sessionId)、rewindTo(sessionId, seq)、retryTurn(sessionId, seq)、deleteMessage(sessionId, seq)、
 //   deleteTurn(sessionId, seq)、withdrawMessage(sessionId, seq)、undo(sessionId)、
 //   handoffSession(sessionId, focus)、handoffOptions(sessionId)、
