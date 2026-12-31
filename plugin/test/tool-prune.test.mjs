@@ -450,3 +450,33 @@ describe('pruneOldToolResultsWithDigest（旧工具输出清理时 AI 压成一�
     assert.ok(fb.some(t => t.startsWith('[tool output cleared to save context:') && !t.includes('AI 压缩为一句结论')), '压缩失败回退原占位，不编造结论')
   })
 })
+
+describe('pruneOldToolResultsWithDigest 取消与等待期变化', () => {
+  it('signal 已取消时直接返回不写会话；等待期间节点原文变化则跳过该候选', async () => {
+    const entries = ['user', ...Array.from({ length: 24 }, () => ({ chars: 3000, tokens: 1000 }))]
+    const a = makeFakeSession(entries)
+    const controller = new AbortController()
+    controller.abort()
+    const res = await pruneOldToolResultsWithDigest({ session: a.session, tokenMeter: null, signal: controller.signal, condenseToolText: async () => ({ ok: true, text: '不应调用' }) })
+    assert.equal(res.pruned, 0)
+    assert.equal(a.appended.length, 0, '取消后不得写入任何替换事件')
+
+    const b = makeFakeSession(entries)
+    let calls = 0
+    const res2 = await pruneOldToolResultsWithDigest({
+      session: b.session, tokenMeter: null,
+      condenseToolText: async () => {
+        calls += 1
+        // 模拟等待模型摘要期间会话内容被改写：把每条工具结果原文改掉
+        if (calls === 1) {
+          for (const [seq, ev] of b.events.entries()) {
+            if (ev?.type === 'tool/result' && ev.data?.message?.content?.[0]?.type === 'text') ev.data.message.content[0].text = 'CHANGED-' + ev.data.message.content[0].text
+          }
+        }
+        return { ok: true, text: '一句结论' }
+      },
+    })
+    assert.equal(res2.pruned, 0, '等待期内容已变的候选不得再被替换')
+    assert.equal(b.appended.length, 0)
+  })
+})
