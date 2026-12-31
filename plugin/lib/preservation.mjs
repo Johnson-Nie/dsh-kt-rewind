@@ -29,7 +29,6 @@ export const TOOL_RESULT_TAIL_CHARS = 400
 export const PRESERVED_ITEM_MAX_CHARS = 6000
 /** 确定性保留附录的总字符预算（避免把摘要/压缩请求撑爆）。 */
 export const PRESERVATION_APPENDIX_MAX_CHARS = 3000
-const OMITTED_MARKER = '\n\n> [Some preserved items were omitted to fit the preservation budget. Use kt_recall / the session log to inspect the originals.]'
 
 /**
  * 把消息 content（字符串或 block 数组）转成纯文本。
@@ -158,120 +157,42 @@ export function extractProtectedSections(text) {
  * @param {string} text - 用户消息文本。
  * @returns {boolean} 是否含显式标记。
  */
-/**
- * 剥掉 Markdown 中的 Agent Preset / Working Rules 人设节（连同其正文直到下一个同级或更高级标题）。
- * 用于压缩上一轮摘要与交接参考摘要进模型前、以及最终文档落盘前，防止 A 对话的 persona 跨压缩/跨交接残留。
- * @param {string} text - Markdown 文本。
- * @returns {string} 去掉 Agent Preset 节后的文本。
- */
-function stripSectionsByHeading(text, isTargetHeading) {
-  const lines = String(text ?? '').split(/\r?\n/)
-  const out = []
-  let skipping = false
-  let skipLevel = 0
-  let fence = null
-  for (const line of lines) {
-    const trimmed = line.trim()
-    const fm = trimmed.match(/^(`{3,}|~{3,})/)
-    let isFenceLine = false
-    if (fm) {
-      isFenceLine = true
-      if (fence === null) fence = fm[1]
-      else if (fm[1][0] === fence[0] && fm[1].length >= fence.length) fence = null
-    }
-    const heading = (!isFenceLine && fence === null) ? trimmed.match(/^(#{1,6})\s+/) : null
-    if (skipping) {
-      if (heading && heading[1].length <= skipLevel) skipping = false
-      else continue
-    }
-    if (!skipping && heading && isTargetHeading(trimmed)) {
-      skipping = true
-      skipLevel = heading[1].length
-      continue
-    }
-    out.push(line)
-  }
-  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim()
-}
-
+/** 保留签名但不再按标题正则剥离/改写内容；人设节由提示词要求模型不抄写，正文一律原样传递。 */
 export function stripAgentPresetSections(text) {
-  return stripSectionsByHeading(text, (line) => AGENT_HEADING.test(line))
+  return String(text ?? '').trim()
 }
 
-/** 交接专用人设剥除：Agent Preset、Standing Instructions、Persona、人设、系统提示词等人设/系统段一律不带入新对话。 */
-const HANDOFF_PERSONA_HEADING = /^#{1,6}\s+(?:(?:Agent Preset|Standing Instructions)(?:$|\s|&|\()|(?:Persona|人设|系统提示词?)(?:$|\s|\())/i
-
+/** 保留签名但不再按标题/行正则删文；交接文本原样传递（人设段由提示词约束模型不复制）。 */
 export function stripHandoffPersonaSections(text) {
-  const withoutHeadings = stripSectionsByHeading(text, (line) => AGENT_HEADING.test(line) || HANDOFF_PERSONA_HEADING.test(line))
-  return withoutHeadings
-    .split('\n')
-    .filter((line) => {
-      const t = line.trim()
-      return !/^The (?:following|earlier) instructions from [^\n]+(?:replaces the earlier instructions|no longer apply)/i.test(t)
-        && !/^The following replaces the earlier instructions from [^\n]+$/i.test(t)
-        && !/^The earlier instructions from [^\n]+ no longer apply\.$/i.test(t)
-    })
-    .join('\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
+  return String(text ?? '').trim()
+}
+
+const SUMMARY_HEADINGS = ['## Task Overview', '## Progress', '## 技术约束与决策', '## Errors & Fixes', '## Active Context', '## Next Steps', '## Commitments & Constraints']
+
+function looksGeneratedDoc(text) {
+  const source = String(text ?? '')
+  const trimmed = source.trimStart()
+  if (trimmed.startsWith('<compacted-summary>') || source.includes('</compacted-summary>')) return true
+  if (trimmed.startsWith('## 交接') && source.includes('来源会话 ID：')) return true
+  let n = 0
+  for (const heading of SUMMARY_HEADINGS) if (source.includes(heading)) n += 1
+  return n >= 5
 }
 
 export function hasExplicitKeepMarker(text) {
-  return EXPLICIT_KEEP_MARKER.test(String(text ?? ''))
-}
-
-/**
- * 截断到最大字符数（按 Unicode 码点），保留开头并注明来源位置。
- * @param {string} text - 文本。
- * @param {number} maxChars - 最大字符数。
- * @param {string} pointer - 原文位置说明。
- * @returns {string} 结果。
- */
-function capPreservedText(text, maxChars, pointer) {
-  const chars = Array.from(String(text ?? ''))
-  if (chars.length <= maxChars) return String(text ?? '')
-  return `${chars.slice(0, maxChars).join('')}\n…[preserved item truncated at ${maxChars} chars; full original at ${pointer}]…`
-}
-
-/**
- * 裁剪送入压缩模型的工具输出文本（头 + 尾），原文仍在追加日志中。
- * @param {string} text - 工具输出文本。
- * @param {string} [pointer] - 原文位置（如 〔seq:12〕）。
- * @returns {string} 裁剪后的文本。
- */
-export function trimToolText(text, pointer) {
   const source = String(text ?? '')
-  const chars = Array.from(source)
-  const keep = TOOL_RESULT_HEAD_CHARS + TOOL_RESULT_TAIL_CHARS
-  if (chars.length <= keep) return source
-  const omitted = chars.length - keep
-  const where = pointer !== undefined && pointer !== '' ? `full original at ${pointer}; use kt_recall to inspect` : 'full original is in the session log; use kt_recall keyword search to inspect'
-  return `${chars.slice(0, TOOL_RESULT_HEAD_CHARS).join('')}\n…[tool output trimmed for compaction input: omitted ${omitted} chars; ${where}]…\n${chars.slice(chars.length - TOOL_RESULT_TAIL_CHARS).join('')}`
+  if (looksGeneratedDoc(source)) return false
+  return EXPLICIT_KEEP_MARKER.test(source)
 }
 
-/**
- * 克隆压缩输入消息，裁剪 role='tool' 消息里过长的文本块/字符串；不修改原消息/会话。
- * @param {readonly any[]} messages - 送入压缩模型的消息。
- * @returns {any[]} 新消息数组。
- */
+/** 保留签名但不再裁切工具输出：原样返回全文（超长输出由证据视图整条未纳入提示处理）。 */
+export function trimToolText(text, _pointer) {
+  return String(text ?? '')
+}
+
+/** 保留签名但不再裁剪：原样返回消息（不修改原消息）。 */
 export function trimToolMessagesForSummarization(messages) {
-  return (Array.isArray(messages) ? messages : []).map((message) => {
-    if (!message || message.role !== 'tool') return message
-    if (typeof message.content === 'string') {
-      const trimmed = trimToolText(message.content)
-      return trimmed !== message.content ? { ...message, content: trimmed } : message
-    }
-    if (!Array.isArray(message.content)) return message
-    let changed = false
-    const content = message.content.map((block) => {
-      if (block && block.type === 'text' && typeof block.text === 'string') {
-        const trimmed = trimToolText(block.text)
-        if (trimmed !== block.text) { changed = true; return { ...block, text: trimmed } }
-      }
-      return block
-    })
-    return changed ? { ...message, content } : message
-  })
+  return Array.isArray(messages) ? messages : []
 }
 
 function pushUnique(target, value) {
@@ -307,7 +228,7 @@ export function collectPreservationFromMessages(messages) {
       }
       if (realUser && explicit) {
         const source = `message #${index + 1}${message.id ? ` (${String(message.id)})` : ''}`
-        pinnedItems.push({ source, text: capPreservedText(text, PRESERVED_ITEM_MAX_CHARS, source) })
+        pinnedItems.push({ source, text })
       }
       continue
     }
@@ -317,7 +238,7 @@ export function collectPreservationFromMessages(messages) {
     // 显式标记只认带 source.kind='user' 的真实用户消息；宿主注入的 user 消息（技能目录等）与无 source 消息不收。
     if (message.role === 'user' && realUser && explicit) {
       const source = `message #${index + 1}${message.id ? ` (${String(message.id)})` : ''}`
-      pinnedItems.push({ source, text: capPreservedText(text, PRESERVED_ITEM_MAX_CHARS, source) })
+      pinnedItems.push({ source, text })
     }
   }
   return { agentRules, pinnedSections, pinnedItems }
@@ -348,19 +269,15 @@ export function collectPreservationFromEvents(events, seqs) {
     const explicit = hasExplicitKeepMarker(text)
     const summaryLike = isSummaryLike(text) || sourceKind === 'compact-checkpoint' || sourceKind === COMPACT_SOURCE_KIND
     if (summaryLike) {
-      if (sourceKind === 'user' && explicit) {
-        const source = `〔seq:${seq}〕`
-        pinnedItems.push({ source, text: capPreservedText(text, PRESERVED_ITEM_MAX_CHARS, source) })
-      } else {
-        const extracted = extractProtectedSections(text)
-        if (extracted.agentRules !== undefined) pushUnique(agentRules, extracted.agentRules)
-        if (extracted.pinnedItems !== undefined) pushUnique(pinnedSections, extracted.pinnedItems)
-      }
+      // 旧摘要/交接文档即使被用户粘贴或带显式标记，也只按结构提取受保护两节，不把整份生成文档当用户原话。
+      const extracted = extractProtectedSections(text)
+      if (extracted.agentRules !== undefined) pushUnique(agentRules, extracted.agentRules)
+      if (extracted.pinnedItems !== undefined) pushUnique(pinnedSections, extracted.pinnedItems)
       continue
     }
     if (sourceKind === 'user' && explicit) {
       const source = `〔seq:${seq}〕`
-      pinnedItems.push({ source, text: capPreservedText(text, PRESERVED_ITEM_MAX_CHARS, source) })
+      pinnedItems.push({ source, text })
     }
   }
   return { agentRules, pinnedSections, pinnedItems }
@@ -373,16 +290,6 @@ export function collectPreservationFromEvents(events, seqs) {
  * @param {() => void} markOmitted - 标记有内容被省略。
  * @returns {string} 可加入的文本。
  */
-function fitBudget(text, remaining, markOmitted) {
-  const chars = Array.from(text)
-  if (chars.length <= remaining) return text
-  markOmitted()
-  if (remaining < 120) return ''
-  const marker = '\n…[preserved item truncated to fit budget; use kt_recall / session log for the full text]…'
-  const avail = Math.max(0, remaining - Array.from(marker).length)
-  if (avail < 40) return ''
-  return chars.slice(0, avail).join('') + marker
-}
 
 /**
  * 归一化文本做去重比较（折叠空白、忽略大小写）。
@@ -391,6 +298,16 @@ function fitBudget(text, remaining, markOmitted) {
  */
 function normalizeForCompare(text) {
   return String(text ?? '').replace(/\s+/gu, ' ').trim().toLowerCase()
+}
+
+function normalizePinnedForCompare(text) {
+  const lines = String(text ?? '').split('\n').map(line => line.trim()).filter(Boolean)
+  const body = []
+  for (const line of lines) {
+    if (line.startsWith('- MUST KEEP')) continue
+    body.push(line.startsWith('>') ? line.slice(1).trim() : line)
+  }
+  return normalizeForCompare(body.join(' '))
 }
 
 /**
@@ -472,19 +389,16 @@ function pinnedCandidates(text, bodyText) {
  * @param {{existingText?: string, maxChars?: number}} [options] - 选项。
  * @returns {string} Markdown 附录。
  */
-export function buildPreservationAppendix(preservation, options = {}) {
-  const maxChars = Number.isFinite(options?.maxChars) && options.maxChars > 0 ? Math.trunc(options.maxChars) : PRESERVATION_APPENDIX_MAX_CHARS
-  const existingText = typeof options?.existingText === 'string' ? options.existingText : ''
+export function buildPreservationAppendix(preservation, _options = {}) {
+  const existingText = typeof _options?.existingText === 'string' ? _options.existingText : ''
   const existingSections = existingText === '' ? {} : extractProtectedSections(existingText)
   const existingRulesNorm = normalizeForCompare(existingSections.agentRules ?? '')
-  const existingPinnedNorm = normalizeForCompare(existingSections.pinnedItems ?? '')
-  let omitted = false
-  const markOmitted = () => { omitted = true }
+  const existingPinnedNorm = normalizePinnedForCompare(existingSections.pinnedItems ?? '')
   const blocks = []
-  // 工作规则：优先最新（数组末尾）的规则；按归一化文本去重（模型改写空白/格式不算新规则）
+  // 工作规则：优先最新（数组末尾）的规则；按归一化文本去重（模型改写空白/格式不算新规则）。全部整条完整带入，不做预算省略/裁切。
   const ruleBlocks = []
   const seenRules = new Set()
-  for (const rule of [...(preservation?.agentRules ?? [])].reverse()) {
+  for (const rule of (preservation?.agentRules ?? [])) {
     const text = String(rule ?? '').trim()
     const norm = normalizeForCompare(text)
     if (text === '' || norm === '' || seenRules.has(norm)) continue
@@ -493,26 +407,15 @@ export function buildPreservationAppendix(preservation, options = {}) {
     ruleBlocks.push(text)
   }
   if (ruleBlocks.length > 0) {
-    const ruleBudget = Math.min(maxChars, Math.max(300, Math.floor(maxChars * 0.6)))
-    const fitted = []
-    let used = '## Agent Preset & Working Rules (verbatim)'.length
-    for (const rule of ruleBlocks) {
-      const room = ruleBudget - used
-      if (room <= 0) { markOmitted(); break }
-      const piece = fitBudget(rule, room, markOmitted)
-      if (piece === '') continue
-      fitted.push(piece)
-      used += Array.from(piece).length + 2
-    }
-    if (fitted.length > 0) blocks.push(['## Agent Preset & Working Rules (verbatim)', ...fitted].join('\n\n'))
+    blocks.push(['## Agent Preset & Working Rules (verbatim)', ...ruleBlocks].join('\n\n'))
   }
-  // 用户点名项：最新在前；旧交接里的 pinned 节逐条拆开，按归一化文本/正文去重，避免模型改写格式后重复累积
+  // 用户点名项：全部整条完整带入；旧交接里的 pinned 节逐条拆开，按归一化文本/正文去重，避免模型改写格式后重复累积。
   const pinnedBlocks = []
   const seenPinned = new Set()
   const alreadyPinned = (candidates) => [...candidates].some(candidate => candidate.length >= 6 && existingPinnedNorm.includes(candidate))
   const isDuplicatePinned = (candidates) => [...candidates].some(candidate => seenPinned.has(candidate))
   const rememberPinned = (candidates) => { for (const candidate of candidates) seenPinned.add(candidate) }
-  const pinnedItems = [...(preservation?.pinnedItems ?? [])].reverse()
+  const pinnedItems = [...(preservation?.pinnedItems ?? [])]
   for (const item of pinnedItems) {
     const text = String(item?.text ?? '').trim()
     if (text === '') continue
@@ -533,30 +436,7 @@ export function buildPreservationAppendix(preservation, options = {}) {
     }
   }
   if (pinnedBlocks.length > 0) {
-    const usedRules = blocks.length > 0 ? Array.from(blocks[0]).length + 4 : 0
-    const pinnedBudget = maxChars - usedRules
-    const heading = '## User-Pinned Must-Keep Items (verbatim)'
-    let used = Array.from(heading).length
-    const fitted = []
-    for (const block of pinnedBlocks) {
-      const room = pinnedBudget - used
-      if (room <= 0) { markOmitted(); break }
-      const piece = fitBudget(block, room, markOmitted)
-      if (piece === '') continue
-      fitted.push(piece)
-      used += Array.from(piece).length + 2
-    }
-    if (fitted.length > 0) blocks.push([heading, ...fitted].join('\n\n'))
+    blocks.push(['## User-Pinned Must-Keep Items (verbatim)', ...pinnedBlocks].join('\n\n'))
   }
-  if (blocks.length === 0) return ''
-  let output = blocks.join('\n\n')
-  if (omitted) {
-    const marker = OMITTED_MARKER.trim()
-    const room = maxChars - Array.from(output).length - 2
-    if (room >= Array.from(marker).length) output += `\n\n${marker}`
-  }
-  // 兜底总预算（极端情况：标题/标记占比超限）
-  const outChars = Array.from(output)
-  if (outChars.length > maxChars) output = outChars.slice(0, maxChars).join('')
-  return output
+  return blocks.join('\n\n')
 }

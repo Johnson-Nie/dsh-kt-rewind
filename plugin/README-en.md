@@ -34,7 +34,9 @@ Rewinds and deletions hide content from the model context and UI; original event
 
 ## Configuration
 
-**Settings → "对话整理" (Conversation Tidy)**: 智能压缩 (KT handoff compaction engine, trigger percentage, preservation document), 会话整理 (archive/trash policies), 回收站 (trash), 上下文守护 (on-demand MCP loading). Changes apply immediately; restart DSH after first install or upgrade.
+**Settings → "对话整理" (Conversation Tidy)**: 智能压缩 (KT handoff compaction engine, trigger percentage or absolute token threshold, usage readback with offloaded-image count, preservation document), 会话整理 (archive/trash policies), 回收站 (trash), 上下文守护 (on-demand MCP loading). Changes apply immediately; restart DSH after first install or upgrade.
+
+Compaction uses a 7-section handoff summary skeleton and an absolute threshold resolved against the active session's context window; when the configured threshold exceeds the safe headroom cap, the settings page echoes the effective value. Tool outputs in summaries and parent-session excerpts are sanitized as untrusted text, and `agent/pre-step` emits step-count, image-byte, and token-ratio warnings with no extra model calls.
 
 `subagentModelSync` defaults to `off` (Settings → "对话整理" → "智能压缩" → "子 agent 模型授权"). Setting `mirror` or `prune-only` widens the models available to subagents and persists the allowlist to the profile patch; disabling sync or uninstalling does not restore the previous manual list. See [subagent model sync](docs/subagent-model-sync.md).
 

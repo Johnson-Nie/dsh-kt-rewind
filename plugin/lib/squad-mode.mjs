@@ -10,11 +10,21 @@
 //    而 Host 层监听器无 scope 标签（scopeOf(ctx) === undefined），会收到全部 agent 调用。
 //    因此在这里拦截「小队家族子代理再派 subagent」并兜底替换意外继承 squad persona 的子代理。
 
+import os from 'node:os'
+import path from 'node:path'
 import { SETTINGS_NS } from './constants.mjs'
 import { SQUAD_PRESET_ID, buildSquadPresetDefinition } from './squad-preset.mjs'
+import {
+  ensureSquadStateDir,
+  pruneSquadStateDirs,
+  squadLedgerCliPath,
+  squadStateDir,
+} from './squad-state.mjs'
 
 const LEAF_TOOLS = new Set(['subagent', 'subagent_fork'])
 const PERSONA_PREFIX_SECTION = 'deployment:persona-prefix'
+const SQUAD_MEMBER_SECTION = 'squad:member'
+const SQUAD_CONTEXT_SECTION = 'squad:context'
 const DEFAULT_VERIFY_DELAY_MS = 1500
 
 const EXECUTOR_PERSONA = [
@@ -24,6 +34,34 @@ const EXECUTOR_PERSONA = [
   '不要直接找用户对话，不要向用户提问；有阻塞、歧义或需要决策的事写进最终回报由上级转达。',
   '完成工单全部要求并跑过验收检查后再收尾，最终一次性回报：改了哪些文件、跑了哪些验证命令及结果、遗留问题或风险。',
 ].join('\n')
+
+function leadContextText(stateDir, cliPath) {
+  return [
+    '## 小队运行环境（插件注入）',
+    `- 状态目录：${stateDir}`,
+    `- 共享验证台账：${squadLedgerPathFromDir(stateDir)}（你只读；子代理用 CLI 读写）`,
+    `- 台账 CLI：${cliPath}`,
+  ].join('\n')
+}
+
+function squadLedgerPathFromDir(stateDir) {
+  return path.join(stateDir, 'ledger.jsonl')
+}
+
+function memberContractText(stateDir, cliPath) {
+  const ledger = squadLedgerPathFromDir(stateDir)
+  return [
+    '## 小队共享协作契约（你是小队成员，不是队长）',
+    '- 开工前先 `team_task_list` / `team_task_get` 读任务（task id 在给你的派单消息里），用 `team_task_update` action="claim"（带 expected_revision）认领自己的任务；只做自己认领的任务，禁止再派子代理。',
+    '- 任务描述的「目标 / 验收标准 / write_scopes / blocked_by」是唯一契约；只在 write_scopes 范围内改动，越界先消息队长。',
+    '- 板上其他任务与证据都可读；接口/事实问题可直接 `send_message` 给 `list_agents` 里的同伴。发现拆分遗漏可在板上 `team_task_create` 建跟进任务（带 blocked_by）并消息队长，派单权在队长。',
+    '- 共享事实、进度、证据写回任务板（`team_task_update` action="edit" 追加到任务描述），不要只留在最终回报里。',
+    `- 验证复用：跑验证前先查台账 \`${cliPath} check --cmd "<验证命令>" --cwd <工作区> --ledger ${ledger}\`；reusable=true 直接引用绿记录，不重跑。真正跑了就 \`${cliPath} record --task <id> --cmd "<命令>" --exit <退出码> --cwd <工作区> --scope <范围> --ledger ${ledger}\` 记账。指纹变了只重跑与改动文件相交的命令；最终交付前跑一次全量。`,
+    '- 完成前：把「证据」块（改动文件、验证命令+退出码+指纹/台账记录、遗留风险）追加进任务描述，再 `team_task_update` action="complete"（带当前 revision），最后 `send_message` 通知队长（一行：task id + 结论 + 证据位置）。',
+    '- 阻塞或需要决策：在任务描述写明阻塞原因并 `send_message` 队长，不要向用户提问。',
+    `- 状态目录：${stateDir}`,
+  ].join('\n')
+}
 
 function messageOf(error) {
   return error instanceof Error ? error.message : String(error)
@@ -102,8 +140,20 @@ export function isSquadDescendant(ctx, agent, lookupHeader = makeHeaderLookup(ct
  * @param {(service: any, definition: object) => Promise<() => Promise<void>|void>} [deps.registerOverride] - 测试用注入点。
  * @param {number} [deps.verifyDelayMs] - 注册后 broken 诊断延迟毫秒数（默认 1500，避开插件自身 activation 帧）。
  */
-export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDelayMs = DEFAULT_VERIFY_DELAY_MS } = {}) {
+export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDelayMs = DEFAULT_VERIFY_DELAY_MS, dataDirOf, dataDir } = {}) {
   const logWarn = typeof warn === 'function' ? warn : () => {}
+  const lookupHeader = makeHeaderLookup(ctx)
+  const hasExplicitDataDir = typeof dataDirOf === 'function' || (typeof dataDir === 'string' && dataDir.length > 0)
+  const resolveDataDir = () => {
+    try {
+      if (typeof dataDirOf === 'function') {
+        const d = dataDirOf()
+        if (typeof d === 'string' && d) return d
+      }
+      if (typeof dataDir === 'string' && dataDir) return dataDir
+    } catch { /* fallthrough */ }
+    return path.join(os.tmpdir(), 'kt-rewind-squad')
+  }
 
   let disposed = false
   let mountSeq = 0
@@ -143,24 +193,99 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
     return !isSquadDescendant(ctx, agent)
   }
 
+  function rootSessionIdOf(agent) {
+    const header = agent?.session?.header
+    if (!header) return undefined
+    let id = header.id
+    let pid = header.parentSession
+    const seen = new Set()
+    while (pid && !seen.has(pid) && seen.size < 32) {
+      seen.add(pid)
+      id = pid
+      const ph = lookupHeader(pid)
+      if (!ph) break
+      pid = ph.parentSession
+    }
+    return id
+  }
+
+  function addSection(agent, def) {
+    const systemPrompt = agent.ctx?.get?.('systemPrompt')
+    if (!systemPrompt || typeof systemPrompt.section !== 'function') return
+    const removeSection = systemPrompt.section(def)
+    if (typeof removeSection === 'function') sectionDisposers.add(removeSection)
+  }
+
   const removeAgentCreated = ctx.on('agent/created', ({ agent }) => {
-    queueMicrotask(() => {
+    queueMicrotask(async () => {
       if (disposed || !agent || handledAgents.has(agent)) return
       const header = agent.session?.header
-      if (!header || (depthOf(agent, header) === 0 && !header.parentSession)) return
-      if (currentPresetId(ctx, agent) !== SQUAD_PRESET_ID) return
+      if (!header) return
+      const isRoot = depthOf(agent, header) === 0 && !header.parentSession
+      const presetId = currentPresetId(ctx, agent)
+
+      if (isRoot) {
+        if (presetId !== SQUAD_PRESET_ID) return
+        handledAgents.add(agent)
+        // 先同步注册环境段与状态目录，再异步开启 Team 模式，避免首轮系统提示组装抢跑。
+        let stateDir = null
+        try {
+          stateDir = ensureSquadStateDir(resolveDataDir(), header.id)
+          if (hasExplicitDataDir) pruneSquadStateDirs(resolveDataDir(), { exclude: [path.basename(stateDir)] })
+        } catch (error) {
+          logWarn(`squad-mode: 创建小队状态目录失败：${messageOf(error)}`)
+        }
+        if (stateDir) {
+          try {
+            const cliPath = squadLedgerCliPath(resolveDataDir())
+            addSection(agent, {
+              name: SQUAD_CONTEXT_SECTION,
+              order: agent.ctx?.get?.('systemPrompt')?.getSectionOrder?.('DEPLOYMENT_PERSONA_PREFIX') ?? 0,
+              text: leadContextText(stateDir, cliPath),
+            })
+          } catch (error) {
+            logWarn(`squad-mode: 注入小队环境段失败：${messageOf(error)}`)
+          }
+        }
+        try {
+          const teams = ctx.get('agentTeams')
+          if (teams && typeof teams.setEnabled === 'function') {
+            const already = typeof teams.isEnabled === 'function' ? teams.isEnabled(agent) : false
+            if (already !== true) await teams.setEnabled(agent, true)
+          }
+        } catch (error) {
+          logWarn(`squad-mode: 自动开启 Team 模式失败：${messageOf(error)}`)
+        }
+        return
+      }
+
+      if (!isSquadDescendant(ctx, agent, lookupHeader)) return
+      handledAgents.add(agent)
       try {
         const systemPrompt = agent.ctx?.get?.('systemPrompt')
         if (!systemPrompt || typeof systemPrompt.section !== 'function') return
-        handledAgents.add(agent)
-        const removeSection = systemPrompt.section({
-          name: PERSONA_PREFIX_SECTION,
-          order: systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'),
-          text: EXECUTOR_PERSONA,
+        const baseOrder = typeof systemPrompt.getSectionOrder === 'function'
+          ? systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX')
+          : 0
+        if (presetId === SQUAD_PRESET_ID) {
+          // 兜底：意外继承 squad 人设的非根子代理覆写执行者人设。
+          addSection(agent, { name: PERSONA_PREFIX_SECTION, order: baseOrder, text: EXECUTOR_PERSONA })
+        }
+        let stateDir = null
+        try {
+          const rootId = rootSessionIdOf(agent)
+          stateDir = ensureSquadStateDir(resolveDataDir(), rootId)
+        } catch (error) {
+          logWarn(`squad-mode: 准备小队成员状态目录失败：${messageOf(error)}`)
+          try { stateDir = squadStateDir(resolveDataDir(), rootSessionIdOf(agent)) } catch { stateDir = path.join(os.tmpdir(), 'kt-rewind-squad', 'default') }
+        }
+        addSection(agent, {
+          name: SQUAD_MEMBER_SECTION,
+          order: baseOrder + 1,
+          text: memberContractText(stateDir, squadLedgerCliPath(resolveDataDir())),
         })
-        if (typeof removeSection === 'function') sectionDisposers.add(removeSection)
       } catch (error) {
-        logWarn(`squad-mode: 覆写子代理队长人设失败：${messageOf(error)}`)
+        logWarn(`squad-mode: 注入小队成员契约失败：${messageOf(error)}`)
       }
     })
   })
@@ -228,7 +353,16 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
         availableSubagentPresets = undefined // 名册读取失败时退回默认白名单
       }
 
-      const definition = buildSquadPresetDefinition({ availableSubagentPresets })
+      let standardDocument
+      try {
+        if (typeof service.readDocument === 'function') {
+          const doc = await service.readDocument('standard')
+          if (doc && typeof doc.content === 'string') standardDocument = doc.content
+        }
+      } catch (error) {
+        logWarn(`squad-mode: 读取宿主 standard 预设失败，回退内置快照：${messageOf(error)}`)
+      }
+      const definition = buildSquadPresetDefinition({ availableSubagentPresets, standardDocument })
       const unregister = await (typeof registerOverride === 'function'
         ? registerOverride(service, definition)
         : service.register(definition))

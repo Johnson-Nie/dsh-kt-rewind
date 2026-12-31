@@ -8,6 +8,17 @@ import fs from 'node:fs/promises'
 import { buildThresholdAdjustedConfig, effectiveThresholdPercent, installCompactionOverride, resolveShadowedSeqsFromInput } from '../lib/compaction-engine.mjs'
 import { pruneOldToolResults } from '../lib/tool-prune.mjs'
 import { mountPlugin } from './helpers/ctx-harness.mjs'
+import { readContextWindowTokens } from '../index.mjs'
+
+const sevenWith = tag => [
+  '## Task Overview', `- ${tag}`, '',
+  '## Progress', '### Done', '- 完成', '### In Progress', '- 无', '### Blocked', 'None.', '',
+  '## 技术约束与决策', '- 无', '',
+  '## Errors & Fixes', '- 无', '',
+  '## Active Context', '- 无', '',
+  '## Next Steps', '- 无', '',
+  '## Commitments & Constraints', '- 无',
+].join('\n')
 
 function makeFakeLlm(options = {}) {
   const llm = {
@@ -513,6 +524,85 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
     assert.equal(env.engine.config, originalConfig)
     assert.equal(env.engine.config.thresholdRatio, 0.8)
   })
+
+  it('I4/F2: 绝对阈值按当前会话 id 对应窗口换算、多会话交替不串窗，不扫描全部会话；窗口未知降级原生', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-compact-multiwindow-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const env = makeEnv({ engineConfig: { thresholdRatio: 0.8, headroomTokens: 65536, retainRatio: 0.16, maxTokens: 65536 } })
+    const originalConfig = env.engine.config
+    let listScans = 0
+    const windows = new Map([['s-128k', 128000], ['s-200k', 200000]])
+    env.ctx.sessions = {
+      list() { listScans += 1; return [...windows.keys()].map(id => ({ id })) },
+    }
+    const baseGet = env.ctx.get.bind(env.ctx)
+    env.ctx.get = name => (name === 'tokenMeter'
+      ? { contextPressure: session => ({ contextWindow: windows.get(session.id) }) }
+      : baseGet(name))
+    const live = { compactReplaceNative: true, compactThresholdTokens: 100000, compactThresholdPercent: 0 }
+    const handle = installCompactionOverride({ ctx: env.ctx, getLive: () => live, dataDirOf: () => dataDir, warn: () => {} })
+    t.after(() => handle.dispose())
+
+    assert.equal(typeof handle.setActiveContextWindow, 'function')
+    handle.setActiveContextWindow('s-128k', 128000)
+    assert.equal(env.engine.config.thresholdRatio, 100000 / 128000)
+    assert.equal(env.engine.config.headroomTokens, 16384)
+    handle.setActiveContextWindow('s-200k', 200000)
+    assert.equal(env.engine.config.thresholdRatio, 0.5)
+    handle.setActiveContextWindow('s-128k', 128000)
+    assert.equal(env.engine.config.thresholdRatio, 100000 / 128000, '交替回 128k 会话时不得串用 200k 窗口')
+    handle.setActiveContextWindow('s-128k', undefined)
+    assert.equal(env.engine.config, originalConfig, '窗口未知时降级原生，不猜测')
+    assert.equal(listScans, 0, 'config getter 不得全量扫描会话')
+  })
+
+  it('F1: 引擎覆盖 runKernel 调用链把 agent.session 传给 runProgressSummary', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-engine-parent-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const env = makeEnv({ engineConfig: { maxTokens: 65536 } })
+    const kernelArgs = []
+    const handle = installCompactionOverride({
+      ctx: env.ctx, getLive: () => ({ compactReplaceNative: true }), dataDirOf: () => dataDir,
+      warn: m => env.warnings.push(m),
+      runProgressSummaryImpl: async args => { kernelArgs.push(args); return { ok: true, markdown: sevenWith('内核摘要'), maxTokens: 32768 } },
+    })
+    t.after(() => handle.dispose())
+    env.agent.session.header = { parentSession: 'parent-engine' }
+    await env.engine.summarize(env.input, env.agent)
+    assert.ok(kernelArgs.length > 0)
+    assert.equal(kernelArgs[0].session, env.agent.session, '引擎覆盖必须传 session 以便注入父上下文')
+  })
+
+  it('F4: readContextWindowTokens 优先复用 measureContextTokens 的 contextWindow', () => {
+    const session = { id: 's-window' }
+    const ctx = {
+      get(name) {
+        if (name === 'tokenMeter') return {
+          measure: () => ({ projectedTokens: 60000, contextWindow: 128000 }),
+          contextPressure: () => undefined,
+        }
+        return undefined
+      },
+    }
+    assert.equal(readContextWindowTokens(ctx, session), 128000)
+  })
+
+  it('F7: 阈值截断警告 30s 节流，多步不刷屏', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-threshold-warn-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const warnings = []
+    const app = await mountPlugin({
+      config: { dataDir, compactThresholdTokens: 130000, compactReplaceNative: true, precompactBackground: true, autoPruneToolResults: false },
+      logger: { warn: message => warnings.push(message), error() {}, info() {}, debug() {} },
+      services: {
+        tokenMeter: { contextPressure: () => ({ contextWindow: 128000, pressureTokens: 10000 }), measure: () => ({ projectedTokens: 10000, contextWindow: 128000 }) },
+      },
+    })
+    t.after(() => app.dispose())
+    for (let i = 0; i < 5; i += 1) app.root.emit('agent/pre-step', { agent: { session: app.session } }, () => {})
+    const truncated = warnings.filter(m => /headroom 截断/u.test(m))
+    assert.equal(truncated.length, 1, `5 步只应出现 1 条截断告警，实际 ${truncated.length}`)
+  })
 })
 
 describe('设置 ops（tidyCall 转发）：compactSettingsGet / compactSettingsSet', () => {
@@ -573,6 +663,9 @@ describe('设置 ops（tidyCall 转发）：compactSettingsGet / compactSettings
     assert.equal(initial.preserveExists, false)
     assert.equal(initial.handoffEnabled, true)
     assert.equal(initial.handoffAutoOpen, true)
+    assert.equal(initial.pressureWarnSteps, true)
+    assert.equal(initial.pressureWarnImages, true)
+    assert.equal(initial.pressureWarnTokens, true)
 
     const text = '- 必须保留验收标准与端口 65185\n'
     const saved = await remote.tidyCall(JSON.stringify({ op: 'preserveDocSet', content: text }))
@@ -607,6 +700,16 @@ describe('设置 ops（tidyCall 转发）：compactSettingsGet / compactSettings
     assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { handoffDialogPrebuild: true } })
     const dlgBad = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', handoffDialogPrebuild: 'yes' }))
     assert.equal(dlgBad.ok, false)
+
+    const pressureOff = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', pressureWarnSteps: false, pressureWarnTokens: false }))
+    assert.equal(pressureOff.ok, true, pressureOff.error)
+    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { pressureWarnSteps: false, pressureWarnTokens: false } })
+    const pressurePayload = JSON.parse(pressureOff.json)
+    assert.equal(pressurePayload.pressureWarnSteps, false)
+    assert.equal(pressurePayload.pressureWarnImages, true)
+    assert.equal(pressurePayload.pressureWarnTokens, false)
+    const pressureBad = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', pressureWarnImages: 'yes' }))
+    assert.equal(pressureBad.ok, false)
   })
 })
 
@@ -622,8 +725,9 @@ describe('触发百分比设置 op（compactSettingsSet.thresholdPercent）', ()
 
     const set40 = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', thresholdPercent: 40 }))
     assert.equal(set40.ok, true, set40.error)
-    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { compactThresholdPercent: 40 } })
+    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { compactThresholdPercent: 40, compactThresholdTokens: 0 } })
     assert.equal(JSON.parse(set40.json).thresholdPercent, 40)
+    assert.equal(JSON.parse(set40.json).thresholdTokens, 0)
     assert.equal(JSON.parse(set40.json).replaceNative, false)
 
     const reset = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', thresholdPercent: 0 }))
@@ -633,7 +737,7 @@ describe('触发百分比设置 op（compactSettingsSet.thresholdPercent）', ()
 
     const both = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', replaceNative: true, thresholdPercent: 67 }))
     assert.equal(both.ok, true, both.error)
-    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { compactReplaceNative: true, compactThresholdPercent: 67 } })
+    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { compactReplaceNative: true, compactThresholdPercent: 67, compactThresholdTokens: 0 } })
     const bothInfo = JSON.parse(both.json)
     assert.equal(bothInfo.replaceNative, true)
     assert.equal(bothInfo.thresholdPercent, 67)
@@ -648,6 +752,89 @@ describe('触发百分比设置 op（compactSettingsSet.thresholdPercent）', ()
     const empty = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet' }))
     assert.equal(empty.ok, false)
     assert.match(empty.error, /没有可保存的压缩设置/u)
+  })
+})
+
+describe('绝对 token 阈值设置与 contextUsageGet 用量回显', () => {
+  it('thresholdTokens 与 thresholdPercent 互斥覆盖；0 清除对应通道；非法值拒绝', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-compact-threshold-tokens-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const updates = []
+    const settings = { async update(ns, patch) { updates.push({ ns, patch }) } }
+    const app = await mountPlugin({ config: { dataDir }, services: { settings } })
+    t.after(() => app.dispose())
+    const remote = app.root.get('ktRewind')
+
+    const pctFirst = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', thresholdPercent: 50 }))
+    assert.equal(pctFirst.ok, true, pctFirst.error)
+    const tok = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', thresholdTokens: 64000 }))
+    assert.equal(tok.ok, true, tok.error)
+    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { compactThresholdTokens: 64000, compactThresholdPercent: 0 } })
+    const tokInfo = JSON.parse(tok.json)
+    assert.equal(tokInfo.thresholdTokens, 64000)
+    assert.equal(tokInfo.thresholdPercent, 0)
+
+    const back = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', thresholdPercent: 40 }))
+    assert.equal(back.ok, true, back.error)
+    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { compactThresholdPercent: 40, compactThresholdTokens: 0 } })
+
+    const both = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', thresholdPercent: 40, thresholdTokens: 80000 }))
+    assert.equal(both.ok, true, both.error)
+    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { compactThresholdTokens: 80000, compactThresholdPercent: 0 } })
+
+    const clear = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', thresholdTokens: 0 }))
+    assert.equal(clear.ok, true, clear.error)
+    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { compactThresholdTokens: 0 } })
+    for (const bad of [-1, 1.5, 2000001, 'abc']) {
+      const res = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', thresholdTokens: bad }))
+      assert.equal(res.ok, false)
+    }
+  })
+
+  it('contextUsageGet 返回真实 contextPressure/contextBreakdown 与 headroom 截断回显，provider 未上报时字段 absent', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-context-usage-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const projectionsBySession = new Map()
+    const app = await mountPlugin({
+      config: { dataDir, compactThresholdTokens: 130000 },
+      projections: false,
+      services: {
+        sessionProjections: {
+          getProjections: session => projectionsBySession.get(session?.id) ?? { error: 'not ready' },
+        },
+        tokenMeter: { contextPressure: () => undefined },
+      },
+    })
+    t.after(() => app.dispose())
+    const remote = app.root.get('ktRewind')
+    app.session.snapshotEvents = () => [
+      { seq: 1, type: 'image/offload', data: { targets: [{ seq: 1, imageIndexes: [0, 1] }] } },
+      { seq: 2, type: 'image/offload', data: { targets: [{ seq: 2, imageIndexes: [0] }] } },
+    ]
+
+    const absent = await remote.tidyCall(JSON.stringify({ op: 'contextUsageGet' }))
+    assert.equal(absent.ok, true, absent.error)
+    const absentData = JSON.parse(absent.json)
+    assert.equal('pressureTokens' in absentData, false, 'provider 未上报前 absent')
+    assert.equal('contextBreakdown' in absentData, false)
+
+    projectionsBySession.set(app.session.id, {
+      values: {
+        contextPressure: { pressureTokens: 96000, contextWindow: 128000 },
+        contextBreakdown: { systemTokens: 12000, toolsTokens: 18000, messageTokens: 66000 },
+      },
+    })
+    const present = await remote.tidyCall(JSON.stringify({ op: 'contextUsageGet' }))
+    assert.equal(present.ok, true, present.error)
+    const data = JSON.parse(present.json)
+    assert.equal(data.pressureTokens, 96000)
+    assert.equal(data.contextWindow, 128000)
+    assert.deepEqual(data.contextBreakdown, { systemTokens: 12000, toolsTokens: 18000, messageTokens: 66000 })
+    assert.equal(data.thresholdTokens, 130000)
+    assert.equal(data.effectiveThresholdTokens, 128000 - 16384)
+    assert.equal(data.thresholdTruncated, true)
+    assert.equal(data.headroomTokens, 16384)
+    assert.equal(data.offloadedImages, 3, '已卸载图片数按 image/offload 的 imageIndexes 汇总')
   })
 })
 

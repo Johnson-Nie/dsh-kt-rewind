@@ -2,8 +2,8 @@
 // REWIND_INVOCATIONS 描述符同形；host ./typert 清单与 client Remote 共用）。
 //
 // service/namespace: 'ktRewind'
-// 12 个描述符：
-//   listCheckpoints(sessionId)、rewindTo(sessionId, seq)、deleteMessage(sessionId, seq)、
+// 14 个描述符：
+//   listCheckpoints(sessionId)、rewindTo(sessionId, seq)、retryTurn(sessionId, seq)、deleteMessage(sessionId, seq)、
 //   deleteTurn(sessionId, seq)、withdrawMessage(sessionId, seq)、undo(sessionId)、
 //   handoffSession(sessionId, focus)、handoffOptions(sessionId)、
 //   handoffSessionWithOptions(sessionId, focus, optionsJson)、
@@ -140,7 +140,6 @@ const HANDOFF_SESSION_WITH_OPTIONS_DESCRIPTOR = descriptor('handoffSessionWithOp
 const TIDY_GET_DESCRIPTOR = descriptor('tidyGet', [], 'JsonResult', jsonResultSchema)
 const TIDY_SAVE_POLICY_DESCRIPTOR = descriptor('tidySavePolicy', [JSON_PARAM], 'JsonResult', jsonResultSchema)
 const TIDY_CALL_DESCRIPTOR = descriptor('tidyCall', [OP_PARAM], 'JsonResult', jsonResultSchema)
-
 /** ktRewind Remote 调用清单（./typert 清单与 client Remote 贡献共用）。 */
 export const REWIND_INVOCATIONS = Object.freeze([
   LIST_CHECKPOINTS_DESCRIPTOR,

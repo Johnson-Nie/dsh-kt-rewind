@@ -81,4 +81,5 @@ export class KtRewindRemoteService extends TypertRemoteService {
   async tidyCall(opJson) {
     return this._deps.tidyCall(opJson)
   }
+
 }

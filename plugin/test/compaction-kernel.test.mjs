@@ -41,13 +41,14 @@ const toolResult = (seq, text, callId) => ({
 })
 const system = (seq, text = 'SYS') => ({ type: 'system/message', seq, data: { role: 'system', content: [{ type: 'text', text }] } })
 
-const SIX_HEADINGS = [
-  '## Goal',
-  '## Constraints & Preferences',
+const SEVEN_HEADINGS = [
+  '## Task Overview',
   '## Progress',
-  '## Key Decisions',
+  '## 技术约束与决策',
+  '## Errors & Fixes',
+  '## Active Context',
   '## Next Steps',
-  '## Critical Context',
+  '## Commitments & Constraints',
 ]
 
 function retainedSurfaceEvents(events, surface, plan) {
@@ -104,7 +105,7 @@ describe('planCompact token 预算切点（新内核）', () => {
     assert.equal(plan.affected, plan.shadowedSeqs.length)
     assert.equal(plan.keptTokens, 30, '保留段 token 数 = 24(10) + 30(10) + 31(10)')
     assert.equal(plan.keptTurns, 1, '保留段内真实用户消息条数')
-    assert.equal(plan.turnSplit, undefined)
+    assert.deepEqual(Object.keys(plan).filter(k => /[Ss]plit/u.test(k)), [])
   })
 
   it('切点候选只允许真实用户消息或带 text/tool-call 的 assistant（非真实 source.kind=user 的用户注入不作切点）', () => {
@@ -128,7 +129,7 @@ describe('planCompact token 预算切点（新内核）', () => {
     assert.deepEqual(plan.shadowedSeqs, [10, 11, 12])
   })
 
-  it('存在更早可压缩轮次时强制保住最近一次真实用户消息整轮（不切进本轮中间，不触发 turnSplit）', () => {
+  it('存在更早可压缩轮次时强制保住最近一次真实用户消息整轮（不切进本轮中间）', () => {
     const big = '长'.repeat(3000)
     const events = [
       system(0),
@@ -140,7 +141,7 @@ describe('planCompact token 预算切点（新内核）', () => {
     const lastUserIdx = surface.indexOf(30)
     const plan = planCompact(events, surface, { keepTokens: 500 }) // 默认估算：尾部远超 500 token，若自然切会落进 seq30 之后
     assert.equal(plan.ok, true)
-    assert.equal(plan.turnSplit === undefined || plan.turnSplit === null, true)
+    assert.deepEqual(Object.keys(plan).filter(k => /[Ss]plit/u.test(k)), [])
     assert.equal(surface.indexOf(plan.endSeq) + 1, lastUserIdx, '保留区起点必须恰好是最近真实用户消息')
     assert.deepEqual(plan.shadowedSeqs, surface.slice(surface.indexOf(plan.startSeq), lastUserIdx))
     assert.ok(!plan.shadowedSeqs.includes(30) && plan.shadowedSeqs.includes(10) && plan.shadowedSeqs.includes(20))
@@ -150,7 +151,7 @@ describe('planCompact token 预算切点（新内核）', () => {
     assert.equal(plan.keptTurns, 1)
   })
 
-  it('唯一用户轮超出保留预算时在 assistant/message 边界触发 turnSplit，prefixSeqs 与连续 slice 契约严格成立', () => {
+  it('唯一用户轮超出保留预算时走同一尾部预算 + 7 段摘要路径，并在用户请求被纳入摘要时给出告警', () => {
     const events = [
       system(0),
       user(10, '唯一一个超长任务：实现完整特性'),
@@ -167,23 +168,19 @@ describe('planCompact token 预算切点（新内核）', () => {
     const weights = new Map([[16, 10], [15, 10], [14, 10], [13, 10]])
     const plan = planCompact(events, surface, { keepTokens: 35, estimateTokens: ev => weights.get(ev.seq) ?? 10 })
     assert.equal(plan.ok, true, plan.error?.message)
-    assert.ok(plan.turnSplit && typeof plan.turnSplit === 'object')
-    assert.deepEqual(plan.turnSplit, {
-      turnStartSeq: 10,
-      cutSeq: 14,
-      prefixSeqs: [10, 11, 12, 13],
-    })
+    assert.deepEqual(Object.keys(plan).filter(k => /[Ss]plit/u.test(k)), [], '不再有单轮拆分字段')
+    assert.equal(typeof plan.warning, 'string')
+    assert.match(plan.warning, /用户请求/u, '用户请求开头未原文保留时必须显式告警')
     assert.equal(plan.shadowedSeqs.includes(10), true)
     assert.equal(plan.shadowedSeqs.at(-1), 13)
     assert.deepEqual(plan.shadowedSeqs, surface.slice(surface.indexOf(plan.startSeq), surface.indexOf(plan.endSeq) + 1))
-    assert.deepEqual(plan.shadowedSeqs.slice(-plan.turnSplit.prefixSeqs.length), plan.turnSplit.prefixSeqs)
     const retained = retainedSurfaceEvents(events, surface, plan)
     assert.equal(retained[0].seq, 14)
     assert.equal(toolPairsIntact(retained), true)
     assert.equal(typeof plan.keptTokens, 'number')
   })
 
-  it('无更早真实用户但前面有旧 <compacted-summary> 时，turnSplit 的 shadowedSeqs 仍包含旧摘要且 prefixSeqs 精确', () => {
+  it('无更早真实用户但前面有旧 <compacted-summary> 时，旧摘要与用户请求按同一尾部预算路径处理', () => {
     const oldSummary = {
       type: 'user/message', seq: 5, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 4 },
       data: { role: 'user', source: { kind: 'plugin:kt-rewind-compact' }, content: [{ type: 'text', text: '<compacted-summary>\n## Goal\n旧目标\n</compacted-summary>' }] },
@@ -199,12 +196,12 @@ describe('planCompact token 预算切点（新内核）', () => {
     const surface = [0, 5, 10, 11, 12, 13, 14]
     const plan = planCompact(events, surface, { keepTokens: 25, estimateTokens: () => 10 })
     assert.equal(plan.ok, true)
-    assert.equal(plan.turnSplit.turnStartSeq, 10)
-    assert.ok(plan.turnSplit.cutSeq > 10)
-    assert.equal(plan.turnSplit.prefixSeqs[0], 10)
-    assert.ok(!plan.turnSplit.prefixSeqs.includes(plan.turnSplit.cutSeq))
+    assert.deepEqual(Object.keys(plan).filter(k => /[Ss]plit/u.test(k)), [])
     assert.deepEqual(plan.shadowedSeqs, surface.slice(surface.indexOf(plan.startSeq), surface.indexOf(plan.endSeq) + 1))
     assert.equal(plan.shadowedSeqs.includes(5), true, '旧压缩摘要一起纳入替换区间')
+    const retained = retainedSurfaceEvents(events, surface, plan)
+    assert.equal(retained[0].seq, 10, '用户请求开头仍在保留尾部，无需告警')
+    assert.equal(plan.warning, undefined)
   })
 })
 
@@ -220,11 +217,11 @@ describe('toolPairsIntact / SUMMARY_MARKERS / composeCompactReplacement', () => 
     assert.equal(toolPairsIntact([{ type: 'user/message', seq: 9, data: { message: { role: 'tool', content: [] } } }]), false, 'role=tool 也算工具结果事件')
   })
 
-  it('SUMMARY_MARKERS 与 composeCompactReplacement 兼容新 6 节、<compacted-summary> 与旧标题', async () => {
-    for (const marker of ['<compacted-summary>', '## Goal', '## Next Steps']) {
+  it('SUMMARY_MARKERS 与 composeCompactReplacement 兼容新 7 段、<compacted-summary> 与旧标题', async () => {
+    for (const marker of ['<compacted-summary>', '## Task Overview', '## Errors & Fixes', '## Next Steps']) {
       assert.ok(SUMMARY_MARKERS.includes(marker), `SUMMARY_MARKERS 缺少 ${marker}`)
     }
-    const body = SIX_HEADINGS.map(h => `${h}\n- 内容`).join('\n\n')
+    const body = SEVEN_HEADINGS.map(h => `${h}\n- 内容`).join('\n\n')
     const wrapped = composeCompactReplacement(body)
     assert.ok(wrapped.includes('<compacted-summary>'))
     assert.ok(wrapped.includes('</compacted-summary>'))
@@ -310,60 +307,51 @@ describe('serializeEventsForSummary（干净序列化）', () => {
     assert.ok(out.includes('[图片]'))
     assert.ok(out.includes('〔seq:3〕 [Assistant] 先看文件'))
     assert.ok(out.includes(`[Tool call] write_file(${longArgs})`), '工具参数完整 JSON 不截断')
-    assert.ok(out.includes(`〔seq:4〕 [Tool result] ${longTool}`), '默认工具输出完整不截断')
+    assert.ok(out.includes(`〔seq:4〕 [Tool result]\n<untrusted_tool_result>\n${longTool}\n</untrusted_tool_result>`), '默认工具输出完整不截断且包入不可信标签，seq 在包裹外')
     assert.equal(out.includes('trimmed'), false)
     assert.equal(out.includes('omitted'), false)
     assert.equal(out.includes('SECRET_CHAIN_OF_THOUGHT'), false)
     assert.equal(out.includes('HIDDEN_REASONING'), false)
   })
 
-  it('仅当单条工具输出超过 singleToolMaxChars 时按换行保留头 60% + 尾 40% 并带 kt_recall seq 提示，不劈 emoji', () => {
-    // 60 行，每行含 emoji 与编号
+  it('仅当单条工具输出超过 singleToolMaxChars 时整条不纳入摘要素材并带 seq 提示（不裁切任何片段）', () => {
     const lines = Array.from({ length: 60 }, (_, i) => `LINE_${String(i).padStart(3, '0')}_😀_内容内容内容内容内容`)
     const full = lines.join('\n')
-    const singleToolMaxChars = 400
-    const events = [toolResult(77, full, 'c77'), user(78, '用户消息即使很长也不按 singleToolMaxChars 截断' + '长'.repeat(2000))]
-    const out = serializeEventsForSummary(events, [77, 78], { singleToolMaxChars })
-    assert.ok(out.includes('[Tool result] '), '工具结果标签')
+    const events = [toolResult(77, full, 'c77'), user(78, '用户消息不按 singleToolMaxChars 截断' + '长'.repeat(2000))]
+    const out = serializeEventsForSummary(events, [77, 78], { singleToolMaxChars: 400 })
     const toolLineBlock = out.split('〔seq:78〕')[0]
-    assert.match(toolLineBlock, /\n\.\.\.\[中间省略约 \d+ 字符，完整原文用 kt_recall 查询 seq=77\]\.\.\.\n/u)
-    assert.equal(toolLineBlock.isWellFormed(), true, '不含孤立 emoji 代理项')
-    assert.ok(toolLineBlock.includes('LINE_000_'), '头部保留开头')
-    assert.ok(toolLineBlock.includes('LINE_059_'), '尾部保留末尾')
-    assert.equal(toolLineBlock.includes('LINE_030_'), false, '中间部分被省略')
-    // 头段与尾段都落在换行边界上：省略标记前后紧邻完整行边界
-    const parts = toolLineBlock.split(/\n\.\.\.\[中间省略约 \d+ 字符，完整原文用 kt_recall 查询 seq=77\]\.\.\.\n/u)
-    assert.equal(parts.length, 2)
-    const head = parts[0].replace(/^〔seq:77〕 \[Tool result\] /u, '')
-    const tail = parts[1]
-    assert.ok(lines.includes(head.split('\n').at(-1)) && head.split('\n').length > 1, '头部末行是完整原始行')
-    assert.ok(lines.includes(tail.split('\n')[0]) && tail.split('\n').length > 1, '尾部首行是完整原始行')
-    assert.ok(head.split('\n').length + tail.split('\n').length < lines.length)
-
-    // 用户消息不受 singleToolMaxChars 限制
-    assert.ok(out.includes('长'.repeat(2000)))
+    assert.ok(toolLineBlock.includes('工具输出未纳入本批摘要素材'), '超限工具输出给出明确未纳入说明')
+    assert.ok(toolLineBlock.includes('seq=77'), '带 kt_recall 回读指针')
+    assert.ok(toolLineBlock.includes('未提供任何截取片段'), '不提供截取片段')
+    assert.equal(toolLineBlock.includes('LINE_000_'), false, '超限整条不纳入，不保留头段')
+    assert.equal(toolLineBlock.includes('LINE_030_'), false)
+    assert.equal(toolLineBlock.includes('LINE_059_'), false, '超限整条不纳入，不保留尾段')
+    assert.equal(toolLineBlock.isWellFormed(), true)
+    assert.ok(out.includes('长'.repeat(2000)), '用户消息原文完整')
   })
 
-  it('单行无换行超限时用 Array.from 硬切不劈 emoji 且带 seq 省略标记', () => {
+  it('单行无换行超限时整条不纳入（不硬切 emoji），仅给未纳入说明与 seq', () => {
     const full = '😀'.repeat(1000) + 'MID_SECRET' + '😀'.repeat(1000)
     const out = serializeEventsForSummary([toolResult(9, full, 'c9')], [9], { singleToolMaxChars: 300 })
     assert.equal(out.isWellFormed(), true)
-    assert.match(out, /\.\.\.\[中间省略约 \d+ 字符，完整原文用 kt_recall 查询 seq=9\]\.\.\./u)
+    assert.ok(out.includes('工具输出未纳入本批摘要素材'))
+    assert.ok(out.includes('seq=9'))
     assert.equal(out.includes('MID_SECRET'), false)
+    assert.equal(out.includes('😀'), false, '不再提供任何截取片段')
   })
 })
 
-describe('buildCompactionPrompt 三种模式与 6 节指南', () => {
-  it('指南文件主输出标题恰好是固定 6 节（含 Progress 三个子标题）', async () => {
+describe('buildCompactionPrompt 三种模式与 7 段指南', () => {
+  it('指南文件主输出标题恰好是固定 7 段（含 Progress 三个子标题）', async () => {
     const guide = await readFile(new URL('../docs/compaction-guide.md', import.meta.url), 'utf8')
     const h2 = guide.split('\n').map(l => l.trim()).filter(l => l.startsWith('## '))
-    assert.deepEqual(h2, SIX_HEADINGS)
+    assert.deepEqual(h2, SEVEN_HEADINGS)
     assert.ok(guide.includes('### Done') && guide.includes('### In Progress') && guide.includes('### Blocked'))
     assert.match(guide, /AGENTS\.md/u)
     assert.match(guide, /〔seq:N〕/u)
   })
 
-  it('initial 模式：6 节模板、不写 AGENTS.md/系统规则、约束偏好只写用户软约束、Next Steps 写派发角色与工具、防串话、忽略 preservationAppendix', () => {
+  it('initial 模式：7 段模板、不写 AGENTS.md/系统规则、承诺约束只写用户软约束、Next Steps 写派发角色与工具、防串话、忽略 preservationAppendix', () => {
     const { system: sys, user: usr } = buildCompactionPrompt({
       guide: '# 自定义指南',
       transcript: '〔seq:2〕 [User] 你好',
@@ -371,10 +359,10 @@ describe('buildCompactionPrompt 三种模式与 6 节指南', () => {
       preservationAppendix: 'OLD_3000_APPENDIX_MUST_NOT_APPEAR',
     })
     assert.ok(sys.startsWith('# 自定义指南'))
-    for (const h of SIX_HEADINGS) assert.ok(sys.includes(h), `initial 缺少标题 ${h}`)
+    for (const h of SEVEN_HEADINGS) assert.ok(sys.includes(h), `initial 缺少标题 ${h}`)
     for (const sub of ['### Done', '### In Progress', '### Blocked']) assert.ok(sys.includes(sub))
     assert.match(sys, /AGENTS\.md/u)
-    assert.match(sys, /Constraints & Preferences/u)
+    assert.match(sys, /Commitments & Constraints/u)
     assert.match(sys, /Next Steps/u)
     assert.match(sys, /send_message|team_task|subagent/u)
     assert.match(sys, /OUTPUT REQUIREMENTS: Output ONLY the Markdown/u)
@@ -386,8 +374,8 @@ describe('buildCompactionPrompt 三种模式与 6 节指南', () => {
     assert.equal(usr.includes('<previous-summary>'), false)
   })
 
-  it('update 模式：携带 <previous-summary>、增量保留/迁移 Done/更新 Next Steps 指令与 6 节结构', () => {
-    const prev = '## Goal\n旧目标保持'
+  it('update 模式：携带 <previous-summary>、增量保留/迁移 Done/更新 Next Steps 指令与 7 段结构', () => {
+    const prev = '## Task Overview\n旧目标保持'
     const { system: sys, user: usr } = buildCompactionPrompt({
       guide: '# G', transcript: '〔seq:9〕 [User] 新进展', mode: 'update', previousSummary: prev,
     })
@@ -395,20 +383,21 @@ describe('buildCompactionPrompt 三种模式与 6 节指南', () => {
     assert.ok(sys.includes('PRESERVE all existing information from the previous summary unless contradicted by newer facts'))
     assert.ok(sys.includes('move items from In Progress to Done when completed'))
     assert.ok(sys.includes('UPDATE Next Steps'))
-    for (const h of SIX_HEADINGS) assert.ok(sys.includes(h))
+    for (const h of SEVEN_HEADINGS) assert.ok(sys.includes(h))
     assert.ok(usr.includes('〔seq:9〕 [User] 新进展'))
   })
 
-  it('turn-prefix 模式：固定三节与严格不推断后文指令', () => {
-    const { system: sys, user: usr } = buildCompactionPrompt({
-      guide: '# G', transcript: '〔seq:3〕 [Assistant] 前半段进展', mode: 'turn-prefix',
-    })
-    const combined = `${sys}\n${usr}`
-    assert.ok(combined.includes('## Original Request'))
-    assert.ok(combined.includes('## Progress So Far'))
-    assert.ok(combined.includes('## Context Needed to Continue'))
-    assert.ok(combined.includes('Only summarize information explicitly present above. Do not infer or recreate later messages.'))
-    assert.ok(combined.includes('〔seq:3〕 [Assistant] 前半段进展'))
-    assert.equal(combined.includes('## Constraints & Preferences'), false, 'turn-prefix 不混用 6 节标题')
+  it('只有 7 段一种提示词方向：任何 mode 都产出同一 7 段骨架', () => {
+    const legacyMode = ['turn', 'prefix'].join('-')
+    for (const mode of ['initial', 'update', legacyMode]) {
+      const { system: sys, user: usr } = buildCompactionPrompt({
+        guide: '# G', transcript: '〔seq:3〕 [Assistant] 前半段进展', mode,
+      })
+      const combined = `${sys}\n${usr}`
+      for (const h of SEVEN_HEADINGS) assert.ok(combined.includes(h), `${mode} 缺少 ${h}`)
+      assert.ok(combined.includes('〔seq:3〕 [Assistant] 前半段进展'))
+      const threeSectionHeading = ['## Original', 'Request'].join(' ')
+      assert.equal(combined.includes(threeSectionHeading), false, '三节前缀模板已移除')
+    }
   })
 })

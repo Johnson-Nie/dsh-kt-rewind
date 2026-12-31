@@ -63,10 +63,9 @@ import { planUndoReplay } from './lib/replay.mjs'
 import { createHandoffHost } from './lib/handoff-host.mjs'
 import { composeCompactReplacement, planCompact, searchEvidence, buildManualCompactionLifecycleData } from './lib/compaction.mjs'
 import { COMPACTION_PRESERVE_FILENAME } from './lib/compaction-host.mjs'
-import { installCompactionOverride } from './lib/compaction-engine.mjs'
-import { createPrecompactManager, sameSeqList } from './lib/precompact.mjs'
-import { pruneOldToolResults } from './lib/tool-prune.mjs'
-import { truncateChars } from './lib/handoff.mjs'
+import { installCompactionOverride, resolveRetainBudgetTokens, resolveThresholdState } from './lib/compaction-engine.mjs'
+import { createPrecompactManager, measureContextTokens, measurePressureSignals, sameSeqList } from './lib/precompact.mjs'
+import { pruneOldToolResultsWithDigest } from './lib/tool-prune.mjs'
 import { createTidyHost } from './lib/tidy-host.mjs'
 import { createContextGuard, mountScopedPlugin } from './lib/context-guard.mjs'
 import { createToolStatusController } from './lib/tool-status.mjs'
@@ -137,6 +136,23 @@ function collectVolatileRefs(value) {
 }
 
 /**
+ * 读取会话 contextWindow：优先复用 tokenMeter.measure 的缓存结果，失败再回退 contextPressure。
+ * @param {any} ctx - Cordis 上下文。
+ * @param {any} session - 会话。
+ * @returns {number | undefined} 上下文窗口。
+ */
+export function readContextWindowTokens(ctx, session) {
+  try {
+    const tm = ctx.get('tokenMeter')
+    const cached = measureContextTokens(tm, session)
+    if (cached && Number.isFinite(cached.contextWindow) && cached.contextWindow > 0) return cached.contextWindow
+    const p = tm?.contextPressure?.(session)
+    if (p && Number.isFinite(p.contextWindow) && p.contextWindow > 0) return p.contextWindow
+  } catch { /* noop */ }
+  return undefined
+}
+
+/**
  * 显式补齐默认 + 加载期校验（非法配置响亮失败）。
  * @param {Record<string, any>} [config] - 插件配置。
  * @returns {{enabled: boolean, confirmVia: string, maxArchives: number, maxArchiveBytes: number, dataDir: string}} 校验后的配置。
@@ -162,12 +178,15 @@ export function resolveConfig(config = {}) {
     goCliPath: readConfigField(raw.goCliPath) ?? DEFAULTS.GO_CLI_PATH,
     compactReplaceNative: readConfigField(raw.compactReplaceNative) ?? DEFAULTS.COMPACT_REPLACE_NATIVE,
     compactThresholdPercent: readConfigField(raw.compactThresholdPercent) ?? DEFAULTS.COMPACT_THRESHOLD_PERCENT,
+    compactThresholdTokens: readConfigField(raw.compactThresholdTokens) ?? DEFAULTS.COMPACT_THRESHOLD_TOKENS,
     autoPruneToolResults: readConfigField(raw.autoPruneToolResults) ?? DEFAULTS.AUTO_PRUNE_TOOL_RESULTS,
     toolPruneKeepRecent: readConfigField(raw.toolPruneKeepRecent) ?? DEFAULTS.TOOL_PRUNE_KEEP_RECENT,
     compactKeepTokens: readConfigField(raw.compactKeepTokens) ?? DEFAULTS.COMPACT_KEEP_TOKENS,
-    compactRuleBudgetTokens: readConfigField(raw.compactRuleBudgetTokens) ?? DEFAULTS.COMPACT_RULE_BUDGET_TOKENS,
     compactSummaryBatchTokens: readConfigField(raw.compactSummaryBatchTokens) ?? DEFAULTS.COMPACT_SUMMARY_BATCH_TOKENS,
     precompactBackground: readConfigField(raw.precompactBackground) ?? DEFAULTS.PRECOMPACT_BACKGROUND,
+    pressureWarnSteps: readConfigField(raw.pressureWarnSteps) ?? DEFAULTS.PRESSURE_WARN_STEPS,
+    pressureWarnImages: readConfigField(raw.pressureWarnImages) ?? DEFAULTS.PRESSURE_WARN_IMAGES,
+    pressureWarnTokens: readConfigField(raw.pressureWarnTokens) ?? DEFAULTS.PRESSURE_WARN_TOKENS,
     handoffPrebuild: readConfigField(raw.handoffPrebuild) ?? DEFAULTS.HANDOFF_PREBUILD,
     toolPruneKeepTokens: readConfigField(raw.toolPruneKeepTokens) ?? DEFAULTS.TOOL_PRUNE_KEEP_TOKENS,
     toolPruneMinPruneTokens: readConfigField(raw.toolPruneMinPruneTokens) ?? DEFAULTS.TOOL_PRUNE_MIN_PRUNE_TOKENS,
@@ -248,7 +267,7 @@ export async function apply(ctx, config = {}) {
   // 失败隔离：注入异常仅告警，不影响回退、交接与整理主功能。
   let squadMode = null
   try {
-    squadMode = createSquadMode({ ctx, getLive, warn })
+    squadMode = createSquadMode({ ctx, getLive, warn, dataDirOf })
     ctx.effect(() => () => squadMode?.dispose(), 'kt-rewind.squad-mode.dispose')
   } catch (error) {
     warn(`squad-mode init failed: ${messageOf(error)}`)
@@ -312,8 +331,8 @@ export async function apply(ctx, config = {}) {
       if (!session) return { ok: false, error: '预写时会话不可用' }
       const { runProgressSummary } = await import('./lib/compaction-host.mjs')
       const r = await runProgressSummary({
-        ctx, dataDir: dataDirOf(), sessionId, events: sessionEvents(session),
-        plan: { shadowedSeqs, turnSplit: null },
+        ctx, dataDir: dataDirOf(), sessionId, session, events: sessionEvents(session),
+        plan: { shadowedSeqs },
         focus: '', batchTokens, modelContextWindow, signal, warn,
       })
       if (!r || r.ok !== true || typeof r.markdown !== 'string') return { ok: false, error: r?.error || '预写摘要未产出正文' }
@@ -346,15 +365,6 @@ export async function apply(ctx, config = {}) {
     } catch { /* 绝不干扰会话事件提交 */ }
   })
 
-  function readContextWindowTokens(session) {
-    try {
-      const tm = ctx.get('tokenMeter')
-      const p = tm?.contextPressure?.(session)
-      if (p && Number.isFinite(p.contextWindow) && p.contextWindow > 0) return p.contextWindow
-    } catch { /* noop */ }
-    return undefined
-  }
-
   /**
    * 统一拼接最终进度摘要正文 + 用户硬规则原话区 + 机械实时清单 + 元数据注释（不含外层 <compacted-summary> 包装）。
    * 手动压缩再用 composeCompactReplacement 包装；引擎接管直接把返回值交给宿主 frameSummary。
@@ -364,8 +374,7 @@ export async function apply(ctx, config = {}) {
     const allEvents = sessionEvents(session)
     const bySeq = new Map(allEvents.map(e => [e.seq, e]))
     const surfaceEvents = (session.surface?.nodes || []).map(seq => bySeq.get(seq)).filter(Boolean)
-    const live = getLive()
-    const hardRules = collectHardRulesBlock({ allEvents, surfaceEvents, focus, maxTokens: live.compactRuleBudgetTokens })
+    const hardRules = collectHardRulesBlock({ allEvents, surfaceEvents, focus })
 
     let prevMechanical = { readFiles: [], modifiedFiles: [] }
     for (let i = surfaceEvents.length - 1; i >= 0; i -= 1) {
@@ -390,23 +399,54 @@ export async function apply(ctx, config = {}) {
   }
 
   // 自动压缩后台预写：只在接近自动压缩触发线（阈值 - 60,000 token）时尝试启动，内部再做开关与冷静期判定。
+  /** @type {Map<string, number>} A 层预警节流：每会话 30s 最多一次，避免每步刷屏。 */
+  const pressureWarnedAt = new Map()
   function precompactTick(agent) {
     const session = agent?.session
     if (!session) return
     const live = getLive()
+    // 当前会话窗口就地写入压缩引擎配置换算入口，避免全量扫描与跨窗口失真。
+    try { compactionOverride.setActiveContextWindow(String(session.id), readContextWindowTokens(ctx, session)) } catch { /* 窗口未知则降级原生 */ }
+    // A 层：三路机械计量与预警（零额外模型调用，与压缩阈值共享 token 计量）。
+    try {
+      const signals = measurePressureSignals({
+        session,
+        tokenMeter: ctx.get('tokenMeter'),
+        warnSteps: live.pressureWarnSteps !== false,
+        warnImages: live.pressureWarnImages !== false,
+        warnTokens: live.pressureWarnTokens !== false,
+      })
+      const state = resolveThresholdState({
+        thresholdTokens: live.compactThresholdTokens,
+        thresholdPercent: live.compactThresholdPercent,
+        contextWindow: readContextWindowTokens(ctx, session),
+      })
+      if (state.thresholdTruncated) {
+        signals.warnings.push(`kt-rewind: compactThresholdTokens ${state.thresholdTokens} 被 headroom 截断为 ${state.effectiveThresholdTokens}（contextWindow=${state.contextWindow}，headroom=${state.headroomTokens}）`)
+      }
+      const lastWarn = pressureWarnedAt.get(String(session.id))
+      const now = Date.now()
+      if (signals.warnings.length > 0 && (!lastWarn || now - lastWarn >= 30_000)) {
+        pressureWarnedAt.set(String(session.id), now)
+        for (const warning of signals.warnings) warn(warning)
+      }
+    } catch (error) {
+      warn(`kt-rewind: pressure metering failed: ${messageOf(error)}`)
+    }
     if (live.precompactBackground === false || live.compactReplaceNative !== true) return
     if (precompact.status(String(session.id)).cooldown) return
     let contextTokens
     let contextWindow
     try {
       const tm = ctx.get('tokenMeter')
-      const p = tm?.contextPressure?.(session)
+      const p = measureContextTokens(tm, session)
       if (p) {
         if (Number.isFinite(p.tokens)) contextTokens = p.tokens
+        else if (Number.isFinite(p.projectedTokens)) contextTokens = p.projectedTokens
         if (Number.isFinite(p.contextWindow) && p.contextWindow > 0) contextWindow = p.contextWindow
       }
     } catch { /* fallback 到最近 usage */ }
-    if (!contextWindow) contextWindow = readContextWindowTokens(session)
+    if (!contextWindow) contextWindow = readContextWindowTokens(ctx, session)
     if (!contextWindow || contextWindow <= 0) return
     if (!Number.isFinite(contextTokens)) {
       const tail = sessionEvents(session).slice(-120)
@@ -416,12 +456,22 @@ export async function apply(ctx, config = {}) {
       }
     }
     if (!Number.isFinite(contextTokens)) return
-    const pct = Number(live.compactThresholdPercent)
-    const ratio = Number.isFinite(pct) && pct > 0 ? Math.min(pct, 99) / 100 : 0.8
-    const triggerTokens = Math.floor(contextWindow * ratio)
+    const state = resolveThresholdState({
+      thresholdTokens: live.compactThresholdTokens,
+      thresholdPercent: live.compactThresholdPercent,
+      contextWindow,
+    })
+    const triggerTokens = state.mode === 'tokens'
+      ? state.effectiveThresholdTokens
+      : (state.mode === 'percent' ? Math.floor(contextWindow * state.thresholdPercent / 100) : Math.floor(contextWindow * 0.8))
     const shadowedSeqs = (() => {
       try {
-        const plan = planCompact(sessionEvents(session), surfaceNodesOf(session), { keepTokens: Math.max(2000, Math.floor(contextWindow * 0.16)) })
+        const plan = planCompact(sessionEvents(session), surfaceNodesOf(session), {
+          keepTokens: resolveRetainBudgetTokens(contextWindow, {
+            thresholdTokens: live.compactThresholdTokens,
+            thresholdPercent: live.compactThresholdPercent,
+          }),
+        })
         return plan.ok ? plan.shadowedSeqs : null
       } catch { return null }
     })()
@@ -1186,7 +1236,7 @@ export async function apply(ctx, config = {}) {
 
     // 5b) Typert Remote 服务
     const remoteOk = ctx.get('ktRewind') !== undefined
-    item(remoteOk, 'remote service', remoteOk ? 'ktRewind (10 methods: listCheckpoints/rewindTo/deleteMessage/deleteTurn/withdrawMessage/undo/handoffSession/tidyGet/tidySavePolicy/tidyCall)' : 'ktRewind service missing')
+    item(remoteOk, 'remote service', remoteOk ? 'ktRewind (13 methods: listCheckpoints/rewindTo/retryTurn/deleteMessage/deleteTurn/withdrawMessage/undo/handoffSession/handoffOptions/handoffSessionWithOptions/tidyGet/tidySavePolicy/tidyCall)' : 'ktRewind service missing')
 
     // 6) 归档目录可写
     let archiveOk = false
@@ -1226,17 +1276,66 @@ export async function apply(ctx, config = {}) {
     }
   }
 
-  /**
-   * /kt-rewind 命令处理器。
-   * @param {import('@deepseek-ai/dsh-commands').CommandInvocation} invocation - 命令调用。
-   * @returns {Promise<{kind: 'success' | 'error', text: string}>} 命令结果。
-   */
   const PRESERVE_DOC_MAX_BYTES = 128 * 1024
   const PRESERVE_PREVIEW_MAX_CHARS = 64 * 1024
 
   /**
+   * 读取真实的宿主 contextPressure / contextBreakdown 投影与生效阈值（provider 上报前对应字段 absent）。
+   * @returns {Record<string, any>} 用量回显。
+   */
+  function readContextUsage() {
+    const session = ctx.get('agents')?.list?.().find?.(a => a?.session)?.session ?? ctx.sessions?.list?.()[0]
+    let pressure
+    let breakdown
+    try {
+      const snapshot = session && ctx.get('sessionProjections')?.getProjections?.(session, ['contextPressure', 'contextBreakdown'])
+      if (snapshot && !('error' in snapshot)) {
+        pressure = snapshot.values?.contextPressure
+        breakdown = snapshot.values?.contextBreakdown
+      }
+    } catch { /* provider 未上报前投影不可用 */ }
+    const meter = measureContextTokens(ctx.get('tokenMeter'), session)
+    const merged = { ...(meter && typeof meter === 'object' ? meter : {}), ...(pressure && typeof pressure === 'object' ? pressure : {}) }
+    const contextWindow = Number.isFinite(merged.contextWindow) && merged.contextWindow > 0 ? merged.contextWindow : 0
+    const state = resolveThresholdState({
+      thresholdTokens: getLive().compactThresholdTokens,
+      thresholdPercent: getLive().compactThresholdPercent,
+      contextWindow,
+    })
+    const out = {
+      sessionId: session?.id ?? null,
+      thresholdMode: state.mode,
+      thresholdTokens: state.thresholdTokens,
+      thresholdPercent: state.thresholdPercent,
+      headroomTokens: state.headroomTokens,
+      thresholdTruncated: state.thresholdTruncated,
+      offloadedImages: (() => {
+        if (!session || typeof session.snapshotEvents !== 'function') return 0
+        try {
+          return session.snapshotEvents().reduce((total, event) => {
+            if (event?.type !== 'image/offload' || !Array.isArray(event.data?.targets)) return total
+            return total + event.data.targets.reduce((sum, target) => sum + (Array.isArray(target?.imageIndexes) ? target.imageIndexes.length : 1), 0)
+          }, 0)
+        } catch { return 0 }
+      })(),
+    }
+    if (Number.isFinite(merged.pressureTokens)) out.pressureTokens = merged.pressureTokens
+    if (Number.isFinite(merged.projectedTokens)) out.projectedTokens = merged.projectedTokens
+    if (contextWindow > 0) out.contextWindow = contextWindow
+    if (state.effectiveThresholdTokens > 0) out.effectiveThresholdTokens = state.effectiveThresholdTokens
+    if (breakdown && typeof breakdown === 'object') {
+      out.contextBreakdown = {
+        systemTokens: Number.isFinite(breakdown.systemTokens) ? breakdown.systemTokens : 0,
+        toolsTokens: Number.isFinite(breakdown.toolsTokens) ? breakdown.toolsTokens : 0,
+        messageTokens: Number.isFinite(breakdown.messageTokens) ? breakdown.messageTokens : 0,
+      }
+    }
+    return out
+  }
+
+  /**
    * 组装压缩与交接设置载荷（设置页读取与写入后共用同一形状）。
-   * @param {{replaceNative?: boolean, thresholdPercent?: number, handoffEnabled?: boolean, handoffAutoOpen?: boolean, subagentModelSync?: string}} patch - 本次写入覆盖（用于 mock settings 未刷新 volatile 时回显）。
+   * @param {{replaceNative?: boolean, thresholdPercent?: number, thresholdTokens?: number, handoffEnabled?: boolean, handoffAutoOpen?: boolean, subagentModelSync?: string}} patch - 本次写入覆盖（用于 mock settings 未刷新 volatile 时回显）。
    */
   async function compactionSettingsPayload(patch = {}) {
     const preservePath = path.join(dataDirOf(), COMPACTION_PRESERVE_FILENAME)
@@ -1254,6 +1353,8 @@ export async function apply(ctx, config = {}) {
     return {
       replaceNative: patch.replaceNative !== undefined ? patch.replaceNative : live.compactReplaceNative === true,
       thresholdPercent: patch.thresholdPercent !== undefined ? patch.thresholdPercent : (live.compactThresholdPercent ?? 0),
+      thresholdTokens: patch.thresholdTokens !== undefined ? patch.thresholdTokens : (live.compactThresholdTokens ?? 0),
+      usage: readContextUsage(),
       preservePath,
       preserveExists,
       preserveContent,
@@ -1262,6 +1363,9 @@ export async function apply(ctx, config = {}) {
       handoffEnabled: patch.handoffEnabled !== undefined ? patch.handoffEnabled : live.handoffEnabled !== false,
       handoffAutoOpen: patch.handoffAutoOpen !== undefined ? patch.handoffAutoOpen : live.handoffAutoOpen !== false,
       handoffDialogPrebuild: patch.handoffDialogPrebuild !== undefined ? patch.handoffDialogPrebuild : live.handoffDialogPrebuild === true,
+      pressureWarnSteps: patch.pressureWarnSteps !== undefined ? patch.pressureWarnSteps : live.pressureWarnSteps !== false,
+      pressureWarnImages: patch.pressureWarnImages !== undefined ? patch.pressureWarnImages : live.pressureWarnImages !== false,
+      pressureWarnTokens: patch.pressureWarnTokens !== undefined ? patch.pressureWarnTokens : live.pressureWarnTokens !== false,
       subagentModelSync: patch.subagentModelSync !== undefined ? patch.subagentModelSync : (live.subagentModelSync ?? DEFAULTS.SUBAGENT_MODEL_SYNC),
     }
   }
@@ -1272,6 +1376,11 @@ export async function apply(ctx, config = {}) {
    */
   async function compactionSettingsInfo() {
     return { ok: true, json: JSON.stringify(await compactionSettingsPayload()) }
+  }
+
+  /** 读取真实上下文用量与生效阈值（设置页用量回显）。 */
+  async function contextUsageInfo() {
+    return { ok: true, json: JSON.stringify(readContextUsage()) }
   }
 
   /**
@@ -1306,7 +1415,7 @@ export async function apply(ctx, config = {}) {
 
   /**
    * 写入压缩/交接设置（通过 DSH Settings 持久化，volatile 即时生效）。
-   * @param {{replaceNative?: unknown, thresholdPercent?: unknown, handoffEnabled?: unknown, handoffAutoOpen?: unknown, subagentModelSync?: unknown}} patch - 要保存的字段。
+   * @param {{replaceNative?: unknown, thresholdPercent?: unknown, thresholdTokens?: unknown, handoffEnabled?: unknown, handoffAutoOpen?: unknown, handoffDialogPrebuild?: unknown, pressureWarnSteps?: unknown, pressureWarnImages?: unknown, pressureWarnTokens?: unknown, subagentModelSync?: unknown}} patch - 要保存的字段。
    * @returns {Promise<{ok: true, json: string} | {ok: false, error: string}>} 结果。
    */
   async function setCompactionSettings(patch) {
@@ -1329,7 +1438,23 @@ export async function apply(ctx, config = {}) {
       fields.compactThresholdPercent = percent
       echo.thresholdPercent = percent
     }
-    for (const key of ['handoffEnabled', 'handoffAutoOpen', 'handoffDialogPrebuild']) {
+    if (patch?.thresholdTokens !== undefined) {
+      const tokens = patch.thresholdTokens === null || patch.thresholdTokens === '' ? 0 : Number(patch.thresholdTokens)
+      if (!Number.isInteger(tokens) || tokens < 0 || tokens > LIMITS.MAX_COMPACT_THRESHOLD_TOKENS) {
+        return { ok: false, error: `绝对压缩触发阈值必须是 0–${LIMITS.MAX_COMPACT_THRESHOLD_TOKENS} 的整数（0 或留空 = 使用原生/百分比阈值）` }
+      }
+      fields.compactThresholdTokens = tokens
+      echo.thresholdTokens = tokens
+    }
+    // 互斥/覆盖：绝对阈值优先；设置任一 > 0 时清除另一通道（同次传入两者亦以绝对阈值胜出），0 仅清除对应通道。
+    if ((fields.compactThresholdTokens ?? 0) > 0) {
+      fields.compactThresholdPercent = 0
+      echo.thresholdPercent = 0
+    } else if ((fields.compactThresholdPercent ?? 0) > 0) {
+      fields.compactThresholdTokens = 0
+      echo.thresholdTokens = 0
+    }
+    for (const key of ['handoffEnabled', 'handoffAutoOpen', 'handoffDialogPrebuild', 'pressureWarnSteps', 'pressureWarnImages', 'pressureWarnTokens']) {
       if (patch?.[key] !== undefined) {
         if (typeof patch[key] !== 'boolean') return { ok: false, error: `${key} 必须是布尔值` }
         fields[key] = patch[key]
@@ -1363,7 +1488,10 @@ export async function apply(ctx, config = {}) {
     const lines = [`命中 ${result.total} 条（显示 ${result.hits.length} 条）：`]
     for (const hit of result.hits) {
       const where = hit.inContext === false ? '（已不在当前上下文，来自归档日志）' : hit.inContext === true ? '（当前上下文可见）' : ''
-      lines.push(`〔seq:${hit.seq}〕 ${hit.role}${where}\n${hit.text}`)
+      const page = typeof hit.totalChars === 'number'
+        ? `\n[本页 offset=${hit.offset ?? 0} / totalChars=${hit.totalChars}${hit.nextOffset === null ? '，已到末尾' : typeof hit.nextOffset === 'number' ? `，可翻页 offset=${hit.nextOffset}` : ''}]`
+        : ''
+      lines.push(`〔seq:${hit.seq}〕 ${hit.role}${where}\n${hit.text}${page}`)
     }
     return lines.join('\n\n')
   }
@@ -1384,11 +1512,12 @@ export async function apply(ctx, config = {}) {
     const surface = surfaceNodesOf(session)
     const plan = planCompact(events, surface, { keepTokens: getLive().compactKeepTokens })
     if (!plan.ok) return { kind: 'error', text: `kt-rewind compact: ${plan.error.message}（${plan.error.code}）` }
+    if (plan.warning) warn(`kt-rewind: ${plan.warning}`)
     const { runProgressSummary } = await import('./lib/compaction-host.mjs')
     const summary = await runProgressSummary({
-      ctx, dataDir: dataDirOf(), sessionId: String(session.id), events, plan,
+      ctx, dataDir: dataDirOf(), sessionId: String(session.id), session, events, plan,
       focus, timeoutMs: 180_000, batchTokens: getLive().compactSummaryBatchTokens,
-      modelContextWindow: readContextWindowTokens(session), warn,
+      modelContextWindow: readContextWindowTokens(ctx, session), warn,
     })
     if (!summary.ok) return { kind: 'error', text: `kt-rewind compact: ${summary.error}（未修改会话）` }
     const docBody = await buildCompactDocument({ session, progressMarkdown: summary.markdown, focus })
@@ -1406,20 +1535,23 @@ export async function apply(ctx, config = {}) {
       precompact.noteCompactionSucceeded(String(session.id))
       try {
         const live = getLive()
-        const prune = pruneOldToolResults({
+        const prune = await pruneOldToolResultsWithDigest({
           session, tokenMeter: compactionOverride.getTokenMeter(), warn,
           keepRecent: live.toolPruneKeepRecent, keepTokens: live.toolPruneKeepTokens,
-          minPruneTokens: live.toolPruneMinPruneTokens, modelContextWindow: readContextWindowTokens(session),
+          minPruneTokens: live.toolPruneMinPruneTokens, modelContextWindow: readContextWindowTokens(ctx, session),
+          condenseToolText: async ({ seq, text, signal, timeoutMs }) => (await import('./lib/compaction-host.mjs')).condenseToolOutputForCtx(ctx, { seq, text, sessionId: String(session.id ?? ''), signal, timeoutMs: timeoutMs ?? 30_000, modelContextWindow: readContextWindowTokens(ctx, session) }),
+          totalTimeoutMs: 30_000,
+          maxCandidates: 8,
         })
         if (prune.pruned > 0) warn(`kt-rewind: cleared ${prune.pruned} old tool outputs (${prune.charsRemoved} chars) after manual compact`)
       } catch (error) {
         warn(`kt-rewind: manual compact tool prune failed: ${messageOf(error)}`)
       }
       const docLength = Array.from(replacementText).length
-      const keptNote = fresh.turnSplit ? `含当前长回合后半段原文，前半段已生成接续摘要` : `含最近 ${fresh.keptTurns} 轮用户对话`
+      const keptNote = `含最近 ${fresh.keptTurns} 轮用户对话`
       return {
         kind: 'success',
-        text: `kt-rewind compact: 已压缩 ${replaced.affected} 个节点（seq ${replaced.startSeq}..${replaced.endSeq}），保留尾部约 ${fresh.keptTokens ?? getLive().compactKeepTokens} token 原文（${keptNote}）；交接文档 ${docLength} 字已写入上下文。可用 /kt-rewind undo 撤销；文档中的〔seq:N〕可用 kt_recall 或 /kt-rewind recall <seq|关键词> 取回原始证据。${replaced.warning}`,
+        text: `kt-rewind compact: 已压缩 ${replaced.affected} 个节点（seq ${replaced.startSeq}..${replaced.endSeq}），保留尾部约 ${fresh.keptTokens ?? getLive().compactKeepTokens} token 原文（${keptNote}）；交接文档 ${docLength} 字已写入上下文。可用 /kt-rewind undo 撤销；文档中的〔seq:N〕可用 kt_recall 或 /kt-rewind recall <seq|关键词> 取回原始证据。${fresh.warning ? `${fresh.warning}。` : ''}${replaced.warning}`,
       }
     }
     return schedule(async () => {
@@ -1445,6 +1577,11 @@ export async function apply(ctx, config = {}) {
     return { kind: 'success', text: `kt-rewind recall: ${renderRecallHits(result)}` }
   }
 
+  /**
+   * /kt-rewind 命令处理器。
+   * @param {import('@deepseek-ai/dsh-commands').CommandInvocation} invocation - 命令调用。
+   * @returns {Promise<{kind: 'success' | 'error', text: string}>} 命令结果。
+   */
   async function handleCommand(invocation) {
     const agent = invocation?.agent
     const session = agent?.session
@@ -1528,7 +1665,7 @@ export async function apply(ctx, config = {}) {
           rawInput: typeof args?.title === 'string' && args.title !== '' ? args.title : 'kt_handoff',
           content: [{
             type: 'text',
-            text: truncateChars(String(args?.task ?? args?.handoff ?? ''), 400),
+            text: String(args?.task ?? args?.handoff ?? ''),
           }],
         }),
         async execute(args, exec) {
@@ -1741,6 +1878,7 @@ export async function apply(ctx, config = {}) {
         const op = JSON.parse(String(opJson ?? ''))
         if (op !== null && typeof op === 'object') {
           if (op.op === 'compactSettingsGet') return await compactionSettingsInfo()
+          if (op.op === 'contextUsageGet') return await contextUsageInfo()
           if (op.op === 'contextGuardGet') return contextGuardGet(op)
           if (op.op === 'contextGuardAction') return await contextGuardAction(op)
           if (op.op === 'toolStatusGet') return { ok: true, json: JSON.stringify(toolStatus.getOverview(typeof op.sessionId === 'string' ? op.sessionId : '')) }

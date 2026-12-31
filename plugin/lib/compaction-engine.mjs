@@ -1,11 +1,13 @@
 // lib/compaction-engine.mjs — 接管宿主原生压缩（BasicCompactionEngine）的 summarize 钩子。
+import { AsyncLocalStorage } from 'node:async_hooks'
 //
 // 宿主 dsh-compaction-basic 公开说明：`summarize()` 是唯一的子类定制钩子，压力/保留/锁/
 // 区域事务/token 计量仍由原生引擎负责。插件不替换引擎、不改宿主文件：启动后在已加载的
 // 压缩引擎实例上包装 summarize；开关（compactReplaceNative）打开时用压缩指南文档生成摘要，
 // 关闭时原样调用原生 summarize。原生自动压缩、溢出恢复与 /compact 都走这个钩子。
 
-import { pruneOldToolResults } from './tool-prune.mjs'
+import { pruneOldToolResults, pruneOldToolResultsWithDigest } from './tool-prune.mjs'
+import { measureContextTokens } from './precompact.mjs'
 
 const PATCH_MARK = Symbol.for('dsh-kt-rewind.compaction-engine-patch')
 
@@ -73,6 +75,55 @@ export function effectiveThresholdPercent(value) {
 }
 
 /**
+ * 读取合法的绝对 token 压缩触发阈值（0 = 不使用；非负整数）。
+ * @param {unknown} value - 配置值。
+ * @returns {number} 0 或正整数。
+ */
+export function effectiveThresholdTokens(value) {
+  let n
+  if (typeof value === 'number') n = value
+  else if (typeof value === 'string' && /^\d+$/.test(value.trim())) n = Number(value.trim())
+  else return 0
+  return Number.isInteger(n) && n >= 0 && n <= 2_000_000 ? n : 0
+}
+
+/**
+ * 推导生效阈值状态与静默 headroom 截断回显。
+ * @param {{thresholdTokens?: unknown, thresholdPercent?: unknown, contextWindow?: number}} input - 输入。
+ * @returns {{mode: 'tokens'|'percent'|'native', thresholdTokens: number, thresholdPercent: number, effectiveThresholdTokens: number, thresholdTruncated: boolean, headroomTokens: number, contextWindow: number}} 状态。
+ */
+export function resolveThresholdState({ thresholdTokens, thresholdPercent, contextWindow } = {}) {
+  const tokens = effectiveThresholdTokens(thresholdTokens)
+  const percent = effectiveThresholdPercent(thresholdPercent)
+  const window = Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 0
+  const headroom = SAFE_COMPACTION_HEADROOM_TOKENS
+  if (tokens > 0) {
+    const cap = window > 0 ? Math.max(0, window - headroom) : tokens
+    return {
+      mode: 'tokens', thresholdTokens: tokens, thresholdPercent: 0,
+      effectiveThresholdTokens: Math.min(tokens, cap),
+      thresholdTruncated: window > 0 && tokens > cap,
+      headroomTokens: headroom, contextWindow: window,
+    }
+  }
+  if (percent > 0) {
+    const raw = window > 0 ? Math.floor(window * percent / 100) : 0
+    const cap = window > 0 ? Math.max(0, window - headroom) : raw
+    const effective = window > 0 ? Math.min(raw, cap) : 0
+    return {
+      mode: 'percent', thresholdTokens: 0, thresholdPercent: percent,
+      effectiveThresholdTokens: effective,
+      thresholdTruncated: window > 0 && raw > cap, headroomTokens: headroom, contextWindow: window,
+    }
+  }
+  return {
+    mode: 'native', thresholdTokens: 0, thresholdPercent: 0,
+    effectiveThresholdTokens: 0, thresholdTruncated: false,
+    headroomTokens: headroom, contextWindow: window,
+  }
+}
+
+/**
  * 摘要输出安全上限：与宿主 BasicCompactionEngine 默认输出上限同量级，给推理模型的 reasoning + 摘要正文留足空间。
  * 旧值 8192 会把推理 token 计入输出的模型（如 kimi-k3.2-flash / deepseek-v4.1-flash）摘要截断，导致压缩每次失败关闭。
  */
@@ -84,7 +135,7 @@ export const SAFE_MIN_SUMMARY_TOKENS = 12288
 
 function stableMessageKey(message) {
   if (!message || typeof message !== 'object') return ''
-  return JSON.stringify(message, (key, value) => key === 'id' && typeof value === 'string' ? value : value)
+  return JSON.stringify(message)
 }
 
 /**
@@ -150,11 +201,18 @@ function fittedMinSummaryTokens(value, maxTokens) {
  * 实际触发阈值仍由宿主公式 floor(min(W×ratio, W−输出预留−headroomTokens)) 计算，
  * 因此填得过高时会先顶到 (W−输出预留−16384)/W 的安全上限。
  * @param {Record<string, any>} config - 原 ResolvedConfig。
- * @param {number} percent - 1–99 的整数。
+ * @param {number | {percent?: unknown, tokens?: unknown, contextWindow?: number}} percentOrOptions - 百分比（兼容旧调用）或绝对 token 选项。
  * @returns {Record<string, any>} 调整后的配置副本。
  */
-export function buildThresholdAdjustedConfig(config, percent) {
-  const ratio = percent / 100
+export function buildThresholdAdjustedConfig(config, percentOrOptions) {
+  const options = typeof percentOrOptions === 'object' && percentOrOptions !== null
+    ? percentOrOptions
+    : { percent: percentOrOptions }
+  const state = resolveThresholdState({ thresholdTokens: options.tokens, thresholdPercent: options.percent, contextWindow: options.contextWindow })
+  const ratio = state.mode === 'tokens'
+    ? (state.contextWindow > 0 ? state.effectiveThresholdTokens / state.contextWindow : 0)
+    : state.thresholdPercent / 100
+  if (ratio <= 0) return config ?? {}
   const baseRetain = typeof config?.retainRatio === 'number' ? config.retainRatio : 0.16
   const safeRetain = Math.min(baseRetain, ratio / 2)
   const { retainTokens: _ignoredRetainTokens, ...rest } = config ?? {}
@@ -186,6 +244,23 @@ export function buildThresholdAdjustedConfig(config, percent) {
 }
 
 /**
+ * 预写计划与实际压缩共用的尾部保留预算（token）：与 buildThresholdAdjustedConfig 的 retainRatio 同源。
+ * @param {number} contextWindow
+ * @param {{thresholdTokens?: unknown, thresholdPercent?: unknown}} [thresholds]
+ * @returns {number}
+ */
+export function resolveRetainBudgetTokens(contextWindow, { thresholdTokens, thresholdPercent } = {}) {
+  const win = Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 0
+  if (win <= 0) return 2000
+  const state = resolveThresholdState({ thresholdTokens, thresholdPercent, contextWindow: win })
+  const ratio = state.mode === 'tokens'
+    ? state.effectiveThresholdTokens / win
+    : (state.mode === 'percent' ? state.thresholdPercent / 100 : 0)
+  const retainRatio = ratio > 0 ? Math.min(0.16, ratio / 2) : 0.16
+  return Math.max(2000, Math.floor(win * retainRatio))
+}
+
+/**
  * 安装压缩接管：给所有当前及之后发现的压缩引擎包装 summarize；动态读取开关。
  * @param {{ctx: any, getLive: () => any, dataDirOf: () => string, warn: (message: string) => void, runProgressSummaryImpl?: Function, buildDocument?: Function, precompact?: any, precompactTick?: Function}} deps - 依赖。
  * @returns {{sync: () => number, restore: () => void, count: () => number, dispose: () => void}} 控制句柄。
@@ -195,6 +270,23 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
   const patched = new Map()
   let tokenMeterRef
   let warnedNoEngine = false
+  // 各会话 contextWindow：由 agent/pre-step 的 precompactTick 按 sessionId 就地写入，
+  // 避免在 config getter 里全量扫描会话、或在主/子会话交替时串用另一个会话的窗口。
+  const activeContextWindows = new Map()
+  let activeConfigSessionId
+  // 按会话隔离压缩阈值窗口：用 AsyncLocalStorage 把当前宿主方法调用的会话 ID 绑定到整条异步调用链，
+  // config getter 只读本调用链的会话窗口，不再依赖“最近一次 pre-step”的全局值。
+  const sessionALS = new AsyncLocalStorage()
+  const setActiveContextWindow = (sessionId, window) => {
+    const id = sessionId === undefined || sessionId === null ? undefined : String(sessionId)
+    if (Number.isFinite(window) && window > 0 && id !== undefined) {
+      activeContextWindows.set(id, window)
+      activeConfigSessionId = id
+    } else {
+      if (id !== undefined) activeContextWindows.delete(id)
+      if (activeConfigSessionId === id) activeConfigSessionId = undefined
+    }
+  }
   const warnNoEngineOnce = (message) => {
     if (warnedNoEngine) return
     warnedNoEngine = true
@@ -217,7 +309,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
   function readContextWindow(session) {
     try {
       const tm = getTokenMeter()
-      const pressure = tm?.contextPressure?.(session)
+      const pressure = measureContextTokens(tm, session)
       if (pressure && Number.isFinite(pressure.contextWindow) && pressure.contextWindow > 0) return pressure.contextWindow
     } catch { /* 不可用则走未封顶默认 */ }
     return undefined
@@ -231,20 +323,24 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
 
   // 自动工具裁剪由 autoPruneToolResults 独立控制（默认 true，仅显式 false 关闭），与 compactReplaceNative 解耦；
   // keepRecent 取活配置 toolPruneKeepRecent（默认 25，由 pruneOldToolResults 统一校验回退）。
-  function pruneAfterCompaction(engine, session) {
+  async function pruneAfterCompaction(engine, session, signal) {
     const live = readLiveConfig()
     if (live.autoPruneToolResults === false) return
     if (session === undefined || session === null) return
     let meter
     try { meter = engine?.ctx?.get?.('tokenMeter') ?? getTokenMeter() } catch { meter = getTokenMeter() }
     try {
-      const result = pruneOldToolResults({
+      const result = await pruneOldToolResultsWithDigest({
         session, tokenMeter: meter,
         keepRecent: live.toolPruneKeepRecent,
         keepTokens: live.toolPruneKeepTokens,
         minPruneTokens: live.toolPruneMinPruneTokens,
         modelContextWindow: readContextWindow(session),
         warn,
+        condenseToolText: async ({ seq, text, signal: innerSignal, timeoutMs }) => (await import('./compaction-host.mjs')).condenseToolOutputForCtx(ctx, { seq, text, sessionId: String(session.id ?? ''), signal: innerSignal ?? signal, timeoutMs: timeoutMs ?? 30_000, modelContextWindow: readContextWindow(session) }),
+        signal,
+        totalTimeoutMs: 30_000,
+        maxCandidates: 8,
       })
       if (result.pruned > 0) warn(`kt-rewind: cleared ${result.pruned} old tool outputs (${result.charsRemoved} chars) after compaction`)
     } catch (error) {
@@ -257,15 +353,26 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
     if (typeof original !== 'function') return
     const hadOwn = Object.prototype.hasOwnProperty.call(engine, methodName)
     const wrapped = async function (...args) {
-      const result = await original.apply(this, args)
-      if (!(methodName === 'compactNow' && result === null)) {
-        let session
-        for (const arg of args) {
-          if (arg !== null && typeof arg === 'object' && arg.session !== undefined) { session = arg.session; break }
-        }
-        pruneAfterCompaction(this, session)
+      let session
+      for (const arg of args) {
+        if (arg === null || typeof arg !== 'object') continue
+        if (arg.session !== undefined && arg.session !== null) { session = arg.session; break }
+        if (typeof arg.id === 'string' && (typeof arg.snapshotEvents === 'function' || arg.surface !== undefined)) { session = arg; break }
       }
-      return result
+      const sessionId = session?.id !== undefined ? String(session.id) : undefined
+      if (sessionId !== undefined) {
+        const win = readContextWindow(session)
+        if (Number.isFinite(win) && win > 0) activeContextWindows.set(sessionId, win)
+      }
+      const invoke = async () => {
+        const result = await original.apply(this, args)
+        if (!(methodName === 'compactNow' && result === null)) {
+          const signal = args.find(arg => arg && typeof arg === 'object' && typeof arg.aborted === 'boolean' && typeof arg.addEventListener === 'function')
+          await pruneAfterCompaction(this, session, signal)
+        }
+        return result
+      }
+      return sessionId === undefined ? invoke() : sessionALS.run(sessionId, invoke)
     }
     engine[methodName] = wrapped
     methodPatches.push({ methodName, original, wrapped, hadOwn })
@@ -284,6 +391,12 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
       const original = engine.summarize
       if (typeof original !== 'function') continue
       const wrapper = async function (input, agent, signal) {
+        // 触发压缩的会话窗口优先：config getter 无会话参数，用本次 summarize 的 agent.session 作为当前窗口提示，
+        // 结束后恢复，避免主/子会话交替 pre-step 时串用另一个会话的 contextWindow。
+        const triggerId = agent?.session?.id !== undefined ? String(agent.session.id) : undefined
+        const previousConfigSessionId = activeConfigSessionId
+        if (triggerId !== undefined && activeContextWindows.has(triggerId)) activeConfigSessionId = triggerId
+        try {
         if (readLiveConfig().compactReplaceNative === true) {
           const session = agent?.session
           const shadowedSeqs = resolveShadowedSeqsFromInput(session, input)
@@ -291,6 +404,14 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
             const live = readLiveConfig()
             const sessionId = String(session.id)
             try {
+              const shadowedSet = new Set(shadowedSeqs)
+              const lastRealUserSeq = [...(session.surface?.nodes ?? [])].reverse().find(seq => {
+                const event = session.eventAt(seq)
+                return event?.type === 'user/message' && event?.data?.source?.kind === 'user'
+              })
+              if (lastRealUserSeq !== undefined && shadowedSet.has(lastRealUserSeq)) {
+                warn('kt-rewind: 当前单轮超过压缩保留预算，用户请求开头将纳入 7 段摘要（可用 /kt-rewind recall 取回原文）')
+              }
               let progressMarkdown = ''
               let meta = {}
               if (live.precompactBackground !== false && precompact) {
@@ -305,8 +426,9 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
                   ctx,
                   dataDir: dataDirOf(),
                   sessionId,
+                  session: agent?.session,
                   events: session.snapshotEvents(),
-                  plan: { shadowedSeqs, turnSplit: null },
+                  plan: { shadowedSeqs },
                   focus: '',
                   timeoutMs: 180_000,
                   batchTokens: live.compactSummaryBatchTokens,
@@ -349,17 +471,32 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
             warn('kt-rewind: 未能将宿主压缩输入映射到当前 surface 区间，交回原生压缩')
           }
         }
-        return original.call(this, input, agent, signal)
+        const boundSessionId = triggerId ?? (previousConfigSessionId ?? '')
+        return sessionALS.run(boundSessionId, () => original.call(this, input, agent, signal))
+        } finally {
+          activeConfigSessionId = previousConfigSessionId
+        }
       }
       // 触发阈值控制：把实例的 config 属性换成动态 getter（原配置对象冻结不动），
-      // 百分比 > 0 时返回调整后的副本（thresholdRatio/headroomTokens/retainRatio）；0 时返回原配置。
+      // 绝对 token 阈值 > 0 优先，否则百分比 > 0 时返回调整后的副本；两者都为 0 时返回原配置。
       let baseConfig = engine.config
-      let configCache = { percent: 0, config: baseConfig }
+      let configCache = { key: '0:0:0', config: baseConfig }
+      let configCacheBase = baseConfig
       const readAdjustedConfig = () => {
+        if (baseConfig !== configCacheBase) {
+          configCacheBase = baseConfig
+          configCache = { key: '', config: baseConfig }
+        }
         const percent = effectiveThresholdPercent(getLive().compactThresholdPercent)
-        if (percent <= 0) return baseConfig
-        if (configCache.percent !== percent || configCache.base !== baseConfig) {
-          configCache = { percent, base: baseConfig, config: buildThresholdAdjustedConfig(baseConfig, percent) }
+        const tokens = effectiveThresholdTokens(getLive().compactThresholdTokens)
+        if (percent <= 0 && tokens <= 0) return baseConfig
+        // 绝对阈值按当前触发会话窗口换算；窗口未知时降级原生，不猜测。
+        const storeSessionId = sessionALS.getStore()
+        const configSessionId = typeof storeSessionId === 'string' && storeSessionId !== '' ? storeSessionId : activeConfigSessionId
+        const window = tokens > 0 && configSessionId !== undefined ? (activeContextWindows.get(configSessionId) ?? 0) : 0
+        const key = `${configSessionId ?? ''}:${percent}:${tokens}:${window}:${String(baseConfig?.thresholdRatio)}`
+        if (configCache.key !== key) {
+          configCache = { key, config: buildThresholdAdjustedConfig(baseConfig, { percent, tokens, contextWindow: window }) }
         }
         return configCache.config
       }
@@ -382,6 +519,10 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         engine[PATCH_MARK] = wrapper
         wrapCompactionMethod(engine, 'compactRegion', methodPatches)
         wrapCompactionMethod(engine, 'compactNow', methodPatches)
+        wrapCompactionMethod(engine, 'compactRange', methodPatches)
+        wrapCompactionMethod(engine, 'compactIfNeeded', methodPatches)
+        wrapCompactionMethod(engine, 'compactPressure', methodPatches)
+        wrapCompactionMethod(engine, 'compactStepPressure', methodPatches)
         patched.set(engine, { original, wrapper, hadOwn, configDescriptor, configOverridden, methodPatches })
       } catch (error) {
         try {
@@ -473,12 +614,15 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         // 与替代原生压缩开关解耦：只要未显式设 autoPruneToolResults: false 就在步前裁剪（协作工具豁免）。
         const live = readLiveConfig()
         if (live.autoPruneToolResults !== false && session !== undefined && session !== null) {
+          // pre-step 关键路径只做同步清理（原清理占位），绝不串行调用模型阻塞下一步；AI 一句话压缩只在压缩完成后的后台路径执行。
           const result = pruneOldToolResults({
             session, tokenMeter: meter,
             keepRecent: live.toolPruneKeepRecent,
             keepTokens: live.toolPruneKeepTokens,
             minPruneTokens: live.toolPruneMinPruneTokens,
             modelContextWindow: readContextWindow(session),
+            // 错开宿主与压缩自己的裁剪区间：按历史 shadow 事件排除已记账 seq，避免重复替换与影子价格邻接冲突。
+            events: typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : session.events,
             warn,
           })
           if (result.pruned > 0) warn(`kt-rewind: cleared ${result.pruned} old tool outputs (${result.charsRemoved} chars) before step`)
@@ -507,5 +651,5 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
   } catch {
     // 测试/精简上下文没有 effect：调用方仍可手动 dispose
   }
-  return { sync, restore, count: () => patched.size, dispose, getTokenMeter }
+  return { sync, restore, count: () => patched.size, dispose, getTokenMeter, setActiveContextWindow }
 }

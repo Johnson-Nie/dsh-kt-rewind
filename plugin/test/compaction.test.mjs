@@ -17,13 +17,14 @@ import {
 import { isCompactMarkerEvent, isRewindMarkerEvent } from '../lib/truncation-plan.mjs'
 import { applyKtRewindProjection, initKtRewindProjection } from '../lib/projection.mjs'
 
-const EXPECTED_SIX_HEADINGS = [
-  '## Goal',
-  '## Constraints & Preferences',
+const EXPECTED_SEVEN_HEADINGS = [
+  '## Task Overview',
   '## Progress',
-  '## Key Decisions',
+  '## 技术约束与决策',
+  '## Errors & Fixes',
+  '## Active Context',
   '## Next Steps',
-  '## Critical Context',
+  '## Commitments & Constraints',
 ]
 
 function guideSection(guide, heading) {
@@ -153,18 +154,18 @@ describe('transcriptForCompaction / prompt / replacement', () => {
     assert.match(system, /OUTPUT REQUIREMENTS: Output ONLY the Markdown/u)
     assert.match(user, /## Focus for this compaction\n保留所有约束/u)
     assert.match(user, /〔seq:2〕 用户 你好/u)
-    const replacement = composeCompactReplacement('## Goal\n做 X')
+    const replacement = composeCompactReplacement('## Task Overview\n做 X')
     assert.equal(replacement.startsWith(COMPACT_PREAMBLE), true)
     assert.match(replacement, /kt_recall/u)
-    assert.ok(replacement.includes('<compacted-summary>\n## Goal\n做 X\n</compacted-summary>'))
+    assert.ok(replacement.includes('<compacted-summary>\n## Task Overview\n做 X\n</compacted-summary>'))
   })
 
-  it('指南采用 6 节模板与清晰硬规则（不写 AGENTS.md/系统规则、精确标识符与 seq 引用、增量更新、Next Steps 派发主体）', async () => {
+  it('指南采用 7 段模板与清晰硬规则（不写 AGENTS.md/系统规则、精确标识符与 seq 引用、增量更新、Next Steps 派发主体）', async () => {
     const guide = await readFile(new URL('../docs/compaction-guide.md', import.meta.url), 'utf8')
     const h2Headings = guide.split('\n').map(line => line.trim()).filter(line => line.startsWith('## '))
-    assert.deepEqual(h2Headings, EXPECTED_SIX_HEADINGS)
+    assert.deepEqual(h2Headings, EXPECTED_SEVEN_HEADINGS)
 
-    const constraints = guideSection(guide, '## Constraints & Preferences')
+    const constraints = guideSection(guide, '## Commitments & Constraints')
     assert.match(constraints, /Only user-spoken preferences and soft constraints/u)
     assert.match(constraints, /AGENTS\.md/u)
 
@@ -183,7 +184,7 @@ describe('transcriptForCompaction / prompt / replacement', () => {
     assert.match(guide, /kt_recall/u)
   })
 
-  it('buildCompactionPrompt 与 composeCompactReplacement 携带 6 节分工/下一步约束与摘要包装标记', async () => {
+  it('buildCompactionPrompt 与 composeCompactReplacement 携带 7 段分工/下一步约束与摘要包装标记', async () => {
     const guide = await readFile(new URL('../docs/compaction-guide.md', import.meta.url), 'utf8')
     const { system, user: promptUser } = buildCompactionPrompt({
       guide,
@@ -196,7 +197,7 @@ describe('transcriptForCompaction / prompt / replacement', () => {
     assert.match(system, /send_message, team_task, or subagent/u)
     assert.match(system, /must not edit code itself/u)
     assert.match(system, /Recent solo edits by the main agent|recent solo edits by the main agent/u)
-    for (const heading of EXPECTED_SIX_HEADINGS) assert.ok(system.includes(heading), `prompt 缺少 ${heading}`)
+    for (const heading of EXPECTED_SEVEN_HEADINGS) assert.ok(system.includes(heading), `prompt 缺少 ${heading}`)
     assert.match(promptUser, /继续委派成员排查/u)
     assert.match(promptUser, /〔seq:12〕 \[User\] 安排成员跟进/u)
 
@@ -308,27 +309,16 @@ describe('审计回归：脱敏匹配、emoji 片段与 nativeCompact 守卫', (
     assert.equal(byWord.hits[0].text.includes(secret), false)
   })
 
-  it('关键词片段按 Unicode 码点计算：emoji/非 BMP 不切坏代理对，头尾省略号正确', () => {
+  it('关键词检索返回整条脱敏证据并标注总字符数（不做片段裁切）', () => {
     const events = [
       { seq: 1, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: `${'😀'.repeat(20)}NEEDLE${'😀'.repeat(20)}` }] } } },
     ]
     const result = searchEvidence(events, { query: 'NEEDLE', maxChars: 10 })
     assert.equal(result.ok, true)
     const hit = result.hits[0].text
-    assert.equal(hit.isWellFormed(), true, '不含孤立代理项')
-    assert.equal(Array.from(hit).length, 12, '10 个码点 + 头尾省略号')
-    assert.equal(hit.startsWith('…'), true)
-    assert.equal(hit.endsWith('…'), true)
-    assert.equal(hit.includes('NEEDLE'), true)
-
-    // 命中在开头：无前缀省略号；命中在结尾：无后缀省略号
-    const head = searchEvidence([{ seq: 1, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: `NEEDLE${'😀'.repeat(20)}` }] } } }], { query: 'needle', maxChars: 10 })
-    assert.equal(head.hits[0].text.startsWith('…'), false)
-    assert.equal(head.hits[0].text.endsWith('…'), true)
-    assert.equal(head.hits[0].text.isWellFormed(), true)
-    const tail = searchEvidence([{ seq: 1, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: `${'😀'.repeat(20)}NEEDLE` }] } } }], { query: 'needle', maxChars: 10 })
-    assert.equal(tail.hits[0].text.endsWith('…'), false)
-    assert.equal(tail.hits[0].text.isWellFormed(), true)
+    assert.equal(hit, `${'😀'.repeat(20)}NEEDLE${'😀'.repeat(20)}`, '返回整条证据，不裁切')
+    assert.equal(result.hits[0].totalChars, 46)
+    assert.equal(hit.isWellFormed(), true)
   })
 
   it('planCompact 只把 surfaceOp=replace 的原生 compact-checkpoint 纳入压缩范围', () => {

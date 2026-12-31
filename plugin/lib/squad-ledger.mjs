@@ -1,0 +1,276 @@
+// lib/squad-ledger.mjs — 小队共享验证台账（纯函数 + CLI main）。
+//
+// 台账是 JSONL 文件（默认 <dataDir>/squad/<rootSessionId>/ledger.jsonl），每条记录：
+// { id, ts, task, command, exitCode, cwd, fingerprint, scope, actor }
+// 代码指纹：git 仓库 = HEAD + `git diff HEAD --binary` 哈希 + 未跟踪文件内容哈希；
+// 非 git 目录 = 工作区文件（按 scope 前缀过滤，跳过 .git/node_modules）内容哈希。
+// 复用规则：命令相同 + exitCode === 0 + 指纹相同 → reusable=true，任何成员直接引用不重跑。
+
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+
+const SKIP_DIRS = new Set(['.git', 'node_modules'])
+const MAX_HASH_FILE_BYTES = 8 * 1024 * 1024
+
+function sha256Hex(data) {
+  return crypto.createHash('sha256').update(data).digest('hex')
+}
+
+function git(cwd, args, { buffer = true } = {}) {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: buffer ? 'buffer' : 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  })
+}
+
+function isGitWorkTree(cwd) {
+  try {
+    return git(cwd, ['rev-parse', '--is-inside-work-tree'], { buffer: false }).trim() === 'true'
+  } catch {
+    return false
+  }
+}
+
+function hashFileOrStat(absPath, relPath) {
+  try {
+    const st = fs.statSync(absPath)
+    if (!st.isFile()) return `${relPath}:not-file`
+    if (st.size > MAX_HASH_FILE_BYTES) return `${relPath}:size:${st.size}:mtime:${Math.trunc(st.mtimeMs)}`
+    return `${relPath}:${sha256Hex(fs.readFileSync(absPath))}`
+  } catch {
+    return `${relPath}:missing`
+  }
+}
+
+function normalizeScope(scope) {
+  const raw = Array.isArray(scope) ? scope : (scope ? String(scope).split(',') : [])
+  return raw.map((s) => String(s).trim().replace(/^\.\//, '')).filter(Boolean)
+}
+
+function inScope(relPath, scope) {
+  if (scope.length === 0) return true
+  return scope.some((prefix) => {
+    if (prefix.endsWith('/**')) {
+      const base = prefix.slice(0, -3).replace(/\/$/, '')
+      return relPath === base || relPath.startsWith(base === '' ? '' : base + '/')
+    }
+    const clean = prefix.replace(/\/$/, '')
+    return relPath === clean || relPath.startsWith(clean + '/')
+  })
+}
+
+/**
+ * 计算工作区当前代码指纹。
+ * @param {string} [cwd] - 工作区目录。
+ * @param {{scope?: string[]|string}} [options] - 非 git 回退时的路径前缀过滤。
+ * @returns {{fingerprint: string, git: boolean, cwd: string}}
+ */
+export function computeFingerprint(cwd = process.cwd(), { scope } = {}) {
+  const abs = path.resolve(cwd)
+  const scopes = normalizeScope(scope)
+  if (isGitWorkTree(abs)) {
+    let head = 'unborn'
+    try {
+      head = git(abs, ['rev-parse', 'HEAD'], { buffer: false }).trim()
+    } catch { /* 无提交仓库按 unborn 处理 */ }
+    let diff = Buffer.alloc(0)
+    try {
+      diff = git(abs, head === 'unborn' ? ['diff', '--binary'] : ['diff', 'HEAD', '--binary'])
+    } catch { diff = Buffer.alloc(0) }
+    let untracked = []
+    try {
+      const out = git(abs, ['ls-files', '--others', '--exclude-standard', '-z'], { buffer: false })
+      untracked = out.split('\0').filter(Boolean).sort().map((rel) => hashFileOrStat(path.join(abs, rel), rel))
+    } catch { untracked = [] }
+    const fingerprint = sha256Hex(JSON.stringify({ v: 1, git: true, head, diff: sha256Hex(diff), untracked }))
+    return { fingerprint, git: true, cwd: abs }
+  }
+
+  const files = []
+  const walk = (dir, relBase) => {
+    let entries = []
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name)) continue
+        walk(path.join(dir, entry.name), relBase ? `${relBase}/${entry.name}` : entry.name)
+      } else if (entry.isFile()) {
+        const rel = relBase ? `${relBase}/${entry.name}` : entry.name
+        if (inScope(rel, scopes)) files.push(hashFileOrStat(path.join(dir, entry.name), rel))
+      }
+    }
+  }
+  walk(abs, '')
+  files.sort()
+  const fingerprint = sha256Hex(JSON.stringify({ v: 1, git: false, files }))
+  return { fingerprint, git: false, cwd: abs }
+}
+
+/** 读取台账条目（文件不存在或坏行容错）。 */
+export function readLedger(ledgerPath) {
+  let text = ''
+  try { text = fs.readFileSync(ledgerPath, 'utf8') } catch { return [] }
+  const entries = []
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (parsed && typeof parsed === 'object') entries.push(parsed)
+    } catch { /* 坏行跳过 */ }
+  }
+  return entries
+}
+
+/** 追加一条台账记录并返回该条记录。 */
+export function recordEntry({ ledger, cwd = process.cwd(), task = null, command, exitCode, scope, actor = null } = {}) {
+  if (!command || typeof command !== 'string') throw new Error('record requires --cmd "<command>"')
+  const code = Number(exitCode)
+  if (!Number.isFinite(code)) throw new Error('record requires --exit <exitCode>')
+  const fp = computeFingerprint(cwd, { scope })
+  const entry = {
+    id: `e-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+    ts: new Date().toISOString(),
+    git: fp.git,
+    task: task || null,
+    command,
+    exitCode: code,
+    cwd: fp.cwd,
+    fingerprint: fp.fingerprint,
+    scope: normalizeScope(scope),
+    actor: actor || null,
+  }
+  const target = ledger || defaultLedgerPath()
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  fs.appendFileSync(target, JSON.stringify(entry) + '\n', 'utf8')
+  return entry
+}
+
+/** 查同指纹同命令的绿记录（可复用即不重跑）。 */
+export function checkReuse({ ledger, cwd = process.cwd(), command, scope } = {}) {
+  if (!command || typeof command !== 'string') throw new Error('check requires --cmd "<command>"')
+  const target = ledger || defaultLedgerPath()
+  const fp = computeFingerprint(cwd, { scope })
+  const entries = readLedger(target).filter(e => e && e.command === command && Number(e.exitCode) === 0)
+  let hit = null
+  if (fp.git) {
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i].git === false || entries[i].scope !== undefined && Array.isArray(entries[i].scope) && entries[i].scope.length > 0 && entries[i].git === undefined) continue
+      if (entries[i].fingerprint === fp.fingerprint) { hit = entries[i]; break }
+    }
+  } else {
+    const explicitScope = normalizeScope(scope)
+    if (explicitScope.length > 0) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].fingerprint === fp.fingerprint) { hit = entries[i]; break }
+      }
+    } else {
+      // 非 git 目录：按候选记录各自记录的 scope 重算指纹，命中同一 scope 才复用
+      const scopedFps = new Map()
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const e = entries[i]
+        if (e.git === true) continue
+        const key = JSON.stringify(normalizeScope(e.scope))
+        if (!scopedFps.has(key)) scopedFps.set(key, computeFingerprint(cwd, { scope: e.scope }).fingerprint)
+        if (e.fingerprint === scopedFps.get(key)) { hit = e; break }
+      }
+    }
+  }
+  return {
+    reusable: Boolean(hit),
+    entry: hit,
+    currentFingerprint: hit ? hit.fingerprint : fp.fingerprint,
+    git: fp.git,
+    ledger: target,
+  }
+}
+
+export function defaultLedgerPath() {
+  const env = process.env.KT_SQUAD_LEDGER
+  if (env) return path.resolve(env)
+  return path.join(os.homedir(), '.dsh', 'kt-rewind', 'squad', 'default', 'ledger.jsonl')
+}
+
+export function parseArgs(argv) {
+  const out = { _: [] }
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (!arg.startsWith('--')) { out._.push(arg); continue }
+    const eq = arg.indexOf('=')
+    if (eq > 0) {
+      pushOption(out, arg.slice(2, eq), arg.slice(eq + 1))
+    } else {
+      const key = arg.slice(2)
+      const next = argv[i + 1]
+      if (next === undefined || next.startsWith('--')) out[key] = true
+      else { pushOption(out, key, next); i++ }
+    }
+  }
+  return out
+}
+
+function pushOption(out, key, value) {
+  if (key === 'scope') {
+    out.scope = [...(Array.isArray(out.scope) ? out.scope : out.scope ? [out.scope] : []), value]
+  } else {
+    out[key] = value
+  }
+}
+
+const USAGE = [
+  'kt-squad — 小队共享验证台账 CLI',
+  '用法：',
+  '  kt-squad fingerprint [--cwd DIR] [--scope PREFIX]',
+  '  kt-squad record --task ID --cmd "<command>" --exit <code> [--cwd DIR] [--scope PREFIX] [--ledger FILE] [--actor NAME]',
+  '  kt-squad check --cmd "<command>" [--cwd DIR] [--scope PREFIX] [--ledger FILE]',
+  '  kt-squad list [--task ID] [--ledger FILE]',
+].join('\n')
+
+/** CLI 入口；返回进程退出码。 */
+export async function main(argv) {
+  const [cmd, ...rest] = argv
+  if (!cmd || cmd === '--help' || cmd === 'help') {
+    process.stdout.write(USAGE + '\n')
+    return 0
+  }
+  const args = parseArgs(rest)
+  try {
+    if (cmd === 'fingerprint') {
+      process.stdout.write(JSON.stringify(computeFingerprint(args.cwd || process.cwd(), { scope: args.scope }), null, 2) + '\n')
+      return 0
+    }
+    if (cmd === 'record') {
+      const entry = recordEntry({
+        ledger: args.ledger,
+        cwd: args.cwd || process.cwd(),
+        task: args.task,
+        command: args.cmd,
+        exitCode: args.exit,
+        scope: args.scope,
+        actor: args.actor,
+      })
+      process.stdout.write(JSON.stringify(entry, null, 2) + '\n')
+      return 0
+    }
+    if (cmd === 'check') {
+      const res = checkReuse({ ledger: args.ledger, cwd: args.cwd || process.cwd(), command: args.cmd, scope: args.scope })
+      process.stdout.write(JSON.stringify(res, null, 2) + '\n')
+      return 0
+    }
+    if (cmd === 'list') {
+      const entries = readLedger(args.ledger || defaultLedgerPath()).filter((e) => !args.task || e.task === args.task)
+      process.stdout.write(JSON.stringify(entries, null, 2) + '\n')
+      return 0
+    }
+    process.stderr.write(`未知子命令：${cmd}\n${USAGE}\n`)
+    return 1
+  } catch (error) {
+    process.stderr.write(`kt-squad: ${error instanceof Error ? error.message : String(error)}\n`)
+    return 1
+  }
+}

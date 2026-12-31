@@ -5,6 +5,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope'
@@ -121,23 +123,73 @@ describe('buildSquadPresetDefinition', () => {
     assert.equal(fs.existsSync(fileURLToPath(gate.name)), true)
     assert.deepEqual(gate.config.denyTools, [...SQUAD_LEAD_DENY_TOOLS])
 
-    const subagent = def.plugins.find((p) => p.id === 'delegation').config.find((c) => c.id === 'tool-subagent')
+    const subagent = def.plugins.find((p) => p.id === 'tool-subagent')
     assert.equal(subagent.config.agentPreset, 'engineer')
     assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer', 'writer'])
     assert.equal(subagent.config.maxDepth, 1)
+    // 从宿主 standard 预设派生：新宿主插件保留、fork 被去掉、插件管理被禁、!!js 表达式节点原样保留
+    const ids = def.plugins.map((p) => p.id)
+    for (const id of ['progress-updates', 'tool-schedule', 'tool-cordis', 'tool-document', 'skill-filesystem', 'tool-subagent-control']) {
+      assert.ok(ids.includes(id), `derived preset must keep host standard row: ${id}`)
+    }
+    assert.equal(ids.includes('tool-subagent-fork'), false, 'fork row must be removed from squad preset')
+    assert.equal(def.plugins.find((p) => p.id === 'tool-plugin-manager').disabled, true)
+    assert.equal(def.plugins.find((p) => p.id === 'tool-subagent-control').config.interrupt, false)
+    const skillDirs = def.plugins.find((p) => p.id === 'skill-filesystem').config.customSkillDirs
+    assert.equal(typeof skillDirs[0].__jsExpr, 'string', '!!js expression node must stay for host loader evaluation')
+    assert.equal(def.plugins.find((p) => p.id === 'tool-bash').disabled.__jsExpr.includes('win32'), true)
 
     const prefix = def.plugins.find((p) => p.id === 'persona').config.prefix
-    assert.ok(prefix.includes('## Output Discipline'))
-    assert.ok(prefix.includes('不要传角色名 `developer`'))
-    assert.ok(prefix.includes('read_image'))
-    assert.ok(prefix.includes('process') === false || true) // persona 无 !!js 残留对象
+    assert.ok(prefix.includes('共享任务板'))
+    assert.ok(prefix.includes('team_task_create'))
+    assert.ok(prefix.includes('验证复用'))
+    assert.equal(prefix.includes('## Output Discipline'), false, 'persona must not duplicate global AGENTS.md sections')
+    assert.equal(prefix.includes('## 界面文案纪律'), false)
   })
 
   it('名册不含可用 writer 时自动裁剪 writer 选项与文案', () => {
     const def = buildSquadPresetDefinition({ availableSubagentPresets: ['engineer'] })
-    const subagent = def.plugins.find((p) => p.id === 'delegation').config.find((c) => c.id === 'tool-subagent')
+    const subagent = def.plugins.find((p) => p.id === 'tool-subagent')
     assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer'])
     assert.equal(def.plugins.find((p) => p.id === 'persona').config.prefix.includes("'writer'"), false)
+  })
+
+  it('优先从宿主 readDocument("standard") 的 YAML 派生，只叠加小队差异', () => {
+    const hostDoc = [
+      '- id: persona',
+      '  name: "@deepseek-ai/dsh-persona"',
+      '  config:',
+      '    prefix: "HOST PERSONA"',
+      '- id: progress-updates',
+      '  name: "@deepseek-ai/dsh-progress-updates"',
+      '- id: tool-subagent',
+      '  name: "@deepseek-ai/dsh-tool-subagent"',
+      '  config:',
+      '    provider: spawn',
+      '    toolName: subagent',
+      '- id: tool-subagent-fork',
+      '  name: "@deepseek-ai/dsh-tool-subagent"',
+      '  config:',
+      '    provider: fork',
+      '    toolName: subagent_fork',
+      '- id: tool-plugin-manager',
+      '  name: "@deepseek-ai/dsh-plugin-manager/tools"',
+      '  disabled: !!js "!ctx.get(\'profileContext\')"',
+      '- id: host-only-row',
+      '  name: "@deepseek-ai/dsh-host-only"',
+      '',
+    ].join('\n')
+    const def = buildSquadPresetDefinition({ standardDocument: hostDoc })
+    const ids = def.plugins.map((p) => p.id)
+    assert.ok(ids.includes('host-only-row'), 'must derive from the live host standard document')
+    assert.equal(ids.includes('tool-subagent-fork'), false)
+    assert.ok(ids.includes('lead-gate'))
+    assert.equal(def.plugins.find((p) => p.id === 'persona').config.prefix.includes('HOST PERSONA'), false)
+    assert.equal(def.plugins.find((p) => p.id === 'tool-plugin-manager').disabled, true)
+    assert.equal(def.plugins.find((p) => p.id === 'tool-subagent').config.maxDepth, 1)
+    // 解析失败的 standardDocument 回退快照
+    const fallback = buildSquadPresetDefinition({ standardDocument: 'not: [valid' })
+    assert.ok(fallback.plugins.some((p) => p.id === 'tool-schedule'))
   })
 })
 
@@ -176,21 +228,63 @@ describe('Host 层叶子约束与人设兜底（createSquadMode）', () => {
   it('继承 squad persona 的非根子代理被覆写执行者人设，根队长不被覆写', async () => {
     const presetMap = new Map()
     const h = makeHostCtx({ presetMap })
-    const squad = createSquadMode({ ctx: h.ctx })
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'squad-test-'))
+    const squad = createSquadMode({ ctx: h.ctx, dataDir })
 
     const child = makeAgent({ preset: 'squad', depth: 1, parentSession: 'root', withSystemPrompt: true })
     presetMap.set(child.ctx, 'squad')
     h.emitCreated(child)
     await new Promise((resolve) => queueMicrotask(resolve))
-    assert.equal(child._sections.length, 1)
-    assert.equal(child._sections[0].name, 'deployment:persona-prefix')
+    assert.deepEqual(child._sections.map((s) => s.name).sort(), ['deployment:persona-prefix', 'squad:member'])
+    const memberSection = child._sections.find((s) => s.name === 'squad:member')
+    assert.ok(memberSection.text.includes('team_task_update'))
+    assert.ok(memberSection.text.includes('kt-squad'))
+    assert.ok(memberSection.text.includes(path.join(dataDir, 'squad')))
 
     const lead = makeAgent({ preset: 'squad', depth: 0, withSystemPrompt: true })
     presetMap.set(lead.ctx, 'squad')
     h.emitCreated(lead)
     await new Promise((resolve) => queueMicrotask(resolve))
-    assert.equal(lead._sections.length, 0)
+    assert.deepEqual(lead._sections.map((s) => s.name), ['squad:context'])
+    assert.equal(lead._sections.some((s) => s.name === 'deployment:persona-prefix'), false)
+    assert.equal(fs.existsSync(path.join(dataDir, 'squad', lead.session.header.id)), true)
 
+    await squad.dispose()
+  })
+
+  it('engineer 子代理同样注入 squad:member 契约（不依赖继承 squad 预设）', async () => {
+    const presetMap = new Map()
+    const h = makeHostCtx({ presetMap })
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'squad-test-'))
+    const squad = createSquadMode({ ctx: h.ctx, dataDir })
+    const lead = makeAgent({ preset: 'squad', depth: 0, withSystemPrompt: true })
+    presetMap.set(lead.ctx, 'squad')
+    const child = makeAgent({ preset: 'engineer', depth: 1, parentSession: lead.session.header.id, agentPresetHeader: 'engineer', withSystemPrompt: true })
+    presetMap.set(child.ctx, 'engineer')
+    h.ctx.get('agents').list = () => [lead, child]
+    h.emitCreated(lead)
+    h.emitCreated(child)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.deepEqual(child._sections.map((s) => s.name), ['squad:member'])
+    assert.equal(child._sections[0].text.includes(path.join(dataDir, 'squad', lead.session.header.id, 'ledger.jsonl')), true)
+    await squad.dispose()
+  })
+
+  it('小队根会话创建时自动开启 Team 模式', async () => {
+    const presetMap = new Map()
+    const calls = []
+    const h = makeHostCtx({ presetMap })
+    h.ctx.get = ((orig) => (svc) => {
+      if (svc === 'agentTeams') return { isEnabled: () => false, setEnabled: async (agent, enabled) => { calls.push([agent, enabled]) } }
+      return orig(svc)
+    })(h.ctx.get)
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'squad-test-'))
+    const squad = createSquadMode({ ctx: h.ctx, dataDir })
+    const lead = makeAgent({ preset: 'squad', depth: 0, withSystemPrompt: true })
+    presetMap.set(lead.ctx, 'squad')
+    h.emitCreated(lead)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.deepEqual(calls, [[lead, true]])
     await squad.dispose()
   })
 })
@@ -267,9 +361,11 @@ describe('createSquadMode 释放子代理 systemPrompt 段（热重载不留旧�
     h.emitCreated(child)
     await new Promise((resolve) => queueMicrotask(resolve))
     assert.equal(live.get('deployment:persona-prefix')?.length, 1, '安装后注册一份人设段')
+    assert.equal(live.get('squad:member')?.length, 1, '安装后注册一份成员契约段')
 
     await first.dispose()
     assert.equal(live.get('deployment:persona-prefix'), undefined, 'dispose 必须摘掉已注册的人设段')
+    assert.equal(live.get('squad:member'), undefined, 'dispose 必须摘掉已注册的成员契约段')
 
     const second = createSquadMode({ ctx: h.ctx })
     h.emitCreated(child)
@@ -311,12 +407,46 @@ describe('createSquadMode 预设注册生命周期', () => {
     const squad = createSquadMode({ ctx, warn: (m) => warnings.push(m), verifyDelayMs: 5 })
     await new Promise((resolve) => setTimeout(resolve, 25))
 
-    const subagent = seenDefs[0].plugins.find((p) => p.id === 'delegation').config.find((c) => c.id === 'tool-subagent')
+    const subagent = seenDefs[0].plugins.find((p) => p.id === 'tool-subagent')
     assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer'])
     assert.equal(squad.broken, 'tool-subagent failed to load')
     assert.ok(warnings.some((m) => m.includes('tool-subagent failed to load')))
 
     await squad.dispose()
+  })
+
+  it('注册时优先读取宿主 standard 文档；readDocument 失败时告警并回退快照', async () => {
+    const seenDefs = []
+    let reads = 0
+    const service = {
+      list: async () => [{ id: 'engineer' }],
+      register: async (def) => { seenDefs.push(def); return async () => {} },
+      readDocument: async (id) => {
+        reads++
+        assert.equal(id, 'standard')
+        return { agentPreset: 'standard', content: ['- id: persona', '  name: "@deepseek-ai/dsh-persona"', '  config: { prefix: "HOST" }', '- id: live-host-row', '  name: "@deepseek-ai/dsh-live-host-row"', ''].join('\n') }
+      },
+    }
+    const { ctx } = registerCtx(service)
+    const squad = createSquadMode({ ctx, verifyDelayMs: 50 })
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    assert.equal(reads, 1)
+    assert.ok(seenDefs[0].plugins.some((p) => p.id === 'live-host-row'), 'must derive from live standard document')
+    await squad.dispose()
+
+    const warnings = []
+    const seenDefs2 = []
+    const failing = {
+      list: async () => [{ id: 'engineer' }],
+      register: async (def) => { seenDefs2.push(def); return async () => {} },
+      readDocument: async () => { throw new Error('readDocument unavailable') },
+    }
+    const { ctx: ctx2 } = registerCtx(failing)
+    const squad2 = createSquadMode({ ctx: ctx2, warn: (m) => warnings.push(m), verifyDelayMs: 50 })
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    assert.ok(warnings.some((m) => m.includes('回退内置快照')))
+    assert.ok(seenDefs2[0].plugins.some((p) => p.id === 'tool-schedule'), 'fallback snapshot must provide host standard rows')
+    await squad2.dispose()
   })
 
   it('settings/document-updated 热改 squadModeEnabled 立即挂载与注销；迟到注册自动回收', async () => {

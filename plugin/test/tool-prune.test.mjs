@@ -4,6 +4,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   pruneOldToolResults,
+  pruneOldToolResultsWithDigest,
   clearedToolContent,
   isClearedToolContent,
   textCharsOfContent,
@@ -421,5 +422,31 @@ describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
     assert.equal(failReplace.appended.length, 9)
     assert.ok(failReplace.appended.every(entry => entry.type === 'compaction/prune'))
     assert.ok(warnings2.some(m => /replace failed/u.test(m)))
+  })
+})
+
+describe('pruneOldToolResultsWithDigest（旧工具输出清理时 AI 压成一句结论）', () => {
+  it('待清理的旧工具输出整条交 AI 压一句结论放回占位：带原文 seq 指针，不留原文；失败时回退原有清理占位', async () => {
+    const entries = ['user', ...Array.from({ length: 24 }, () => ({ chars: 3000, tokens: 1000 }))]
+    const a = makeFakeSession(entries)
+    const seen = []
+    const res = await pruneOldToolResultsWithDigest({
+      session: a.session, tokenMeter: null,
+      condenseToolText: async ({ seq, text }) => { seen.push({ seq, len: text.length }); return { ok: true, text: `读完文件并得到结论（seq ${seq}）` } },
+    })
+    assert.equal(res.pruned, 8)
+    assert.equal(seen.length, 8, '每条待清理输出各调用一次一句话压缩')
+    assert.ok(seen.every(x => x.len >= 2900), '整条原文交给 AI，不先裁切')
+    const placeholders = a.appended.map(e => e.data?.message?.content?.[0]?.text ?? e.data?.content?.[0]?.text ?? '').filter(Boolean)
+    assert.ok(placeholders.some(t => t.includes('AI 压缩为一句结论：读完文件并得到结论')))
+    assert.ok(placeholders.some(t => t.includes('可用 kt_recall 查看')))
+    assert.ok(placeholders.every(t => t.length < 300), '占位里只放一句话结论，不放原文')
+    assert.equal(isClearedToolContent(placeholders[0]), true, '仍是已清理占位，不会反复触发 AI 压缩')
+
+    const b = makeFakeSession(entries)
+    const fallback = await pruneOldToolResultsWithDigest({ session: b.session, tokenMeter: null, condenseToolText: async () => ({ ok: false, error: 'model down' }) })
+    assert.equal(fallback.pruned, 8)
+    const fb = b.appended.map(e => e.data?.message?.content?.[0]?.text ?? e.data?.content?.[0]?.text ?? '').filter(Boolean)
+    assert.ok(fb.some(t => t.startsWith('[tool output cleared to save context:') && !t.includes('AI 压缩为一句结论')), '压缩失败回退原占位，不编造结论')
   })
 })

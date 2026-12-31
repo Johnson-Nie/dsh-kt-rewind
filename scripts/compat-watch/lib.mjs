@@ -1,0 +1,291 @@
+// scripts/compat-watch/lib.mjs — 纯函数：版本选择、依赖升级、兼容清单与发布元数据更新。
+// 副作用（npm/git/agent）都在 watch.mjs；这里只做可单测的文本与数据变换。
+
+/**
+ * 解析 semver（数字三段 + 可选 prerelease + 可选 build）。
+ * @param {unknown} input
+ * @returns {{core: number[], pre: string[]} | null}
+ */
+export function parseSemver(input) {
+  if (typeof input !== 'string') return null
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u.exec(input.trim())
+  if (match === null) return null
+  return { core: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] === undefined ? [] : match[4].split('.') }
+}
+
+/**
+ * semver 优先级比较（与 plugin/lib/compat.mjs 口径一致）。
+ * @param {string} left
+ * @param {string} right
+ * @returns {number}
+ */
+export function compareVersions(left, right) {
+  const a = parseSemver(left)
+  const b = parseSemver(right)
+  if (a === null || b === null) throw new Error(`无效版本：${left} / ${right}`)
+  for (let index = 0; index < 3; index += 1) {
+    if (a.core[index] !== b.core[index]) return a.core[index] - b.core[index]
+  }
+  if (a.pre.length === 0 && b.pre.length === 0) return 0
+  if (a.pre.length === 0) return 1
+  if (b.pre.length === 0) return -1
+  const length = Math.max(a.pre.length, b.pre.length)
+  for (let index = 0; index < length; index += 1) {
+    const x = a.pre[index]
+    const y = b.pre[index]
+    if (x === undefined) return -1
+    if (y === undefined) return 1
+    if (x === y) continue
+    const xNum = /^\d+$/u.test(x)
+    const yNum = /^\d+$/u.test(y)
+    if (xNum && yNum) return Number(x) - Number(y)
+    if (xNum) return -1
+    if (yNum) return 1
+    return x < y ? -1 : 1
+  }
+  return 0
+}
+
+/**
+ * 判断版本是否满足空格分隔比较符区间（>=、>、<=、<、=）。
+ * @param {string} version
+ * @param {string} range
+ * @returns {boolean}
+ */
+export function satisfiesRange(version, range) {
+  const parsed = parseSemver(version)
+  if (parsed === null || typeof range !== 'string') return false
+  const comparators = range.trim().split(/\s+/u).filter(Boolean)
+  if (comparators.length === 0) return false
+  for (const comparator of comparators) {
+    const match = /^(>=|<=|>|<|=)?(.+)$/u.exec(comparator)
+    const target = parseSemver(match[2])
+    if (target === null) return false
+    const diff = compareVersions(version, match[2])
+    const op = match[1] ?? '='
+    if (op === '>=' && diff < 0) return false
+    if (op === '>' && diff <= 0) return false
+    if (op === '<=' && diff > 0) return false
+    if (op === '<' && diff >= 0) return false
+    if (op === '=' && diff !== 0) return false
+  }
+  return true
+}
+
+/**
+ * 从 npm 全部已发布版本里选一个高于基线的最新候选版本。
+ * @param {string} baseline
+ * @param {string[]} versions
+ * @returns {string | null}
+ */
+export function selectCandidateVersion(baseline, versions) {
+  if (parseSemver(baseline) === null) throw new Error(`基线版本无效：${baseline}`)
+  let best = null
+  for (const version of versions) {
+    if (parseSemver(version) === null) continue
+    if (compareVersions(version, baseline) <= 0) continue
+    if (best === null || compareVersions(version, best) > 0) best = version
+  }
+  return best
+}
+
+/**
+ * 从 electron-updater 频道清单（YAML）里取 version 字段。
+ * @param {string} yamlText
+ * @returns {string | null}
+ */
+export function parseFeedVersion(yamlText) {
+  if (typeof yamlText !== 'string') return null
+  const match = /^version:\s*'?([^'\s]+)'?\s*$/mu.exec(yamlText)
+  if (match === null || parseSemver(match[1]) === null) return null
+  return match[1]
+}
+
+/**
+ * 若候选版本落在现有支持区间外，把区间上界扩到候选所在 minor 的下一个 minor。
+ * @param {string} range
+ * @param {string} candidate
+ * @returns {string}
+ */
+export function widenRangeForCandidate(range, candidate) {
+  if (satisfiesRange(candidate, range)) return range.trim()
+  const parsed = parseSemver(candidate)
+  if (parsed === null) throw new Error(`候选版本无效：${candidate}`)
+  const upper = `${parsed.core[0]}.${parsed.core[1] + 1}.0-0`
+  const lower = /^(>=)(\S+)(\s+<)(\S+)$/u.exec(range.trim())
+  if (lower !== null) return `>=${lower[2]} <${upper}`
+  return `>=0.0.0-0 <${upper}`
+}
+
+/**
+ * 从候选宿主的 peerDependencies 推断应配套的 Cordis 精确版本（仅处理 ~x.y.z / x.y.z）。
+ * @param {object} candidateMeta
+ * @param {string[]} cordisVersions
+ * @returns {string | undefined}
+ */
+export function resolveCordisVersion(candidateMeta, cordisVersions) {
+  const range = candidateMeta?.peerDependencies?.['@deepseek-ai/cordis']
+  if (typeof range !== 'string') return undefined
+  const match = /^[~^]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/u.exec(range.trim())
+  if (match === null) return undefined
+  return Array.isArray(cordisVersions) && cordisVersions.includes(match[1]) ? match[1] : undefined
+}
+
+/**
+ * 计算应用新宿主版本后的 plugin/package.json 内容。
+ * @param {object} pkg 原始 package.json 对象
+ * @param {object} options
+ * @param {string} options.baseline
+ * @param {string} options.candidate
+ * @param {string} [options.cordisVersion]
+ * @param {string} options.supportedRange 当前 lib/compat.mjs 区间
+ * @returns {{ pkg: object, changed: boolean }}
+ */
+export function preparePackageJson(pkg, { baseline, candidate, cordisVersion, supportedRange }) {
+  const next = structuredClone(pkg)
+  let changed = false
+  const dev = next.devDependencies ?? {}
+  for (const name of Object.keys(dev)) {
+    if (!name.startsWith('@deepseek-ai/dsh-')) continue
+    const value = String(dev[name])
+    const bare = value.replace(/^[\^~]/u, '')
+    if (bare !== baseline) continue
+    const updated = value.startsWith('^') ? `^${candidate}` : candidate
+    if (updated !== value) {
+      dev[name] = updated
+      changed = true
+    }
+  }
+  if (cordisVersion !== undefined && dev['@deepseek-ai/cordis'] !== cordisVersion) {
+    dev['@deepseek-ai/cordis'] = cordisVersion
+    changed = true
+  }
+  const newRange = widenRangeForCandidate(supportedRange, candidate)
+  if (newRange !== supportedRange.trim()) {
+    next.engines = { ...(next.engines ?? {}), dsh: newRange }
+    const upper = newRange.split(/\s+/u).at(-1).replace(/^</u, '')
+    const peers = next.peerDependencies ?? {}
+    for (const name of Object.keys(peers)) {
+      if (!name.startsWith('@deepseek-ai/dsh-')) continue
+      if (satisfiesRange(candidate, String(peers[name]))) continue
+      peers[name] = `${peers[name]} || >=${candidate} <${upper}`
+    }
+    changed = true
+  }
+  return { pkg: next, changed }
+}
+
+/**
+ * 更新 plugin/lib/compat.mjs 的已验证版本清单与支持区间。
+ * @param {string} source
+ * @param {{ candidate: string, supportedRange: string }} options
+ * @returns {string}
+ */
+export function updateCompatModule(source, { candidate, supportedRange }) {
+  let next = source
+  const listMatch = /export const SUPPORTED_DSH_VERSIONS = Object\.freeze\(\[([^\]]*)\]\)/u.exec(next)
+  if (listMatch === null) throw new Error('找不到 SUPPORTED_DSH_VERSIONS 声明')
+  const versions = [...listMatch[1].matchAll(/'([^']+)'/gu)].map((item) => item[1])
+  if (!versions.includes(candidate)) versions.push(candidate)
+  const rebuilt = `export const SUPPORTED_DSH_VERSIONS = Object.freeze([${versions.map((v) => `'${v}'`).join(', ')}])`
+  next = next.slice(0, listMatch.index) + rebuilt + next.slice(listMatch.index + listMatch[0].length)
+  const rangeMatch = /export const SUPPORTED_DSH_RANGE = '([^']+)'/u.exec(next)
+  if (rangeMatch === null) throw new Error('找不到 SUPPORTED_DSH_RANGE 声明')
+  if (rangeMatch[1] !== supportedRange) {
+    next = next.replace(rangeMatch[0], `export const SUPPORTED_DSH_RANGE = '${supportedRange}'`)
+  }
+  return next
+}
+
+/**
+ * 更新 plugin/docs/compatibility.md 里两处已验证宿主列表。
+ * @param {string} markdown
+ * @param {string[]} versions
+ * @returns {string}
+ */
+export function updateCompatibilityDoc(markdown, versions) {
+  const listed = versions.map((version) => `\`${version}\``).join('、')
+  let next = markdown.replace(/^\| 已验证 DSH 宿主 \|.*$/mu, `| 已验证 DSH 宿主 | ${listed}（\`@deepseek-ai/dsh-session\` 版本口径） |`)
+  next = next.replace(/（已验证 [^）]+）/gu, `（已验证 ${listed}）`)
+  return next
+}
+
+/**
+ * 准备阶段：把 compat 测试里 readHostDshVersion 的硬编码旧基线断言改成候选版本。
+ * 只改这一条版本钉死断言，其余测试保持原样作为行为契约。
+ * @param {string} text
+ * @param {{ baseline: string, candidate: string }} options
+ * @returns {string}
+ */
+export function updateCompatTestPin(text, { baseline, candidate }) {
+  if (baseline === candidate) return text
+  return text.replaceAll(`assert.equal(version, '${baseline}')`, `assert.equal(version, '${candidate}')`)
+}
+
+/**
+ * 收尾阶段：把候选版本加入 compat 测试的 deepEqual 期望数组。
+ * @param {string} text
+ * @param {{ baseline: string, candidate: string }} options
+ * @returns {string}
+ */
+export function appendVerifiedVersionToCompatTest(text, { baseline, candidate }) {
+  const regex = /(assert\.deepEqual\(\[\.\.\.SUPPORTED_DSH_VERSIONS\], \[)([^\]]*)(\]\))/u
+  const match = regex.exec(text)
+  if (match === null || match[2].includes(`'${candidate}'`) || !match[2].includes(`'${baseline}'`)) return text
+  return text.replace(regex, `$1$2, '${candidate}'$3`)
+}
+
+/**
+ * patch 版本号 +1（去掉 prerelease 后缀）。
+ * @param {string} version
+ * @returns {string}
+ */
+export function bumpPatch(version) {
+  const parsed = parseSemver(version)
+  if (parsed === null) throw new Error(`插件版本无效：${version}`)
+  return `${parsed.core[0]}.${parsed.core[1]}.${parsed.core[2] + 1}`
+}
+
+/**
+ * 生成 CHANGELOG 条目。
+ * @param {{ newVersion: string, date: string, candidate: string, baseline: string, changedFiles: string[], agentRounds: number }} details
+ * @returns {string}
+ */
+export function buildChangelogEntry({ newVersion, date, candidate, baseline, changedFiles, agentRounds }) {
+  const sourceNote = changedFiles.length === 0
+    ? '无需改源码，只登记新宿主。'
+    : `源码改动：${changedFiles.map((file) => `\`${file}\``).join('、')}；自动适配代理修复 ${agentRounds} 轮。`
+  return [
+    `## ${newVersion} — ${date}`,
+    '',
+    `- **自动适配 DSH ${candidate}**：在隔离 worktree 内升级宿主 devDependencies 并跑通 \`npm run verify\` 与旧宿主回归（基线 ${baseline}）；已验证宿主清单追加 \`${candidate}\`。${sourceNote}`,
+  ].join('\n')
+}
+
+/**
+ * 把新条目插到 `# Changelog` 标题后；已有同版本条目时原样返回。
+ * @param {string} text
+ * @param {string} newVersion
+ * @param {string} entry
+ * @returns {string}
+ */
+export function upsertChangelog(text, newVersion, entry) {
+  if (new RegExp(`^## ${newVersion.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')} `, 'mu').test(text)) return text
+  const marker = '# Changelog\n\n'
+  const index = text.indexOf(marker)
+  if (index === -1) throw new Error('找不到 CHANGELOG 的 "# Changelog" 标题')
+  return `${text.slice(0, index + marker.length)}${entry}\n\n${text.slice(index + marker.length)}`
+}
+
+/**
+ * 同步 package-lock.json 根版本号，避免 npm ci 因 package.json / lock 版本不一致报错。
+ * @param {string} lockText
+ * @param {string} newVersion
+ * @returns {string}
+ */
+export function syncLockVersion(lockText, newVersion) {
+  const lock = JSON.parse(lockText)
+  lock.version = newVersion
+  if (lock.packages && lock.packages[''] !== undefined) lock.packages[''].version = newVersion
+  return `${JSON.stringify(lock, null, 2)}\n`
+}

@@ -28,14 +28,21 @@
 
 ## Typert Remote 服务（client 按钮调 host）
 
-- service：`ktRewind`（`TypertRemoteService`，typert.host.mjs 清单，client `ctx.remote.$mount`）
-- 方法（PoC 最小面）：
+- service：`ktRewind`（`TypertRemoteService`，`typert.host.mjs` 清单共 13 个方法，client `ctx.remote.$mount`）
+- 方法（14 个，均实现于 `KtRewindRemoteService`）：
   - `listCheckpoints(sessionId)` → `{ rows: [{ short, seq, time, preview }] }`
   - `rewindTo(sessionId, seq)` → `{ ok: true, affected: number } | { ok: false, error: string }`（消息行「回退到此」：保留目标 user/assistant 消息，只 replace 它之后的 surface 节点；目标之后为空返回 EMPTY_RANGE）
   - `deleteMessage(sessionId, seq)` → 同上（只删目标消息；assistant 连同其工具结果组）
   - `deleteTurn(sessionId, seq)` → 同上（目标必须是真实用户消息；删除该轮全部节点，后续轮保留）
   - `withdrawMessage(sessionId, seq)` → 同上并返回 `text` 供输入框回填（目标必须是最后一条真实用户消息；非最后一条返回 ok:false 并提示「删除整轮」）
   - `undo(sessionId)` → 同上
+  - `retryTurn(sessionId, seq)` → 重试本轮回答
+  - `handoffOptions(sessionId)` → 交接预设/模型选项
+  - `handoffSessionWithOptions(sessionId, focus, optionsJson)` → 带显式选项交接
+  - `tidyGet()` → 整理策略、待归档/待删除计划与回收站快照
+  - `tidySavePolicy(policyJson)` → 保存整理策略
+  - `tidyCall(opJson)` → 整理与压缩设置操作（见下文 M6 与压缩接管设置）
+  - `tidyCall('{"op":"contextUsageGet"}')`（既有 op，不改线协议）→ 读取真实 `contextPressure`（`pressureTokens`/`projectedTokens`/`contextWindow`，provider 上报前 absent）、`contextBreakdown`（`systemTokens`/`toolsTokens`/`messageTokens`）、`offloadedImages`（已卸载图片数）与生效阈值/headroom 截断状态
 - 客户端点击按钮时先弹自己的确认弹窗，再调 remote；host 端仍做空闲检查与参数校验。
 
 ## 消息行槽位
@@ -127,12 +134,14 @@
 
 ## 压缩接管设置（0.2.0）
 
-- 配置字段：`compactReplaceNative`（boolean，默认 false；volatile）。设置页「对话整理」通过既有 `tidyCall` 转发 op `compactSettingsGet` / `compactSettingsSet`（`{op:'compactSettingsSet', replaceNative:boolean}`）读写；写入走 DSH `settings.update('kt-rewind', {compactReplaceNative})`。
+- 配置字段：`compactReplaceNative`（boolean，默认 false；volatile）、`compactThresholdPercent`（0–99）、`compactThresholdTokens`（0–2,000,000）。设置页「对话整理」通过既有 `tidyCall` 转发 op `compactSettingsGet` / `compactSettingsSet` 读写，用量回显由既有 `tidyCall` op `contextUsageGet` 提供；写入走 DSH `settings.update('kt-rewind', …)`。
 - 设置页以两张单选卡（`role="radio"`，`data-kt-r-engine="native" | "kt"`）切换 `replaceNative`；另展示 `compactSettingsGet` 返回的 `activeEngines`（已挂载压缩钩子的引擎实例数）。
 - 用户保留要求文档：`<dataDir>/compaction-preserve.md`，每轮压缩读取追加在 `docs/compaction-guide.md` 之后。
-  - `compactSettingsGet` 返回 `{ replaceNative, thresholdPercent, preservePath, preserveExists, preserveContent, preserveTruncated, activeEngines, handoffEnabled, handoffAutoOpen }`；`preserveContent` 上限 64K 字符（超出时 `preserveTruncated: true` 并截断返回）。
+  - `compactSettingsGet` 返回 `{ replaceNative, thresholdPercent, thresholdTokens, usage, preservePath, preserveExists, preserveContent, preserveTruncated, activeEngines, handoffEnabled, handoffAutoOpen }`；`preserveContent` 上限 64K 字符（超出时 `preserveTruncated: true` 并截断返回）。`usage` 含 `sessionId`、`pressureTokens`/`projectedTokens`/`contextWindow`（provider 上报前 absent）、`contextBreakdown`、`offloadedImages`、`thresholdMode`、`thresholdTokens`、`thresholdPercent`、`effectiveThresholdTokens`、`thresholdTruncated`、`headroomTokens`。
   - `preserveDocSet` `{ content: string }`：把自定义保留要求写入 `<dataDir>/compaction-preserve.md`（原子写入，上限 128 KB，超出返回结构化错误）；`content` 去空白后为空时删除该文件（即停用附加规则）；成功返回与 `compactSettingsGet` 相同的完整设置载荷。
   - `compactSettingsSet` 同时支持可选布尔字段 `handoffEnabled`、`handoffAutoOpen`（经 `settings.update('kt-rewind', …)` 持久化并立即回显），返回完整设置载荷；失败返回 `{ ok: false, error }`，客户端保留原开关状态并提示。
 - 原生压缩接管：包装各 `BasicCompactionEngine.summarize(input, agent, signal)`；开关打开时走指南摘要（prefix 保持 `input.messages` + `tools` + `toolHistory`，末尾追加指南 user 消息），失败/不可用回退原生 `summarize`；关闭或卸载时还原。
 
 - 触发阈值：配置字段 `compactThresholdPercent`（0–99 整数，0=原生；1–99 时引擎 `config` getter 返回 `thresholdRatio=p/100, headroomTokens=16384, maxTokens=min(orig,32768), minSummaryTokens=min(orig,调整后maxTokens,12288), retainRatio=min(orig,p/200)`、去 `retainTokens`，`modelPolicies` 同步）。同一 `tidyCall` op `compactSettingsSet` 可带 `thresholdPercent`（也可与 `replaceNative` 同次）；`compactSettingsGet` 返回 `thresholdPercent`。
+- 绝对阈值：`compactThresholdTokens` 与 `compactThresholdPercent` 互斥且绝对优先；0 清除对应通道。`engine.config` 按 `setActiveContextWindow(sessionId, window)` 记录的当前会话窗口换算 `thresholdRatio=floor(min(T, W−16384))/W`，静默 16384 headroom 截断通过 `usage.thresholdTruncated` 与 `effectiveThresholdTokens` 回显；窗口未知时降级原生。
+- 摘要骨架与父上下文：压缩与交接共用唯一 7 段骨架（`Task Overview` / `Progress` / `技术约束与决策` / `Errors & Fixes` / `Active Context` / `Next Steps` / `Commitments & Constraints`；旧 `turn-prefix` 3 节与交接 6 节中文骨架均已废止），由唯一 A′ 结构化轨迹投影 `plugin/lib/trajectory.mjs` 派生全部受众视图；摘要序列化把工具输出包入 `<untrusted_tool_result>` 并清洗隐形/双向控制符；父会话摘录（最多 10 条、独立 2k–4k token 预算、标注 `[parent seq:N]`）仅在首批注入；C′ 可观测性层 `agent/pre-step` 三路机械计量与预警（步数 / 图片 `attachment.bytes` / token 占比）零额外模型调用。

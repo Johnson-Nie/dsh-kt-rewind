@@ -114,6 +114,7 @@ export async function createLiveSession(ctx, id, meta = {}) {
  */
 export async function mountPlugin(opts = {}) {
   const root = new Context()
+  if (opts.logger) root.logger = () => opts.logger
   /** @type {any[]} */
   const fibers = []
   /** @param {any} plugin @param {unknown} [config] */

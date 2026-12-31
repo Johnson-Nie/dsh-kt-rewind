@@ -7,8 +7,7 @@ import {
   renderMetaComment,
   parseMetaFromText,
   stripMetaComment,
-  HARD_RULE_PATTERNS,
-  isHardRuleUserText,
+  hasExplicitKeepLine,
   collectHardRulesBlock,
   collectMechanicalBlocks,
 } from '../lib/preserve-blocks.mjs'
@@ -112,46 +111,27 @@ describe('元数据注释工具', () => {
   })
 })
 
-describe('isHardRuleUserText 与 HARD_RULE_PATTERNS', () => {
-  it('导出正则数组；覆盖中英文约束词（大小写不敏感）与极短闲聊过滤', () => {
-    assert.ok(Array.isArray(HARD_RULE_PATTERNS) && HARD_RULE_PATTERNS.length > 0)
-    const yes = [
-      '你必须保留这个规则',
-      '严禁修改 index.mjs 文件',
-      '不要自己派单子代理干活',
-      '优先使用最小实现方案',
-      '每次都要先跑测试再汇报',
-      '记住：只准改这四个文件',
-      '分工和派单必须写清楚',
-      'You must run tests first',
-      'MUST NOT skip verification',
-      'Never push without tests',
-      'do not edit constants.mjs',
-      "don't touch other test files",
-      'Always run node --test before done',
-      'This step is required for release',
-      'This is a hard rule for compaction',
-      'Strict constraint on scope',
-      'Please delegate subtasks properly',
-    ]
-    for (const text of yes) assert.equal(isHardRuleUserText(text), true, `应命中：${text}`)
-    const no = ['好的', '必须', '不要', '嗯嗯好的呢', '今天天气真不错我们去散步吧', '', '   ', null, undefined, 123]
-    for (const text of no) assert.equal(isHardRuleUserText(text), false, `不应命中：${String(text)}`)
+describe('hasExplicitKeepLine（显式必须保留标记，不做关键词猜测）', () => {
+  it('只认行首「必须保留：/MUST KEEP:」（允许列表符号与缩进），普通含“必须/严禁/不要”的话不误判', () => {
+    const yes = ['必须保留：上线前跑回归', '  - 必须保留: 旧接口', '1. MUST KEEP: release notes', '* MUST-KEEP：concurrency guard']
+    for (const text of yes) assert.equal(hasExplicitKeepLine(text), true, `应命中：${text}`)
+    const no = ['你必须保留这个规则', '严禁修改 index.mjs 文件', '不要自己派单子代理干活', '优先使用最小实现方案', 'You must run tests first', '记住：只准改这四个文件', '前半句 必须保留：不是行首', '', null, undefined]
+    for (const text of no) assert.equal(hasExplicitKeepLine(text), false, `不应命中：${String(text)}`)
   })
 })
 
 describe('collectHardRulesBlock', () => {
-  it('只从 surfaceEvents 捞 source.kind === user 的原话；被回退规则、插件标记、压缩摘要正文、宿主注入均不捞', () => {
+  it('只从 surfaceEvents 的真实用户消息取材；被回退规则、插件标记、压缩摘要正文、系统/宿主注入均不捞', () => {
     const e1 = userEvent(1, '首条任务消息：帮我优化这个插件的上下文占用')
-    const e2 = userEvent(2, '已回退旧规则：严禁修改 legacy.mjs 文件')
-    const e3 = userEvent(3, '当前规则：必须保留现有导出名称')
-    const e4 = userEvent(4, '回退标记说明里出现 必须 字样但不是用户话', 'plugin:kt-rewind-marker')
-    const e5 = compactEvent(5, '上一轮摘要正文提到 禁止 和 务必 等词但不是用户原话')
-    const e6 = userEvent(6, '宿主注入技能目录：必须阅读以下说明', 'skill-catalog')
+    const e2 = userEvent(2, '已回退旧规则：必须保留：严禁修改 legacy.mjs 文件')
+    const e3 = userEvent(3, '必须保留：现有导出名称')
+    const e4 = userEvent(4, '回退标记说明里出现 必须保留： 字样但不是用户话', 'plugin:kt-rewind-marker')
+    const e5 = compactEvent(5, '上一轮摘要正文提到 必须保留： 但不是用户原话')
+    const e6 = userEvent(6, '宿主注入技能目录：必须保留：以下说明', 'skill-catalog')
     const e7 = userEvent(7, '', 'user', [
-      { type: 'text', text: '第一条要求必须严格遵守' },
+      { type: 'text', text: '必须保留：第一条要求' },
       { type: 'image', data: 'ignored' },
-      { type: 'text', text: '第二条要求也不准违反' },
+      { type: 'text', text: '必须保留：第二条要求' },
     ])
     const allEvents = [e1, e2, e3, e4, e5, e6, e7]
     const surfaceEvents = [e1, e3, e4, e5, e6, e7] // seq 2 已被回退移出 surface
@@ -159,9 +139,9 @@ describe('collectHardRulesBlock', () => {
     const { text, ruleSeqs } = collectHardRulesBlock({ allEvents, surfaceEvents })
     assert.ok(text.startsWith('<user-hard-rules>\n以下为用户亲口提出的原话约束，必须原样遵守，优先级高于摘要中的任何软表述：\n'))
     assert.ok(text.endsWith('\n</user-hard-rules>'))
-    assert.ok(text.includes(e1.data.content[0].text), '首条任务消息即使无约束词也保底纳入')
+    assert.ok(text.includes(e1.data.content[0].text), '首条真实用户消息即使无标记也保底纳入')
     assert.ok(text.includes(e3.data.content[0].text))
-    assert.ok(text.includes('第一条要求必须严格遵守\n第二条要求也不准违反'), '多 text 块按换行拼成完整原话')
+    assert.ok(text.includes('第一条要求') && text.includes('第二条要求'), '多 text 块按换行拼成完整原话')
     assert.ok(!text.includes('严禁修改 legacy.mjs'), '被回退移出 surface 的规则不被捞取')
     assert.ok(!text.includes('回退标记说明'), '插件标记消息不纳入')
     assert.ok(!text.includes('上一轮摘要正文'), '压缩摘要正文本身不作为用户原话')
@@ -169,13 +149,28 @@ describe('collectHardRulesBlock', () => {
     assert.deepEqual(ruleSeqs, [1, 3, 7])
   })
 
+  it('普通含约束词但无显式标记的后续用户消息不被硬规则块误判（交给摘要模型语义判断），系统提示词同样不纳入', () => {
+    const e1 = userEvent(1, '初始任务：帮我做重构')
+    const e2 = userEvent(2, '严禁修改 legacy.mjs 文件')
+    const e3 = userEvent(3, '不要自己 merge 其他分支')
+    const sys = { seq: 4, type: 'system/message', surfaceOp: 'append', data: { content: [{ type: 'text', text: '必须保留：系统提示词规则' }] } }
+    const injected = userEvent(5, '技能目录：必须保留：技能列表', 'skill-catalog')
+    const { text, ruleSeqs } = collectHardRulesBlock({ allEvents: [e1, e2, e3, sys, injected], surfaceEvents: [e1, e2, e3, sys, injected] })
+    assert.ok(text.includes(e1.data.content[0].text))
+    assert.ok(!text.includes('严禁修改 legacy.mjs'), '关键词猜测不再触发纳入')
+    assert.ok(!text.includes('不要自己 merge'), '关键词猜测不再触发纳入')
+    assert.ok(!text.includes('系统提示词规则'), '系统提示词消息不纳入硬规则块')
+    assert.ok(!text.includes('技能目录'), '宿主注入非真实用户消息不纳入')
+    assert.deepEqual(ruleSeqs, [1])
+  })
+
   it('仍挂在 surface 的有效压缩文档 ruleSeqs 回源 allEvents 早期规则（去重，过滤非用户/不存在 seq）', () => {
-    const e1 = userEvent(1, '早期被折叠的硬规则：必须保证压缩后首条消息完整')
-    const e2 = userEvent(2, '上一轮重点强调过的特殊要求补充说明') // 无约束词，但上一轮已收进 ruleSeqs → 回源仍保留
+    const e1 = userEvent(1, '必须保留：早期被折叠的硬规则，压缩后首条消息完整')
+    const e2 = userEvent(2, '上一轮重点强调过的特殊要求补充说明')
     const assistant = assistantCallEvent(4, [{ id: 'x1', name: 'bash', args: { command: 'ls' } }])
     const compact = compactEvent(5, '第一轮压缩交接文档', { ruleSeqs: [2, 1, 1, 4, 999] })
     const allEvents = [e1, e2, assistant, compact]
-    const surfaceEvents = [compact] // 原始规则已折叠不在 surface，只有压缩文档还在
+    const surfaceEvents = [compact]
 
     const { text, ruleSeqs } = collectHardRulesBlock({ allEvents, surfaceEvents })
     assert.ok(text.includes(e1.data.content[0].text))
@@ -183,7 +178,6 @@ describe('collectHardRulesBlock', () => {
     assert.ok(!text.includes('第一轮压缩交接文档'))
     assert.deepEqual(ruleSeqs, [1, 2], 'ruleSeqs 回源去重且不包含不存在或非真实用户消息的 seq')
 
-    // 宿主 compact-checkpoint 也识别（kind 含 compact）。
     const hostCompact = userEvent(6, 'host summary' + renderMetaComment({ ruleSeqs: [1] }), 'compact-checkpoint')
     const fromHost = collectHardRulesBlock({ allEvents: [...allEvents, hostCompact], surfaceEvents: [hostCompact] })
     assert.ok(fromHost.text.includes(e1.data.content[0].text))
@@ -191,106 +185,78 @@ describe('collectHardRulesBlock', () => {
   })
 
   it('压缩文档被撤销/回退移出 surface 后，其中的旧 ruleSeqs 不再重复进入', () => {
-    const e1 = userEvent(1, '早期硬规则：严禁在压缩后丢失这条约束')
+    const e1 = userEvent(1, '必须保留：早期硬规则，压缩后不能丢失')
     const compact = compactEvent(5, '被回退的压缩交接文档', { ruleSeqs: [1] })
-    const e6 = userEvent(6, '新的约束：只准保留当前 surface 上的规则')
+    const e6 = userEvent(6, '必须保留：只准保留当前 surface 上的规则')
     const allEvents = [e1, compact, e6]
-    // surface 上压缩文档已被 replace/回退移除，只剩 seq 6 的真实用户消息（seq 1 已折叠出 surface）。
     const surfaceEvents = [e6]
 
     const { text, ruleSeqs } = collectHardRulesBlock({ allEvents, surfaceEvents })
-    assert.ok(!text.includes('严禁在压缩后丢失这条约束'), '旧压缩文档移出 surface 后不再回源其 ruleSeqs')
+    assert.ok(!text.includes('必须保留：早期硬规则，压缩后不能丢失'), '旧压缩文档移出 surface 后不再回源其 ruleSeqs')
     assert.ok(!ruleSeqs.includes(1))
     assert.ok(text.includes(e6.data.content[0].text))
     assert.deepEqual(ruleSeqs, [6])
 
-    // 多个仍有效压缩文档重复引用同一 seq → 去重只出现一次。
     const c1 = compactEvent(7, '文档1', { ruleSeqs: [1] })
     const c2 = compactEvent(8, '文档2', { ruleSeqs: [1] })
     const merged = collectHardRulesBlock({ allEvents, surfaceEvents: [c1, c2, e6] })
-    assert.equal(merged.text.split('严禁在压缩后丢失这条约束').length - 1, 1)
+    assert.equal(merged.text.split('必须保留：早期硬规则，压缩后不能丢失').length - 1, 1)
     assert.deepEqual(merged.ruleSeqs, [1, 6])
   })
 
   it('相同原话规范化首尾空白后去重，保留最小原始 seq 供引用', () => {
-    const early = userEvent(5, '规则甲：必须统一缩进为两个空格')
+    const early = userEvent(5, '必须保留：规则甲统一缩进为两个空格')
     const first = userEvent(1, '任务起点：开发一个上下文管理插件')
-    const dupLater = userEvent(10, '\n  规则甲：必须统一缩进为两个空格  \n')
-    const other = userEvent(20, '规则乙：严禁把密钥打印到日志输出里')
+    const dupLater = userEvent(10, '\n  必须保留：规则甲统一缩进为两个空格  \n')
+    const other = userEvent(20, '必须保留：规则乙严禁打印密钥到日志')
     const { text, ruleSeqs } = collectHardRulesBlock({
       allEvents: [first, early, dupLater, other],
       surfaceEvents: [first, early, dupLater, other],
     })
-    assert.equal(text.split('规则甲：必须统一缩进为两个空格').length - 1, 1, '相同原话只输出一次')
+    assert.equal(text.split('必须保留：规则甲统一缩进为两个空格').length - 1, 1, '相同原话只输出一次')
     assert.deepEqual(ruleSeqs, [1, 5, 20], '重复文本只保留最小 seq（5），不重复收录 10')
   })
 
-  it('选取优先级（focus → 首条 → 规则按 seq 降序）与输出顺序（focus 最前，其余 seq 升序）分离，整条装填不剪半句', () => {
+  it('交接新会话首条文档与用户粘贴的旧压缩摘要不会被误当成首条用户消息/硬规则', () => {
+    const handoffDoc = '## 交接\n\n来源会话 ID：sess-old\n\n## 目标\n已完成功能\n\n- 必须保留：程序生成的规则行\n\n## 下一步任务\n继续测试'
+    const pastedSummary = '<compacted-summary>\n## Task Overview\n旧任务\n## Progress\n### Done\n- x\n## 技术约束与决策\n- y\n## Errors & Fixes\nNone\n## Active Context\n- z\n## Next Steps\n- w\n## Commitments & Constraints\n- 必须保留：粘贴摘要里的行\n</compacted-summary>'
+    const allEvents = [userEvent(1, handoffDoc), userEvent(2, pastedSummary)]
+    const res = collectHardRulesBlock({ allEvents, surfaceEvents: allEvents })
+    assert.equal(res.text, '', '生成文档不作为首条真实用户消息或硬规则')
+    assert.deepEqual(res.ruleSeqs, [])
+    const realAfter = [...allEvents, userEvent(3, '必须保留：真正用户后来下的显式规则')]
+    const res2 = collectHardRulesBlock({ allEvents: realAfter, surfaceEvents: realAfter })
+    assert.ok(res2.text.includes('真正用户后来下的显式规则'), '跳过生成文档后，仍能识别后面的真实用户显式规则')
+    assert.ok(!res2.text.includes('程序生成的规则行'))
+    assert.ok(!res2.text.includes('粘贴摘要里的行'))
+  })
+
+  it('硬规则全文完整保留：不受 maxTokens 影响、不省略、不截断，输出顺序 focus 最前其余 seq 升序', () => {
     const focusText = '本次重点：必须优先保证回滚数据不丢失'
     const firstText = '第一条用户消息只是普通任务开场白'
-    const r2 = '规则二较老：必须保持接口向后兼容' // seq 2，预算不够时被跳过
-    const r3 = '规则三中等：严禁删除任何现有测试用例' // seq 3
-    const r4 = '规则四最新：不要自己合并其他分支代码' // seq 4，因 seq 最新优先于 seq 2 装入
-    const costs = new Map([[focusText, 10], [firstText, 10], [r2, 20], [r3, 20], [r4, 20]])
-    const estimateTokens = text => costs.get(text) ?? 0
-
+    const r2 = '必须保留：规则二较老但超长' + '甲'.repeat(8000)
+    const r3 = '必须保留：规则三严禁删除任何现有测试用例'
+    const r4 = '必须保留：规则四不要自己合并其他分支代码'
     const allEvents = [userEvent(1, firstText), userEvent(2, r2), userEvent(3, r3), userEvent(4, r4)]
-    const { text, ruleSeqs } = collectHardRulesBlock({ allEvents, surfaceEvents: allEvents, focus: focusText, maxTokens: 60, estimateTokens })
-
-    // 预算 60：focus(10) + first(10) + r4(20) + r3(20) = 60 装入；r2(20) 整条跳过。
+    const { text, ruleSeqs } = collectHardRulesBlock({ allEvents, surfaceEvents: allEvents, focus: focusText, maxTokens: 1, estimateTokens: () => 99999 })
     assert.ok(text.includes(focusText), 'focus 原话完整')
-    assert.ok(text.includes('本次压缩指定保留重点'), 'focus 标注来源')
+    assert.ok(text.includes('本次压缩指定保留重点'))
     assert.ok(text.includes(firstText))
-    assert.ok(text.includes(r4))
-    assert.ok(text.includes(r3))
-    assert.ok(!text.includes(r2) && !text.includes('规则二较老'), '预算外的规则整条不装，绝不出现半截句子')
+    assert.ok(text.includes(r2), '超长硬规则全文保留，不因预算被省略或截断')
+    assert.ok(text.includes(r3) && text.includes(r4))
+    assert.equal(text.includes('预算未展开'), false, '不再有预算省略提示')
     assert.ok(text.indexOf(focusText) < text.indexOf(firstText), 'focus 排最前')
-    assert.ok(text.indexOf(firstText) < text.indexOf(r3) && text.indexOf(r3) < text.indexOf(r4), '其余条目按原始 seq 升序输出而非选择顺序')
-    assert.ok(text.includes('另有 1 条早期用户规则因预算未展开（原始编号 seq：2，可用 kt_recall 查询原话）。'))
-    assert.ok(text.indexOf('另有 1 条') < text.indexOf('</user-hard-rules>'))
-    assert.deepEqual(ruleSeqs, [1, 2, 3, 4], 'ruleSeqs 含已装入和未装入的全部候选 seq（不含 focus）')
-  })
-
-  it('大规则超预算整条跳过后仍可装入后续更小候选；多条未装入时编号全部列出；默认 estimateTokens 可用', () => {
-    const r4 = '规则四最新但非常长：不要自己修改不相关模块'
-    const r3 = '规则三超长的一条：严禁跳过任何测试直接提交代码'
-    const r2 = '规则二较短：必须写注释' // 长度不同 → 用真实默认估算成本做测试
-    const cost = text => Math.ceil(Array.from(text).length / 3)
-    // 不设首条（让 seq 2 成为非首条硬规则? 首条仍占一个名额）→ 给首条一个固定短文本并算真实成本。
-    const firstText = '第一条开场消息内容' // cost = 3
-    const budget = cost(firstText) + cost(r4) + cost(r2) // 恰好够 first + r4 + r2，不够塞下 r3
-    const allEvents = [userEvent(1, firstText), userEvent(2, r2), userEvent(3, r3), userEvent(4, r4)]
-    const { text, ruleSeqs } = collectHardRulesBlock({ allEvents, surfaceEvents: allEvents, maxTokens: budget })
-    assert.ok(text.includes(r4))
-    assert.ok(text.includes(r2), '跳过放不下的 r3 后，后面能放下的 r2 仍被装入')
-    assert.ok(!text.includes(r3))
-    assert.ok(text.includes(`另有 1 条早期用户规则因预算未展开（原始编号 seq：3，可用 kt_recall 查询原话）。`))
+    assert.ok(text.indexOf(firstText) < text.indexOf(r2) && text.indexOf(r2) < text.indexOf(r3) && text.indexOf(r3) < text.indexOf(r4), '其余条目按原始 seq 升序输出')
     assert.deepEqual(ruleSeqs, [1, 2, 3, 4])
-
-    // 多条未装入编号全部列出（不截断列表）。
-    const many = Array.from({ length: 20 }, (_, i) => userEvent(i + 10, `第${i + 10}条规则：必须执行第${i + 10}号检查流程`))
-    const manyRes = collectHardRulesBlock({ allEvents: many, surfaceEvents: many, maxTokens: 20 })
-    assert.ok(manyRes.text.includes('条早期用户规则因预算未展开（原始编号 seq：'))
-    const omittedNums = many.filter(e => !manyRes.text.includes(e.data.content[0].text)).map(e => e.seq)
-    assert.ok(omittedNums.length > 0)
-    assert.ok(manyRes.text.includes(`另有 ${omittedNums.length} 条早期用户规则因预算未展开（原始编号 seq：${omittedNums.join(', ')}，可用 kt_recall 查询原话）。`))
-
-    // 一条都装不下返回空 text 但保留候选 ruleSeqs。
-    const noneFit = collectHardRulesBlock({ allEvents: [userEvent(1, '规则：必须保留')], surfaceEvents: [userEvent(1, '规则：必须保留')], maxTokens: 1 })
-    assert.equal(noneFit.text, '')
-    assert.deepEqual(noneFit.ruleSeqs, [1])
   })
 
-  it('focus 与首条消息优先占用预算；空 focus 不生成标注；无候选返回空字符串与空数组', () => {
+  it('focus 与首条消息保底；空 focus 不生成标注；无候选返回空字符串与空数组；非首条闲聊不纳入', () => {
     const focusText = '手填重点：优先保留数据库迁移约束'
     const firstText = '初始任务：写一个插件工具函数'
-    const ruleText = '后来的硬规则：严禁改动生产环境配置'
-    const estimateTokens = text => (text === focusText || text === firstText ? 10 : 50)
+    const ruleText = '必须保留：后来的硬规则严禁改动生产环境配置'
     const allEvents = [userEvent(1, firstText), userEvent(2, ruleText)]
-    const { text, ruleSeqs } = collectHardRulesBlock({ allEvents, surfaceEvents: allEvents, focus: `  ${focusText}  `, maxTokens: 20, estimateTokens })
-    assert.ok(text.includes(focusText) && text.includes(firstText))
-    assert.ok(!text.includes(ruleText))
-    assert.ok(text.includes('另有 1 条早期用户规则因预算未展开（原始编号 seq：2，可用 kt_recall 查询原话）。'))
+    const { text, ruleSeqs } = collectHardRulesBlock({ allEvents, surfaceEvents: allEvents, focus: `  ${focusText}  ` })
+    assert.ok(text.includes(focusText) && text.includes(firstText) && text.includes(ruleText))
     assert.deepEqual(ruleSeqs, [1, 2])
 
     const blankFocus = collectHardRulesBlock({ allEvents, surfaceEvents: allEvents, focus: '   ' })
@@ -300,7 +266,7 @@ describe('collectHardRulesBlock', () => {
 
     const smallTalk = [userEvent(8, '第一条普通任务描述'), userEvent(9, '好的')]
     const chatRes = collectHardRulesBlock({ allEvents: smallTalk, surfaceEvents: smallTalk })
-    assert.ok(!chatRes.text.includes('好的'), '非首条且无约束词的极短闲聊不纳入')
+    assert.ok(!chatRes.text.includes('好的'), '非首条且无显式标记的闲聊不纳入')
     assert.deepEqual(chatRes.ruleSeqs, [8])
   })
 })

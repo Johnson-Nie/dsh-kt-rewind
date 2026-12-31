@@ -5,6 +5,115 @@
 // 2. 回退/删除/撤销类修改将 cooldown 置 true，直到下一次现场压缩成功 noteCompactionSucceeded() 才恢复；
 // 3. takeMatching() 只在草稿的 shadowedSeqs 与调用方待压缩区间逐元素完全一致时交出；
 // 4. 管理器内所有 Promise 链都被接住，绝不向外抛未处理拒绝。
+//
+// C′ 归属：本模块的三路机械计量预警（步数 / 图片 attachment.bytes / token 占比）
+// 与 A′ 轨迹统计（含 stats.droppedShellTurns）同属可观测性层 C′；只在日志与设置页可见、
+// 可独立开关，不参与压缩决策、不往对话里插常显提示、不额外消耗模型调用。
+
+/**
+ * C′ 可观测性层机械溢出预警阈值：仅用于预警，不参与压缩决策（压缩决策仍由宿主引擎负责）。
+ */
+export const PRESSURE_WARN_STEP_THRESHOLD = 80
+export const PRESSURE_WARN_MEDIA_BYTES = 20 * 1024 * 1024
+export const PRESSURE_WARN_TOKEN_RATIO = 0.8
+export const PRESSURE_CRITICAL_TOKEN_RATIO = 0.9
+
+/** @type {WeakMap<object, { key: string, value: any }>} */
+const tokenMeasurementCache = new WeakMap()
+
+function surfaceKeyOf(session) {
+  const nodes = session?.surface?.nodes
+  if (!Array.isArray(nodes) || nodes.length === 0) return '0'
+  const last = nodes[nodes.length - 1]
+  return `${nodes.length}:${String(last)}`
+}
+
+/**
+ * 读取并复用 tokenMeter 的单次会话计量：同一 surface 推进点只测一次，
+ * 供 agent/pre-step 的预警与压缩阈值推导共享（零额外模型调用）。
+ * @param {any} tokenMeter - 宿主 tokenMeter 服务。
+ * @param {any} session - 会话。
+ * @returns {any | undefined} TokenMeasurement / contextPressure 结果。
+ */
+export function measureContextTokens(tokenMeter, session) {
+  if (!tokenMeter || !session || typeof session !== 'object') return undefined
+  const key = surfaceKeyOf(session)
+  const cached = tokenMeasurementCache.get(session)
+  if (cached && cached.key === key) return cached.value
+  let value
+  try {
+    if (typeof tokenMeter.measure === 'function') value = tokenMeter.measure(session)
+  } catch { /* provider 未上报时降级 */ }
+  if (!value) {
+    try {
+      if (typeof tokenMeter.contextPressure === 'function') value = tokenMeter.contextPressure(session)
+    } catch { /* 降级为空 */ }
+  }
+  tokenMeasurementCache.set(session, { key, value })
+  return value
+}
+
+/**
+ * C′ 三路机械计量（步数 / 图片媒体字节 / token 占比），只产出预警文本，不做压缩决策。
+ * @param {{session?: any, events?: readonly any[], tokenMeter?: any, contextWindow?: number}} options - 参数。
+ * @returns {{stepsSinceCheckpoint: number, mediaBytes: number, projectedTokens: number, pressureTokens: number, contextWindow: number, tokenRatio: number, warnings: string[]}} 计量结果。
+ */
+export function measurePressureSignals({ session, events, tokenMeter, contextWindow, warnSteps = true, warnImages = true, warnTokens = true } = {}) {
+  const list = Array.isArray(events) ? events : []
+  const nodes = Array.isArray(session?.surface?.nodes) ? session.surface.nodes : null
+  const eventAt = typeof session?.eventAt === 'function' ? seq => session.eventAt(seq) : seq => list.find(e => e?.seq === seq)
+  const ordered = nodes ? nodes.map(eventAt).filter(Boolean) : list
+
+  let lastCompactIndex = -1
+  for (let i = 0; i < ordered.length; i += 1) {
+    const e = ordered[i]
+    if (e.type === 'user/message' && String(e.data?.source?.kind ?? '').includes('compact')) lastCompactIndex = i
+  }
+  const recent = lastCompactIndex >= 0 ? ordered.slice(lastCompactIndex + 1) : ordered
+  let stepsSinceCheckpoint = 0
+  let mediaBytes = 0
+  for (const e of recent) {
+    if (e.type === 'assistant/message' || e.type === 'tool/result') stepsSinceCheckpoint += 1
+    const content = e.data?.message?.content ?? e.data?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (block?.type === 'image' && block.offloaded !== true && Number.isFinite(block.attachment?.bytes) && block.attachment.bytes > 0) {
+        mediaBytes += block.attachment.bytes
+      }
+    }
+  }
+
+  const measurement = measureContextTokens(tokenMeter, session)
+  const projectedTokens = Number.isFinite(measurement?.projectedTokens)
+    ? measurement.projectedTokens
+    : (Number.isFinite(measurement?.tokens) ? measurement.tokens : undefined)
+  const pressureTokens = Number.isFinite(measurement?.pressureTokens) ? measurement.pressureTokens : projectedTokens
+  const window = Number.isFinite(contextWindow) && contextWindow > 0
+    ? contextWindow
+    : (Number.isFinite(measurement?.contextWindow) && measurement.contextWindow > 0 ? measurement.contextWindow : undefined)
+  const tokenRatio = window && Number.isFinite(projectedTokens) ? projectedTokens / window : 0
+
+  const warnings = []
+  if (warnSteps !== false && stepsSinceCheckpoint >= PRESSURE_WARN_STEP_THRESHOLD) {
+    warnings.push(`kt-rewind: pressure warning — 步数 ${stepsSinceCheckpoint} steps since last checkpoint (≥${PRESSURE_WARN_STEP_THRESHOLD})`)
+  }
+  if (warnImages !== false && mediaBytes >= PRESSURE_WARN_MEDIA_BYTES) {
+    warnings.push(`kt-rewind: pressure warning — 图片媒体 ${mediaBytes} attachment bytes in context (≥${PRESSURE_WARN_MEDIA_BYTES})`)
+  }
+  if (warnTokens !== false && tokenRatio >= PRESSURE_WARN_TOKEN_RATIO) {
+    const level = tokenRatio >= PRESSURE_CRITICAL_TOKEN_RATIO ? 'high' : 'elevated'
+    warnings.push(`kt-rewind: pressure warning (${level}) — projected ${projectedTokens}/${window} tokens (${(tokenRatio * 100).toFixed(1)}%)`)
+  }
+  return {
+    stepsSinceCheckpoint,
+    mediaBytes,
+    projectedTokens: projectedTokens ?? 0,
+    pressureTokens: pressureTokens ?? 0,
+    contextWindow: window ?? 0,
+    tokenRatio,
+    warnings,
+  }
+}
 
 /**
  * 判断两个 seq 数组是否逐元素完全一致。
@@ -115,7 +224,9 @@ export function createPrecompactManager({ getLive, generate, leadTokens = 60_000
     if (s.failCount >= maxConsecutiveFailures) return { started: false, reason: 'max-failures' }
     if (!Array.isArray(shadowedSeqs) || shadowedSeqs.length < 2) return { started: false, reason: 'empty-range' }
     if (!Number.isFinite(triggerTokens) || triggerTokens <= 0 || !Number.isFinite(contextTokens)) return { started: false, reason: 'no-pressure' }
-    if (contextTokens < triggerTokens - leadTokens) return { started: false, reason: 'below-lead' }
+    // 提前量按阈值比例收敛（小窗口/低阈值时不能固定 60k，否则 triggerTokens - lead 为负会立即触发预写）。
+    const lead = Math.min(leadTokens, Math.max(0, Math.floor(triggerTokens * 0.25)))
+    if (contextTokens < triggerTokens - lead) return { started: false, reason: 'below-lead' }
 
     if (s.inflight) {
       if (s.inflight.epoch === s.epoch && sameSeqList(s.inflight.shadowedSeqs, shadowedSeqs)) return { started: false, reason: 'already-running' }

@@ -5,7 +5,9 @@
 //   助手文本；跳过宿主注入、插件标记、忽略记录与工具流水）。
 // - 生成 /handoff 规范的摘要提示词；模型不可用时生成最近对话节选（降级）。
 // - 脱敏、按 UTF-8 字节上限截断、拼装新会话首条消息与默认标题。
-import { stripHandoffPersonaSections } from './preservation.mjs'
+import { cleanPromptText, projectTrajectory, redactSecrets, renderDialogueView, renderFallbackExcerpt, sanitizeUntrustedText, SUMMARY_SPEC_TEXT } from './trajectory.mjs'
+
+export { redactSecrets, sanitizeUntrustedText }
 
 /** 交接摘要输入上限（字符，按码点）。 */
 export const HANDOFF_MAX_INPUT_CHARS = 60_000
@@ -17,30 +19,11 @@ export const HANDOFF_DEFAULT_MAX_BYTES = 16 * 1024
 export const HANDOFF_MAX_TITLE_CHARS = 120
 
 /**
- * 按码点截断文本。
- * @param {unknown} text - 文本。
- * @param {number} maxChars - 最大码点数。
- * @returns {string} 截断结果。
- */
-export function truncateChars(text, maxChars) {
-  const chars = Array.from(String(text ?? ''))
-  if (!Number.isFinite(maxChars) || maxChars <= 0) return ''
-  if (chars.length <= maxChars) return chars.join('')
-  return `${chars.slice(0, Math.max(0, maxChars - 1)).join('')}…`
-}
-
-/**
  * 取文本尾部（最近的部分）至多 maxChars 个码点。
  * @param {unknown} text - 文本。
  * @param {number} maxChars - 最大码点数。
  * @returns {string} 尾部。
  */
-export function tailChars(text, maxChars) {
-  const chars = Array.from(String(text ?? ''))
-  if (!Number.isFinite(maxChars) || maxChars <= 0) return ''
-  if (chars.length <= maxChars) return chars.join('')
-  return `…${chars.slice(chars.length - Math.max(0, maxChars - 1)).join('')}`
-}
 
 /**
  * 截断提示后缀：写明上限字节数，给出可追溯的来源会话 ID（调用方有则写，没有就退化为不含 ID 的版本）。
@@ -82,42 +65,6 @@ export function clampUtf8Bytes(text, maxBytes, options = {}) {
 }
 
 /**
- * 脱敏常见密钥/口令形态。模型生成的交接摘要与降级节选都会再走一遍。
- * @param {unknown} text - 文本。
- * @returns {string} 脱敏后的文本。
- */
-export function redactSecrets(text) {
-  let out = String(text ?? '')
-  out = out.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu, '[已脱敏：私钥]')
-  out = out.replace(/\bsk-[A-Za-z0-9_-]{12,}\b/gu, '[已脱敏：密钥]')
-  out = out.replace(/\bAKIA[0-9A-Z]{16}\b/gu, '[已脱敏：密钥]')
-  out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu, '[已脱敏：邮箱]')
-  out = out.replace(/(?<!\d)1[3-9]\d{9}(?!\d)/gu, '[已脱敏：手机号]')
-  out = out.replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{12,}/gu, '$1 [已脱敏]')
-  out = out.replace(
-    /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret|password|passwd|pwd)\s*[:=]\s*)(["']?)([^\s"',;]{4,})\2/giu,
-    '$1$2[已脱敏]$2',
-  )
-  return out
-}
-
-/**
- * 取 assistant/message 事件的文本（含简短工具调用标记）。
- * @param {any} event - assistant/message 事件。
- * @returns {string} 文本。
- */
-function assistantTextOf(event) {
-  const message = event?.data?.message
-  const content = Array.isArray(message?.content) ? message.content : []
-  const parts = []
-  for (const block of content) {
-    if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text)
-    else if (block?.type === 'tool-call' && typeof block.name === 'string') parts.push(`（调用工具 ${block.name}）`)
-  }
-  return parts.join('\n').trim()
-}
-
-/**
  * 从事件日志的 surfaceOp 折叠出当前 surface 节点 seq 列表（回退/删除/压缩遮蔽的节点不在其中）。
  * @param {readonly any[]} events - 会话事件。
  * @returns {number[]} 当前 surface 的 seq 列表（按 surface 顺序）。
@@ -152,63 +99,23 @@ export function currentSurfaceSeqs(events) {
  */
 export function transcriptFromEvents(events, options = {}) {
   const maxChars = Number.isFinite(options.maxChars) ? options.maxChars : HANDOFF_MAX_INPUT_CHARS
-  const maxMessageChars = Number.isFinite(options.maxMessageChars) ? options.maxMessageChars : HANDOFF_MAX_MESSAGE_CHARS
-  const surfaceSet = Array.isArray(options.surfaceSeqs) ? new Set(options.surfaceSeqs) : undefined
-  const lines = []
-  for (const event of Array.isArray(events) ? events : []) {
-    if (event === null || typeof event !== 'object' || event.ignorable === true) continue
-    if (surfaceSet !== undefined && !surfaceSet.has(event.seq)) continue
-    if (event.type === 'user/message') {
-      if (event.data?.source?.kind !== 'user' || event.data?.role === 'system') continue
-      if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') continue
-      const content = Array.isArray(event.data?.content) ? event.data.content : []
-      const text = content
-        .filter(block => block?.type === 'text' && typeof block.text === 'string')
-        .map(block => block.text)
-        .join('\n')
-        .trim()
-      if (text === '') continue
-      lines.push(`用户：${truncateChars(text, maxMessageChars)}`)
-      continue
-    }
-    if (event.type === 'assistant/message') {
-      const text = assistantTextOf(event)
-      if (text === '') continue
-      lines.push(`助手：${truncateChars(text, maxMessageChars)}`)
-    }
-  }
-  if (lines.length === 0) return ''
-  const joined = lines.join('\n\n')
-  if (Array.from(joined).length <= maxChars) return joined
-  return `（更早的对话已省略）\n${tailChars(joined, Math.max(0, maxChars - 16))}`
+  const trajectory = projectTrajectory(events, { surfaceSeqs: options.surfaceSeqs })
+  return renderDialogueView(trajectory, { maxTotalChars: maxChars, recallHint: false })
 }
 
 /**
- * 生成 /handoff 规范的摘要提示词。
+ * 生成交接摘要提示词：唯一 7 段骨架 + 业务包装（原标题 / 下一段重点 / 确定性保留项）。
  * @param {{ title?: string, transcript: string, focus?: string }} input - 输入。
  * @returns {{ system: string, user: string }} 提示词。
  */
 export function buildHandoffSummaryPrompt(input) {
   const preserved = typeof input?.preservationAppendix === 'string' ? input.preservationAppendix.trim() : ''
   const system = [
-    '你是编码助手会话的交接摘要撰写者。把给定对话压缩成一份交接文档，让一个全新会话里的 agent 能直接接手继续工作。',
+    'You are writing a progress summary for a successor agent taking over a coding session. Use the exact 7-section skeleton below; do not call tools or add preamble/postscript.',
     '',
-    '只输出交接文档正文（Markdown），不要前言、不要代码围栏。必须包含以下小节：',
-    '## 目标',
-    '## 当前状态',
-    '## 已决事项',
-    '## 关键文件与资料',
-    '## 下一步',
-    '## 建议技能',
+    SUMMARY_SPEC_TEXT,
     '',
-    '规则：',
-    '- 只写对话里出现的事实、决定与未决点，不编造。',
-    '- 必须保留「Deterministically preserved items」里的全部规则/用户点名项（逐字，不翻译、不删改）。',
-    '- 工程化优先：只保留影响干活的 agent 预设/工作规则；非工程人设（性别/外观/身世/灵魂/角色扮演）不重点保留；工具调用过程只写紧凑结论，不抄原始输出。',
-    '- 已经落盘到文档、代码、提交或票据里的细节只写路径/引用，不要复述内容。',
-    '- 「关键文件与资料」写路径或 URL；「建议技能」写下一个会话应当加载的技能名（没有就写「无」）。',
-    '- 不要写入 API key、密码、令牌或其他敏感信息；必须提到时写 [已脱敏]。',
-    '- 使用简体中文；保持紧凑，总长度不超过 8000 字符。',
+    'RULES: Only facts, decisions, and open items from the transcript; preserve deterministically preserved items verbatim; cite useful 〔seq:N〕 source markers where helpful (note: kt_recall only indexes the current session, not the old handoff source); compress tool activity into purpose + decisive result; never include secrets, thinking traces, or raw tool output.',
   ].join('\n')
   const focus = typeof input?.focus === 'string' ? input.focus.trim() : ''
   const title = typeof input?.title === 'string' ? input.title.trim() : ''
@@ -217,7 +124,7 @@ export function buildHandoffSummaryPrompt(input) {
     focus !== '' ? `下一段对话的重点：${focus}` : '',
     '',
     preserved !== '' ? `## Deterministically preserved items（必须逐字保留）\n${preserved}\n` : '',
-    '对话记录：',
+    '对话记录（每条带 〔seq:N〕 来源会话原始事件序号，仅作追溯标识）：',
     String(input?.transcript ?? ''),
   ].filter(line => line !== undefined).join('\n')
   return { system, user }
@@ -242,8 +149,6 @@ function userTextOf(event) {
 export function buildHandoffSourceMaterial(events, {
   surfaceSeqs,
   maxTranscriptChars = 36_000,
-  maxSummaryChars = 14_000,
-  firstMessageChars = 2_000,
 } = {}) {
   const list = Array.isArray(events) ? events : []
   const surfaceSet = Array.isArray(surfaceSeqs) ? new Set(surfaceSeqs) : undefined
@@ -253,19 +158,19 @@ export function buildHandoffSourceMaterial(events, {
     if (!event || typeof event !== 'object' || event.ignorable === true) continue
     if (surfaceSet !== undefined && !surfaceSet.has(event.seq)) continue
     if (event.type !== 'user/message') continue
-    if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') continue
     const kind = String(event.data?.source?.kind || '')
     if (kind.includes('compact')) {
-      const text = stripHandoffPersonaSections(userTextOf(event))
+      const text = cleanPromptText(userTextOf(event))
       if (text !== '') summaries.push(text)
       continue
     }
+    if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') continue
     if (firstUserText === '' && kind === 'user' && event.data?.role !== 'system') {
       const text = userTextOf(event)
-      if (text !== '') firstUserText = truncateChars(text, firstMessageChars)
+      if (text !== '') firstUserText = cleanPromptText(text)
     }
   }
-  const priorSummaries = tailChars(summaries.slice(-2).join('\n\n'), maxSummaryChars)
+  const priorSummaries = summaries.slice(-2).join('\n\n')
   const transcript = transcriptFromEvents(list, {
     maxChars: maxTranscriptChars,
     ...(surfaceSet !== undefined ? { surfaceSeqs } : {}),
@@ -280,38 +185,24 @@ export function buildHandoffSourceMaterial(events, {
  */
 export function buildHandoffBasePrompt({ title, transcript, priorSummaries, firstUserText, precompactSummary } = {}) {
   const system = [
-    '你是编码助手会话的交接底稿撰写者。把给定对话整理成一份焦点无关的交接文档底稿，让一个全新会话里的 agent 能直接接手工作。',
+    'You are writing a focus-independent progress summary for a successor agent taking over a coding session. Use the exact 7-section skeleton below; do not call tools or add preamble/postscript.',
     '',
-    '只输出交接文档正文（Markdown），不要前言、不要代码围栏。必须包含以下 6 个小节标题：',
-    '## 目标',
-    '## 当前状态',
-    '## 已决事项',
-    '## 关键文件与资料',
-    '## 下一步',
-    '## 建议技能',
+    SUMMARY_SPEC_TEXT,
     '',
-    '规则：',
-    '- 只写材料里出现的事实、决定与未决点，不编造；总长保持紧凑，不超过 4500 字符。',
-    '- 只写任务事实与进度，不要编写或沿用任何 agent 预设人设/persona（新会话的人设由它自己的 agent 预设决定）。',
-    '- 「目标」写用户最初的整体目标与仍有效的约束；「下一步」只写基于当前进度的客观待办（具体下一段用户任务由外层单独附加，不要编造或猜测用户的下一条指令）。',
-    '- 若给了「此前压缩摘要」或「近期进度摘要参考」，融合其中仍然有效的信息而不是照抄。',
-    '- 工具调用与排障过程只写结论，不抄原始输出；已落盘到文件、文档或提交的细节只写路径/引用。',
-    '- 「关键文件与资料」写路径或 URL；「建议技能」写下一个会话应当加载的技能名（没有就写「无」）。',
-    '- 不要写入 API key、密码、令牌或其他敏感信息；必须提到时写 [已脱敏]。',
-    '- 使用简体中文。',
+    'RULES: Only facts, decisions, and open items from the material; keep every decision-relevant fact, constraint, error/fix and open item complete (prefer concise wording over dropping facts; no fixed character cap); if material carries an omission/not-included notice, state that item as not read/included honestly; never write or copy agent persona/persona rules; Next Steps lists objective pending work only (the next user task is appended separately by the outer layer); merge still-valid information from prior summaries instead of copying verbatim; cite useful 〔seq:N〕 source markers where helpful (note: kt_recall only indexes the current session, not the old handoff source); never include secrets, thinking traces, or raw tool output.',
   ].join('\n')
-  const cleanTitle = typeof title === 'string' && title.trim() !== '' ? title.trim() : '（无）'
+  const cleanTitle = typeof title === 'string' && title.trim() !== '' ? cleanPromptText(title.trim()) : '（无）'
   const parts = [`原标题：${cleanTitle}`]
   if (typeof firstUserText === 'string' && firstUserText.trim() !== '') {
-    parts.push(`## 最初用户目标（参考）\n${firstUserText.trim()}`)
+    parts.push(`## 最初用户目标（参考）\n${cleanPromptText(firstUserText.trim())}`)
   }
   if (typeof priorSummaries === 'string' && priorSummaries.trim() !== '') {
-    parts.push(`## 此前压缩摘要（参考，融合仍有效信息）\n${priorSummaries.trim()}`)
+    parts.push(`## 此前压缩摘要（参考，融合仍有效信息）\n${cleanPromptText(priorSummaries.trim())}`)
   }
   if (typeof precompactSummary === 'string' && precompactSummary.trim() !== '') {
-    parts.push(`## 近期进度摘要参考（后台预写，融合仍有效信息）\n${precompactSummary.trim()}`)
+    parts.push(`## 近期进度摘要参考（后台预写，融合仍有效信息）\n${cleanPromptText(precompactSummary.trim())}`)
   }
-  parts.push(`## 对话记录\n${String(transcript ?? '')}`)
+  parts.push(`## 对话记录（每条带 〔seq:N〕 来源会话原始事件序号，仅作追溯标识）\n${String(transcript ?? '')}`)
   return { system, user: parts.join('\n\n') }
 }
 
@@ -365,10 +256,13 @@ export function normalizeHandoffImages(raw) {
 
 /**
  * 自动摘要不可用时的降级交接（最近对话节选）。
- * @param {{ title?: string, transcript: string, focus?: string, maxChars?: number }} input - 输入。
+ * @param {{ title?: string, trajectory: object, focus?: string, maxChars?: number, preservationAppendix?: string }} input - 输入；节选只接受 A′ 结构化轨迹。
  * @returns {string} 降级交接正文。
  */
 export function buildFallbackHandoff(input) {
+  if (!input?.trajectory || !Array.isArray(input.trajectory.entries)) {
+    throw new Error('buildFallbackHandoff requires an A′ trajectory (no legacy transcript tail-cut path)')
+  }
   const maxChars = Number.isFinite(input?.maxChars) ? input.maxChars : 8_000
   const title = typeof input?.title === 'string' && input.title.trim() !== '' ? input.title.trim() : '（无）'
   const focus = typeof input?.focus === 'string' ? input.focus.trim() : ''
@@ -376,11 +270,12 @@ export function buildFallbackHandoff(input) {
   const lines = [
     '# 交接（自动摘要不可用，以下为最近对话节选）',
     '',
-    `原标题：${title}`,
+    `原标题：${cleanPromptText(title)}`,
   ]
-  if (focus !== '') lines.push(`下一段对话的重点：${focus}`)
-  if (preserved !== '') lines.push('', preserved)
-  lines.push('', '## 最近对话节选', '', tailChars(input?.transcript ?? '', maxChars))
+  if (focus !== '') lines.push(`下一段对话的重点：${cleanPromptText(focus)}`)
+  if (preserved !== '') lines.push('', cleanPromptText(preserved))
+  const excerpt = renderFallbackExcerpt(input.trajectory, maxChars, { recallHint: false })
+  lines.push('', '## 最近对话节选', '', excerpt)
   return lines.join('\n')
 }
 
@@ -404,12 +299,14 @@ export function composeHandoffFirstMessage(input) {
     parts.push(lines.join('\n'))
   }
   if (task !== '') parts.push(`## 下一步任务\n\n${task}`)
+  // 不做字节截断：MUST-KEEP 硬规则、保留项与「下一步任务」必须完整保留；handoffMaxBytes 仅作为告警阈值由调用方提示。
   const composed = redactSecrets(parts.join('\n\n'))
-  return clampUtf8Bytes(
-    composed,
-    Number.isFinite(input?.maxBytes) ? input.maxBytes : HANDOFF_DEFAULT_MAX_BYTES,
-    { sourceSessionId },
-  )
+  return {
+    text: composed,
+    truncated: false,
+    bytes: Buffer.byteLength(composed, 'utf8'),
+    exceededMaxBytes: Buffer.byteLength(composed, 'utf8') > (Number.isFinite(input?.maxBytes) ? input.maxBytes : HANDOFF_DEFAULT_MAX_BYTES),
+  }
 }
 
 /**
@@ -429,8 +326,8 @@ export function timeLabel(now = Date.now()) {
  * @returns {string} 标题。
  */
 export function composeHandoffTitle(sourceTitle, now = Date.now()) {
-  const title = typeof sourceTitle === 'string' ? sourceTitle.replace(/\s+/gu, ' ').trim() : ''
-  return truncateChars(`交接 · ${title !== '' ? title : timeLabel(now)}`, HANDOFF_MAX_TITLE_CHARS)
+  const title = typeof sourceTitle === 'string' ? sourceTitle.trim() : ''
+  return `交接 · ${title !== '' ? title : timeLabel(now)}`
 }
 
 /**
@@ -440,8 +337,8 @@ export function composeHandoffTitle(sourceTitle, now = Date.now()) {
  */
 export function normalizeRequestedTitle(requested) {
   if (typeof requested !== 'string') return undefined
-  const title = requested.replace(/\s+/gu, ' ').trim()
-  return title === '' ? undefined : truncateChars(title, HANDOFF_MAX_TITLE_CHARS)
+  const title = requested.trim()
+  return title === '' ? undefined : title
 }
 
 /**

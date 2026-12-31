@@ -80,12 +80,15 @@ function buildKtRewindSettingsSchema(mark) {
     goCliPath: mark(z.string().default(DEFAULTS.GO_CLI_PATH)),
     compactReplaceNative: mark(z.boolean().default(DEFAULTS.COMPACT_REPLACE_NATIVE)),
     compactThresholdPercent: mark(z.number().min(0).max(99).step(1).default(DEFAULTS.COMPACT_THRESHOLD_PERCENT)),
+    compactThresholdTokens: mark(z.number().min(LIMITS.MIN_COMPACT_THRESHOLD_TOKENS).max(LIMITS.MAX_COMPACT_THRESHOLD_TOKENS).step(1).default(DEFAULTS.COMPACT_THRESHOLD_TOKENS)),
     autoPruneToolResults: mark(z.boolean().default(DEFAULTS.AUTO_PRUNE_TOOL_RESULTS)),
     toolPruneKeepRecent: mark(z.number().min(1).max(500).step(1).default(DEFAULTS.TOOL_PRUNE_KEEP_RECENT)),
     compactKeepTokens: mark(z.number().min(2000).max(200000).step(1).default(DEFAULTS.COMPACT_KEEP_TOKENS)),
-    compactRuleBudgetTokens: mark(z.number().min(2000).max(64000).step(1).default(DEFAULTS.COMPACT_RULE_BUDGET_TOKENS)),
     compactSummaryBatchTokens: mark(z.number().min(10000).max(200000).step(1).default(DEFAULTS.COMPACT_SUMMARY_BATCH_TOKENS)),
     precompactBackground: mark(z.boolean().default(DEFAULTS.PRECOMPACT_BACKGROUND)),
+    pressureWarnSteps: mark(z.boolean().default(DEFAULTS.PRESSURE_WARN_STEPS)),
+    pressureWarnImages: mark(z.boolean().default(DEFAULTS.PRESSURE_WARN_IMAGES)),
+    pressureWarnTokens: mark(z.boolean().default(DEFAULTS.PRESSURE_WARN_TOKENS)),
     handoffPrebuild: mark(z.boolean().default(DEFAULTS.HANDOFF_PREBUILD)),
     toolPruneKeepTokens: mark(z.number().min(1000).max(50000).step(1).default(DEFAULTS.TOOL_PRUNE_KEEP_TOKENS)),
     toolPruneMinPruneTokens: mark(z.number().min(1000).max(50000).step(1).default(DEFAULTS.TOOL_PRUNE_MIN_PRUNE_TOKENS)),
@@ -137,9 +140,15 @@ export function validateKtRewindSettings(value) {
   if (typeof value.goCliPath !== 'string') throw new Error('kt-rewind settings: goCliPath must be a string')
   if (typeof value.compactReplaceNative !== 'boolean') throw new Error('kt-rewind settings: compactReplaceNative must be a boolean')
   if (!Number.isInteger(value.compactThresholdPercent) || value.compactThresholdPercent < 0 || value.compactThresholdPercent > 99) throw new Error('kt-rewind settings: compactThresholdPercent must be an integer in [0, 99]')
+  if (!Number.isInteger(value.compactThresholdTokens) || value.compactThresholdTokens < LIMITS.MIN_COMPACT_THRESHOLD_TOKENS || value.compactThresholdTokens > LIMITS.MAX_COMPACT_THRESHOLD_TOKENS) {
+    throw new Error(`kt-rewind settings: compactThresholdTokens must be an integer in [${LIMITS.MIN_COMPACT_THRESHOLD_TOKENS}, ${LIMITS.MAX_COMPACT_THRESHOLD_TOKENS}]`)
+  }
   if (typeof value.autoPruneToolResults !== 'boolean') throw new Error('kt-rewind settings: autoPruneToolResults must be a boolean')
   if (!Number.isInteger(value.toolPruneKeepRecent) || value.toolPruneKeepRecent < 1 || value.toolPruneKeepRecent > 500) throw new Error('kt-rewind settings: toolPruneKeepRecent must be an integer in [1, 500]')
   if (typeof value.precompactBackground !== 'boolean') throw new Error('kt-rewind settings: precompactBackground must be a boolean')
+  for (const key of ['pressureWarnSteps', 'pressureWarnImages', 'pressureWarnTokens']) {
+    if (typeof value[key] !== 'boolean') throw new Error(`kt-rewind settings: ${key} must be a boolean`)
+  }
   if (typeof value.handoffPrebuild !== 'boolean') throw new Error('kt-rewind settings: handoffPrebuild must be a boolean')
   if (typeof value.squadModeEnabled !== 'boolean') throw new Error('kt-rewind settings: squadModeEnabled must be a boolean')
   if (typeof value.directorRecoveryEnabled !== 'boolean') throw new Error('kt-rewind settings: directorRecoveryEnabled must be a boolean')
@@ -148,7 +157,6 @@ export function validateKtRewindSettings(value) {
   }
   for (const [key, min, max] of [
     ['compactKeepTokens', 2000, 200000],
-    ['compactRuleBudgetTokens', 2000, 64000],
     ['compactSummaryBatchTokens', 10000, 200000],
     ['toolPruneKeepTokens', 1000, 50000],
     ['toolPruneMinPruneTokens', 1000, 50000],

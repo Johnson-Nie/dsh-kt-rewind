@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs/promises'
 import { executeCommand, mountPlugin, runTurn } from './helpers/ctx-harness.mjs'
+import { SUMMARY_SECTION_HEADINGS } from '../lib/compaction.mjs'
 
 const COLD_EVENTS = [
   { type: 'turn/start', seq: 0, time: 1000, data: { turn: 1 } },
@@ -31,7 +32,20 @@ const FIXTURES = {
 
 function summaryOf(config = {}) {
   if (config.summary !== undefined) return config.summary
-  return '## 目标\n继续完成功能 X\n## 下一步\n补测试'
+  return sevenSectionSummary({ overview: '继续完成功能 X', next: '补测试' })
+}
+
+function sevenSectionSummary({ overview = '继续 X', next = '下一段重点：补测试', extra = '' } = {}) {
+  const bodies = {
+    '## Task Overview': overview,
+    '## Progress': '已完成定位',
+    '## 技术约束与决策': '保持契约不变',
+    '## Errors & Fixes': '已修复空壳行',
+    '## Active Context': '待继续处理',
+    '## Next Steps': next,
+    '## Commitments & Constraints': '不扩大 patch 面',
+  }
+  return SUMMARY_SECTION_HEADINGS.map(heading => `${heading}\n${bodies[heading]}${extra}`).join('\n\n')
 }
 
 async function makeHarness(t, options = {}) {
@@ -64,6 +78,9 @@ async function makeHarness(t, options = {}) {
     async prepareCall(config) {
       this.calls.push({ kind: 'prepareCall', config })
       if (options.llmFail === true) throw new Error('llm down')
+      if (options.llmFail !== undefined && typeof options.llmFail === 'object') {
+        throw Object.assign(new Error(String(options.llmFail.message ?? 'llm down')), options.llmFail)
+      }
       return {
         config: { provider: config.provider, model: config.model, maxTokens: config.maxTokens },
         stream: (streamOptions) => (async function* () {
@@ -115,7 +132,11 @@ async function makeHarness(t, options = {}) {
   const config = { ...options.config }
   const app = await mountPlugin({
     config: { ...config, dataDir },
-    services: { sessionController, llm, agentDefaultModel, tools, sessionQuery, workspaceRegistry, ...(options.extraServices) },
+    services: {
+      sessionController, llm, agentDefaultModel, tools, sessionQuery, workspaceRegistry,
+      ...(Number.isFinite(options.config?.handoffSummaryMaxWaitMs) ? { handoffSummaryMaxWaitMs: options.config.handoffSummaryMaxWaitMs } : {}),
+      ...(options.extraServices),
+    },
   })
   holder.app = app
   t.after(() => app.dispose())
@@ -150,7 +171,7 @@ describe('handoffSession（右击冷会话）', () => {
     assert.ok(prompt.requestId.length > 0)
     const text = prompt.content[0].text
     assert.match(text, /^## 交接\n\n来源会话 ID：session-cold\n\n/u)
-    assert.match(text, /## 目标\n继续完成功能 X/u)
+    assert.match(text, /## Task Overview\n继续完成功能 X/u)
     assert.match(text, /## 下一步任务\n\n下一段重点：补测试/u)
 
     assert.equal(h.llm.calls[0].kind, 'prepareCall')
@@ -159,7 +180,8 @@ describe('handoffSession（右击冷会话）', () => {
     const streamOptions = h.llm.calls[1].options
     assert.equal(streamOptions.provider, 'test-provider')
     assert.equal(streamOptions.model, 'test-model')
-    assert.equal(streamOptions.system.includes('## 目标'), true)
+    for (const heading of SUMMARY_SECTION_HEADINGS) assert.equal(streamOptions.system.includes(heading), true, heading)
+    assert.equal(streamOptions.system.includes('## 目标'), false)
     assert.match(streamOptions.messages[0].content[0].text, /原标题：老对话标题/u)
     // 底稿焦点无关：focus 不进入预写 prompt，而作为 ## 下一步任务 拼入首条消息
     assert.equal(streamOptions.messages[0].content[0].text.includes('下一段对话的重点'), false)
@@ -180,19 +202,21 @@ describe('handoffSession（右击冷会话）', () => {
     assert.equal(text.includes('## 下一步任务'), false)
   })
 
-  it('默认模型未配置也走降级；超长摘要按 handoffMaxBytes 截断并脱敏', async (t) => {
+  it('默认模型未配置也走降级；超长摘要保留全文并告警 handoffMaxBytes、仍脱敏', async (t) => {
     const h = await makeHarness(t, {
       config: { handoffMaxBytes: 1024 },
-      summary: '## 目标\nsk-abcdefghijklmnopqrstuv password=hunter2\n' + '长'.repeat(800),
+      summary: sevenSectionSummary({ extra: '\nsk-abcdefghijklmnopqrstuv password=hunter2\n\n' + '长'.repeat(800) }),
     })
     const result = await h.app.root.get('ktRewind').handoffSession('session-cold', '')
     assert.equal(result.ok, true, result.error)
-    assert.match(result.warning, /超过上限/u)
+    assert.match(result.warning, /超过 handoffMaxBytes/u)
+    assert.match(result.warning, /保留全文未截断/u)
     const text = promptRequest(h.sessionController, 0).content[0].text
-    assert.equal(new TextEncoder().encode(text).length <= 1024, true)
+    assert.equal(new TextEncoder().encode(text).length > 1024, true)
     assert.equal(text.includes('sk-abcdefghijklmnopqrstuv'), false)
     assert.equal(text.includes('hunter2'), false)
-    assert.match(text, /已截断/u)
+    assert.equal(text.includes('已截断'), false, '不再截断正文')
+    assert.ok(text.includes('长'.repeat(800)), '超长摘要正文完整保留')
 
     const h2 = await makeHarness(t)
     h2.agentDefaultModel.selection = {}
@@ -694,7 +718,7 @@ describe('handoff 孤儿会话清理、preset 回退与 focus 去重', () => {
   })
 
   it('focus 已出现在摘要里时首条消息不重复追加任务', async (t) => {
-    const h = await makeHarness(t, { summary: '## 目标\n继续 X\n## 下一步\n下一段重点：补测试' })
+    const h = await makeHarness(t, { summary: sevenSectionSummary() })
     const result = await h.app.root.get('ktRewind').handoffSession('session-cold', '下一段重点：补测试')
     assert.equal(result.ok, true, result.error)
     const text = promptRequest(h.sessionController, 0).content[0].text
@@ -768,6 +792,169 @@ it('交接不搬运旧摘要里的 Agent Preset 人设节到 B，但保留用户
   assert.ok(!firstMsg.includes('A 原预设'), 'B 的首条消息绝不能含 A 的 persona 原话')
   assert.ok(firstMsg.includes('上线前先跑回归'), '用户点名保留项仍保留')
   const summaryInputs = JSON.stringify(h.llm.calls.filter(c => c.kind === 'stream').map(c => c.options?.messages || c.options?.user || ''))
-  assert.ok(!summaryInputs.includes('A 原预设'), '交接摘要模型输入的参考摘要里也不含 A 的 persona 人设节')
+  // 不按标题正则剥除参考摘要原文（防断章取义）；改由提示词明确禁止把人设/规则抄进新文档。
+  assert.ok(summaryInputs.includes('上线前先跑回归'), '旧摘要参考原样提供给模型（含 Must-Keep）')
+  const systemPrompts = h.llm.calls.filter(c => c.kind === 'stream').map(c => String(c.options?.system ?? '')).join('\n')
+  assert.match(systemPrompts, /never write or copy agent persona\/persona rules|never copied here/u, '系统提示词约束不抄写规则/人设')
 })
+})
+
+describe('三层职责分层：交接接入 A′ + 唯一 7 段内核 + 有界重试 + reason 落盘', () => {
+  const SAFE_REASON_CATEGORIES = new Set([
+    'skeleton_failed', 'timeout', 'tool_call', 'empty_summary', 'model_failed', 'summary_unavailable',
+    '鉴权/配置错误（细节不落盘）',
+  ])
+
+  it('骨架校验失败 → 有界重试一次 → 仍失败则结构化降级，且失败 reason 作为可忽略插件记录落盘', async (t) => {
+    const h = await makeHarness(t, { summary: '## 目标\n旧版 6 节摘要\n## 当前状态\n未完成' })
+    runTurn(h.app.session, { turn: 1, includeSystem: true, userText: '用户真实诉求：修空壳行', assistantText: '助手结论：已定位根因' })
+    const started = Date.now()
+    const result = await h.app.root.get('ktRewind').handoffSession('session-under-test', '继续')
+    assert.equal(result.ok, true, result.error)
+    assert.match(result.warning, /自动摘要失败/u)
+    assert.equal(h.llm.calls.filter(c => c.kind === 'stream').length, 2, '骨架校验失败时只重试一次')
+    assert.ok(Date.now() - started < 10_000, '有界重试总等待远低于 55s 上界')
+    const text = promptRequest(h.sessionController, 0).content[0].text
+    assert.match(text, /自动摘要不可用/u)
+    assert.match(text, /用户真实诉求：修空壳行/u)
+    assert.match(text, /助手结论：已定位根因/u)
+    assert.equal(/助手：（调用工具/u.test(text), false)
+    const reasonRecords = h.app.session.snapshotEvents().filter(event => event.type === 'plugin:kt-rewind/handoff-summary-failure')
+    assert.equal(reasonRecords.length, 1, '失败 reason 落盘为可忽略插件记录')
+    assert.equal(reasonRecords[0].ignorable, true)
+    assert.ok(SAFE_REASON_CATEGORIES.has(reasonRecords[0].data.reason), `落盘 reason 必须在白名单内：${reasonRecords[0].data.reason}`)
+    assert.equal(typeof reasonRecords[0].data.model, 'string')
+    assert.equal(reasonRecords[0].data.attempts, 2)
+    assert.equal(JSON.stringify(reasonRecords[0].data).includes('用户真实诉求'), false, '记录不含原始对话正文')
+    assert.equal(JSON.stringify(reasonRecords[0].data).includes('旧版 6 节摘要'), false, '记录不含摘要正文片段')
+  })
+
+  it('鉴权/配置错误不重试；首条消息仍走结构化降级节选', async (t) => {
+    const llmFail = { message: 'Authentication failed: invalid api key' }
+    const h = await makeHarness(t, { llmFail })
+    runTurn(h.app.session, { turn: 1, includeSystem: true, userText: '配置错误处理', assistantText: '保持降级可用' })
+    const result = await h.app.root.get('ktRewind').handoffSession('session-under-test', '')
+    assert.equal(result.ok, true, result.error)
+    assert.equal(h.llm.calls.length, 1, '鉴权/配置错误不重试')
+    assert.match(result.warning, /Authentication failed/u)
+    const text = promptRequest(h.sessionController, 0).content[0].text
+    assert.match(text, /配置错误处理/u)
+    assert.equal(/助手：（调用工具/u.test(text), false)
+    const reasonRecords = h.app.session.snapshotEvents().filter(event => event.type === 'plugin:kt-rewind/handoff-summary-failure')
+    assert.equal(reasonRecords.length, 1)
+    assert.equal(reasonRecords[0].data.attempts, 1)
+    assert.equal(reasonRecords[0].data.reason, '鉴权/配置错误（细节不落盘）')
+    assert.equal(JSON.stringify(reasonRecords[0].data).includes('invalid api key'), false, 'reason 不回显鉴权细节')
+  })
+
+  it('外部取消不重试，快速返回降级节选', async (t) => {
+    const h = await makeHarness(t, { llmFail: { name: 'AbortError', message: 'aborted' } })
+    runTurn(h.app.session, { turn: 1, includeSystem: true, userText: '取消场景', assistantText: '降级节选' })
+    const result = await h.app.root.get('ktRewind').handoffSession('session-under-test', '')
+    assert.equal(result.ok, true, result.error)
+    assert.equal(h.llm.calls.length, 1, '外部取消不重试')
+    assert.match(promptRequest(h.sessionController, 0).content[0].text, /取消场景/u)
+    assert.equal(h.app.session.snapshotEvents().filter(event => event.type === 'plugin:kt-rewind/handoff-summary-failure').length, 0, '外部取消不写失败记录')
+  })
+
+  it('I-2：错误文本夹带正文片段时，落盘仅写白名单类别', async (t) => {
+    const h = await makeHarness(t, { llmFail: { message: 'transient failure with 用户正文机密片段 BODY_MARKER_42' } })
+    runTurn(h.app.session, { turn: 1, includeSystem: true, userText: '用户正文机密片段', assistantText: '助手正文' })
+    const result = await h.app.root.get('ktRewind').handoffSession('session-under-test', '')
+    assert.equal(result.ok, true, result.error)
+    const reasonRecords = h.app.session.snapshotEvents().filter(event => event.type === 'plugin:kt-rewind/handoff-summary-failure')
+    assert.equal(reasonRecords.length, 1)
+    assert.ok(SAFE_REASON_CATEGORIES.has(reasonRecords[0].data.reason))
+    assert.equal(JSON.stringify(reasonRecords[0].data).includes('BODY_MARKER_42'), false)
+    assert.equal(JSON.stringify(reasonRecords[0].data).includes('用户正文机密片段'), false)
+  })
+
+  it('M-1：55s 边界附近剩余预算不足时不再发起第 2 次调用', async (t) => {
+    const h = await makeHarness(t, { config: { handoffSummaryMaxWaitMs: 150 } })
+    const slowCalls = []
+    h.llm.prepareCall = async (config) => {
+      const attempt = slowCalls.length + 1
+      slowCalls.push({ attempt, config })
+      return {
+        config: { provider: config.provider, model: config.model, maxTokens: config.maxTokens },
+        stream: (streamOptions) => (async () => {
+          if (attempt === 1) {
+            await new Promise(resolve => setTimeout(resolve, 120))
+            throw new Error('transient llm failure')
+          }
+          await new Promise(resolve => streamOptions.signal?.addEventListener?.('abort', resolve, { once: true }))
+          throw new Error('aborted')
+          return []
+        })(),
+      }
+    }
+    runTurn(h.app.session, { turn: 1, includeSystem: true, userText: '边界用例', assistantText: '降级可用' })
+    const started = Date.now()
+    const result = await h.app.root.get('ktRewind').handoffSession('session-under-test', '')
+    const elapsed = Date.now() - started
+    assert.equal(result.ok, true, result.error)
+    assert.equal(slowCalls.length, 2, '允许一次有界重试')
+    assert.ok(elapsed < 600, `第 2 次只给真实剩余预算而非 1000ms（实测 ${elapsed}ms）`)
+    assert.match(promptRequest(h.sessionController, 0).content[0].text, /边界用例/u)
+  })
+
+  it('尾部 N 个纯 tool-call 块：交接摘要输入与降级节选空壳行归零，且保留 〔seq:N〕 与用户正文', async (t) => {
+    const h = await makeHarness(t, { llmFail: true })
+    runTurn(h.app.session, { turn: 1, includeSystem: true, userText: '保留用户原文', assistantText: '保留助手正文' })
+    for (let i = 0; i < 12; i += 1) {
+      h.app.session.append('assistant/message', {
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: `c${i}`, name: 'bash', arguments: JSON.stringify({ cmd: `echo ${i}` }) }],
+      }, { surfaceOp: 'append' })
+    }
+    await new Promise(r => setTimeout(r, 10))
+    const result = await h.app.root.get('ktRewind').handoffSession('session-under-test', '')
+    assert.equal(result.ok, true, result.error)
+    const text = promptRequest(h.sessionController, 0).content[0].text
+    assert.equal((text.match(/（调用工具/gu) ?? []).length, 0)
+    assert.match(text, /保留用户原文/u)
+    assert.match(text, /保留助手正文/u)
+    assert.match(text, /〔seq:\d+〕/u)
+    const stream = h.llm.calls.find(c => c.kind === 'stream')
+    if (stream) assert.equal((JSON.stringify(stream.options.messages).match(/（调用工具/gu) ?? []).length, 0)
+  })
+})
+
+describe('阶段 3：三类故障注入与统一错误分级', () => {
+  for (const fault of ['timeout', 'empty_summary', 'skeleton_failed', 'max_tokens']) {
+    it(`交接路径 ${fault} → 确定性降级，reason 为统一分级类别`, async (t) => {
+      const h = await makeHarness(t, { config: { handoffSummaryMaxWaitMs: 150 } })
+      const prepareCalls = []
+      h.llm.prepareCall = async (config) => {
+        prepareCalls.push(config)
+        return {
+          config: { provider: config.provider, model: config.model, maxTokens: config.maxTokens },
+          stream: () => (async () => {
+            if (fault === 'timeout') {
+              await new Promise(resolve => setTimeout(resolve, 300))
+              throw new Error('aborted')
+            }
+            const text = fault === 'empty_summary' ? '' : '## 目标\n旧版 6 节骨架\n## 下一步\n继续'
+            return [
+              { type: 'block-start', index: 0, blockType: 'text' },
+              { type: 'text-delta', index: 0, text },
+              { type: 'block-end', index: 0, block: { type: 'text', text } },
+              { type: 'finish', reason: fault === 'max_tokens' ? { kind: 'max-tokens' } : { kind: 'stop' } },
+            ]
+          })(),
+        }
+      }
+      runTurn(h.app.session, { turn: 1, includeSystem: true, userText: '故障注入用户正文', assistantText: '故障注入助手正文' })
+      const result = await h.app.root.get('ktRewind').handoffSession('session-under-test', '')
+      assert.equal(result.ok, true, result.error)
+      assert.match(result.warning, /自动摘要失败/u)
+      assert.equal(prepareCalls.length, fault === 'timeout' ? 1 : 2, fault === 'timeout' ? '超时耗尽预算不再重试' : '交接仅做一次有界重试')
+      const text = promptRequest(h.sessionController, 0).content[0].text
+      assert.match(text, /故障注入用户正文/u)
+      const records = h.app.session.snapshotEvents().filter(event => event.type === 'plugin:kt-rewind/handoff-summary-failure')
+      assert.equal(records.length, 1)
+      assert.equal(records[0].data.reason, fault)
+      assert.equal(records[0].data.attempts, fault === 'timeout' ? 1 : 2)
+    })
+  }
 })

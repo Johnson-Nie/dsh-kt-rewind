@@ -10,6 +10,10 @@ import {
   sessionIdSchema,
 } from '../lib/wire.mjs'
 import { TYPERT } from '../typert.host.mjs'
+import { KtRewindRemoteService } from '../lib/remote.mjs'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import {
   derivedTexts,
   executeCommand,
@@ -61,6 +65,19 @@ describe('lib/wire.mjs 与 typert.host.mjs 契约', () => {
     assert.equal(checkpointListSchema.safeParse({ rows: [] }).success, true)
     assert.equal(rewindResultSchema.safeParse({ ok: true, affected: 1 }).success, true)
     assert.equal(rewindResultSchema.safeParse({ ok: false, error: 'x' }).success, true)
+  })
+
+  it('I1: REWIND_INVOCATIONS 每个方法都在 KtRewindRemoteService 实现，用量回显经既有 tidyCall op 获取', async (t) => {
+    for (const item of REWIND_INVOCATIONS) {
+      assert.equal(typeof KtRewindRemoteService.prototype[item.method], 'function', `宿主服务缺少 ${item.method}`)
+    }
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-remote-usage-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const app = await mountPlugin({ config: { dataDir } })
+    t.after(() => app.dispose())
+    const out = await app.root.get('ktRewind').tidyCall(JSON.stringify({ op: 'contextUsageGet' }))
+    assert.equal(out.ok, true, out.error)
+    assert.ok('thresholdMode' in JSON.parse(out.json))
   })
 
   it('TYPERT.package=dsh-kt-rewind 且 invocations 与 wire 清单同源', () => {

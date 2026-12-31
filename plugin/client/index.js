@@ -5569,6 +5569,14 @@
         var thresholdSaved = thresholdSavedPair[0]
         var setThresholdSaved = thresholdSavedPair[1]
         var thresholdInputFocusedRef = useRef(false)
+        var thresholdTokensDraftPair = useState('')
+        var thresholdTokensDraft = thresholdTokensDraftPair[0]
+        var setThresholdTokensDraft = thresholdTokensDraftPair[1]
+        var thresholdTokensErrPair = useState(null)
+        var thresholdTokensErr = thresholdTokensErrPair[0]
+        var setThresholdTokensErr = thresholdTokensErrPair[1]
+        var thresholdTokensFocusedRef = useRef(false)
+        var compactRefreshSeqRef = useRef(0)
         var sliderTimerRef = useRef(null)
         var thresholdFlashTimerRef = useRef(null)
 
@@ -5754,6 +5762,10 @@
             var p = Number(payload.thresholdPercent) > 0 ? String(payload.thresholdPercent) : ''
             setThresholdDraft(p)
           }
+          if (!thresholdTokensFocusedRef.current && payload.thresholdTokens !== undefined) {
+            var t = Number(payload.thresholdTokens) > 0 ? String(payload.thresholdTokens) : ''
+            setThresholdTokensDraft(t)
+          }
         }
 
         function flashThresholdSaved() {
@@ -5763,11 +5775,13 @@
         }
 
         function refreshCompact() {
-          return callTidy('tidyCall', [JSON.stringify({ op: 'compactSettingsGet' })]).then(function (raw) {
+          var seq = ++compactRefreshSeqRef.current
+          return callTidy('tidyCall', [JSON.stringify({ op: 'compactSettingsGet' })]).catch(function () { return null }).then(function (raw) {
+            if (seq !== compactRefreshSeqRef.current) return { ok: false }
             var out = parseTidyInner(raw)
             if (out.ok && out.data) applyCompactPayload(out.data)
             return out
-          }, function () { return { ok: false } })
+          })
         }
 
         function refreshContextGuard() {
@@ -5874,7 +5888,7 @@
               var out = parseTidyInner(raw)
               if (!out.ok) { setCompactCfg(function (prev) { if (!prev) return prev; var copy = Object.assign({}, prev); copy[key] = previousVal; return copy }); setError(out.error); notify(out.error, { kind: 'error' }); return }
               applyCompactPayload(out.data)
-              var labels = { handoffEnabled: '对话交接', handoffAutoOpen: '交接后自动打开', handoffDialogPrebuild: '打开弹窗预写摘要' }
+              var labels = { handoffEnabled: '对话交接', handoffAutoOpen: '交接后自动打开', handoffDialogPrebuild: '打开弹窗预写摘要', pressureWarnSteps: '步数预警', pressureWarnImages: '图片字节预警', pressureWarnTokens: 'token 占比预警' }
               notify((opts && opts.success) || ('已' + (next ? '开启' : '关闭') + (labels[key] || '设置')), { kind: 'ok' })
             }, function (caught) { setCompactCfg(function (prev) { if (!prev) return prev; var copy = Object.assign({}, prev); copy[key] = previousVal; return copy }); setError(formatRemoteError(caught)); notify(formatRemoteError(caught), { kind: 'error' }) })
           })
@@ -5892,6 +5906,7 @@
             if (!thresholdInputFocusedRef.current) setThresholdDraft(parsed.percent > 0 ? String(parsed.percent) : '')
             return Promise.resolve(true)
           }
+          compactRefreshSeqRef.current += 1
           return runWithPending('threshold', function () {
             return callTidy('tidyCall', [JSON.stringify({ op: 'compactSettingsSet', thresholdPercent: parsed.percent })]).then(function (raw) {
               var out = parseTidyInner(raw)
@@ -5900,6 +5915,27 @@
               flashThresholdSaved()
               return true
             }, function (caught) { setThresholdFieldErr(formatRemoteError(caught)); return false })
+          })
+        }
+
+        function commitThresholdTokens(rawText) {
+          var text = String(rawText == null ? '' : rawText).trim()
+          var tokens = text === '' ? 0 : Number(text)
+          if (!Number.isInteger(tokens) || tokens < 0) {
+            setThresholdTokensErr('绝对阈值需为非负整数（留空或 0 清除）')
+            return Promise.resolve(false)
+          }
+          setThresholdTokensErr(null)
+          if (compactCfg && tokens === (compactCfg.thresholdTokens || 0)) return Promise.resolve(true)
+          compactRefreshSeqRef.current += 1
+          return runWithPending('threshold-tokens', function () {
+            return callTidy('tidyCall', [JSON.stringify({ op: 'compactSettingsSet', thresholdTokens: tokens })]).then(function (raw) {
+              var out = parseTidyInner(raw)
+              if (!out.ok) { setThresholdTokensErr(out.error); return false }
+              applyCompactPayload(out.data)
+              flashThresholdSaved()
+              return true
+            }, function (caught) { setThresholdTokensErr(formatRemoteError(caught)); return false })
           })
         }
 
@@ -6433,7 +6469,81 @@
                   createElement(KtBtn, { size: 'sm', variant: 'outline', minWidth: 56, loading: isPending('threshold'), onClick: function () { void commitThreshold(thresholdDraft) } }, isPending('threshold') ? '…' : '应用')),
                 createElement('span', { style: { fontSize: '11px', color: 'var(--kt-r-text-dim)' } }, '0 或留空 = 原生（1–99 整数）')),
               thresholdFieldErr ? createElement('div', { className: 'kt-r-field-err', role: 'alert', style: { marginTop: '-4px' } }, thresholdFieldErr) : null,
+              createElement('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginTop: '6px', paddingTop: '8px', borderTop: '1px solid var(--kt-r-border)' } },
+                createElement('div', { className: 'kt-r-num-inline' },
+                  createElement('label', { htmlFor: 'kt-r-threshold-tokens-input', style: { fontSize: '12px', color: 'var(--kt-r-text-muted)' } }, '绝对阈值（token）'),
+                  createElement('input', {
+                    id: 'kt-r-threshold-tokens-input',
+                    type: 'number', inputMode: 'numeric', min: 0, step: 1000,
+                    autoComplete: 'off', name: 'kt-compact-threshold-tokens', placeholder: '未设置',
+                    className: 'kt-r-input kt-r-input-num', 'data-kt-rewind-compact-threshold-tokens': '',
+                    'aria-invalid': thresholdTokensErr ? 'true' : 'false',
+                    value: thresholdTokensDraft,
+                    onFocus: function () { thresholdTokensFocusedRef.current = true },
+                    onBlur: function () {
+                      thresholdTokensFocusedRef.current = false
+                      var raw = thresholdTokensDraft.trim()
+                      var n = raw === '' ? 0 : Number(raw)
+                      if (Number.isInteger(n) && n !== (compactCfg.thresholdTokens || 0)) void commitThresholdTokens(thresholdTokensDraft)
+                      else if (raw === '') setThresholdTokensDraft(compactCfg.thresholdTokens > 0 ? String(compactCfg.thresholdTokens) : '')
+                    },
+                    onChange: function (event) { setThresholdTokensDraft(event && event.target ? String(event.target.value) : ''); if (thresholdTokensErr) setThresholdTokensErr(null) },
+                    onKeyDown: function (event) { if (event && event.key === 'Enter') { event.preventDefault(); void commitThresholdTokens(thresholdTokensDraft) } },
+                  }),
+                  createElement(KtBtn, { size: 'sm', variant: 'outline', minWidth: 56, loading: isPending('threshold-tokens'), onClick: function () { void commitThresholdTokens(thresholdTokensDraft) } }, isPending('threshold-tokens') ? '…' : '应用')),
+                compactCfg.usage && compactCfg.usage.thresholdTruncated
+                  ? createElement('span', { className: 'kt-r-badge kt-r-badge-warn', role: 'status' }, '已按安全余量截断至 ' + compactCfg.usage.effectiveThresholdTokens + ' token')
+                  : null),
+              thresholdTokensErr ? createElement('div', { className: 'kt-r-field-err', role: 'alert', style: { marginTop: '-4px' } }, thresholdTokensErr) : null,
+              compactCfg.usage ? (function () {
+                var u = compactCfg.usage
+                var used = isFiniteNumber(u.projectedTokens) ? u.projectedTokens : u.pressureTokens
+                var pct = isFiniteNumber(used) && isFiniteNumber(u.contextWindow) && u.contextWindow > 0 ? Math.round(used / u.contextWindow * 100) : null
+                return createElement('div', {
+                  'data-kt-rewind-context-usage': '',
+                  style: { fontSize: '11px', lineHeight: '16px', color: 'var(--kt-r-text-dim)' },
+                },
+                  pct !== null
+                    ? '用量 ' + used + ' / ' + u.contextWindow + ' token（' + pct + '%）'
+                    : '用量：等待 provider 上报',
+                  u.contextBreakdown
+                    ? ' · 系统 ' + u.contextBreakdown.systemTokens + ' / 工具 ' + u.contextBreakdown.toolsTokens + ' / 消息 ' + u.contextBreakdown.messageTokens
+                    : '',
+                  ' · 已卸载图片 ' + (u.offloadedImages || 0))
+              })() : null,
               createElement('div', { style: { fontSize: '11px', lineHeight: '16px', color: 'var(--kt-r-text-dim)' } }, '提示：自定义触发占比独立生效（即使选「原生摘要」也会调整自动压缩时机）；手动 /compact 立即执行，不受占比限制。')),
+
+            // 卡片：观测预警（C′ 三路机械计量，各自可独立关闭；只写日志，不参与压缩决策）
+            createElement(KtCard, {
+              title: '观测预警',
+              icon: 'zap',
+              subtitle: '只写日志、不参与压缩决策，也不额外调用模型',
+            },
+              createElement('div', { className: 'kt-r-switch-list' },
+                createElement(KtSwitchRow, {
+                  fieldKey: 'pressureWarnSteps',
+                  label: '步数预警',
+                  description: '距上次压缩的步数达到阈值时在日志提示',
+                  checked: compactCfg.pressureWarnSteps !== false,
+                  disabled: isPending('pressureWarnSteps'),
+                  onChange: function (next) { toggleCompactFlag('pressureWarnSteps', next) },
+                }),
+                createElement(KtSwitchRow, {
+                  fieldKey: 'pressureWarnImages',
+                  label: '图片字节预警',
+                  description: '上下文内未卸载图片媒体总字节达到阈值时在日志提示',
+                  checked: compactCfg.pressureWarnImages !== false,
+                  disabled: isPending('pressureWarnImages'),
+                  onChange: function (next) { toggleCompactFlag('pressureWarnImages', next) },
+                }),
+                createElement(KtSwitchRow, {
+                  fieldKey: 'pressureWarnTokens',
+                  label: 'token 占比预警',
+                  description: '上下文用量接近窗口上限时在日志提示',
+                  checked: compactCfg.pressureWarnTokens !== false,
+                  disabled: isPending('pressureWarnTokens'),
+                  onChange: function (next) { toggleCompactFlag('pressureWarnTokens', next) },
+                }))),
 
             // 卡片 3：保留要求文档
             createElement(KtCard, {
@@ -6519,6 +6629,7 @@
                   disabled: isPending('handoffDialogPrebuild'),
                   onChange: function (next) { toggleCompactFlag('handoffDialogPrebuild', next) },
                 }))),
+
             renderSubagentModelSyncCard()
           )
         }

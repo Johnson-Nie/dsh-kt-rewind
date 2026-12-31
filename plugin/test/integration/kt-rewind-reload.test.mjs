@@ -185,7 +185,7 @@ describe('真实 JSONL 持久化重载：回退与 undo 后日志仍可加载', 
         return {
           config,
           async *stream() {
-            const text = '## 目标\n继续推进\n\n## 约束与偏好\n无\n\n## 进度\n### Done\n无\n### In Progress\n无\n### Blocked\n无\n\n## 关键决策\n无\n\n## 下一步\n继续\n\n## 关键上下文\n无'
+            const text = '## Task Overview\n继续推进\n\n## Progress\n### Done\n无\n### In Progress\n无\n### Blocked\n无\n\n## 技术约束与决策\n无\n\n## Errors & Fixes\n无\n\n## Active Context\n无\n\n## Next Steps\n继续\n\n## Commitments & Constraints\n无'
             yield { type: 'block-start', index: 0, blockType: 'text' }
             yield { type: 'text-delta', index: 0, text }
             yield { type: 'block-end', index: 0, block: { type: 'text', text } }

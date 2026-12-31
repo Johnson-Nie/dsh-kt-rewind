@@ -69,6 +69,7 @@ export interface KtRewindConfig {
   compactReplaceNative?: boolean
   /** 上下文占用达到该百分比即自动压缩，整数 0–99（默认 0 = 沿用内置 80% 阈值）。 */
   compactThresholdPercent?: number
+  compactThresholdTokens?: number
   /** 自动裁剪旧工具结果（默认 true）。 */
   autoPruneToolResults?: boolean
   /** 工具结果裁剪保留的最近条数，整数 1–500（默认 100）。 */

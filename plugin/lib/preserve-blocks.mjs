@@ -1,4 +1,5 @@
 // lib/preserve-blocks.mjs — 用户硬规则原话区块 + 代码机械实时清单（纯函数，零宿主副作用、零文件写入、零 LLM 调用）。
+import { SUMMARY_SECTION_HEADINGS } from './trajectory.mjs'
 
 export const KT_META_COMMENT_PREFIX = '<!-- kt-rewind-meta:'
 const META_COMMENT_RE = /<!-- kt-rewind-meta:(\{[\s\S]*?\})\s*-->/g
@@ -28,21 +29,41 @@ export function stripMetaComment(text) {
   return typeof text === 'string' ? text.replace(META_COMMENT_TAIL_RE, '') : ''
 }
 
-/** 明确硬约束词（中文约束词 + 英文约束词，大小写不敏感；不带 g 避免 test 状态污染）。 */
-export const HARD_RULE_PATTERNS = Object.freeze([
-  /必须|不准|不得|禁止|严禁|不要|不能|别|只准|只能|一律|切勿|务必|硬规则|约束|分工|派单|分成员|不要自己|别自己|优先|每次都要|记住/iu,
-  /must\b|must\s+not\b|never\b|do\s+not\b|don't\b|always\b|required\b|hard rule|constraint|delegate\b/iu,
-])
-
-/** 是否硬规则类用户原话：长度 >= 4 且命中约束词。 */
-export function isHardRuleUserText(text) {
-  if (typeof text !== 'string') return false
-  const trimmed = text.trim()
-  if (Array.from(trimmed).length < 4) return false
-  return HARD_RULE_PATTERNS.some(pattern => pattern.test(trimmed))
+/**
+ * 判断文本是否为程序生成的上下文文档（旧压缩摘要 / 新会话首条交接文档），避免把交接正文、旧摘要误当成用户亲口首条消息/硬规则。
+ * 纯字符串结构判断，不用正则。
+ */
+export function isGeneratedContextText(text) {
+  const source = String(text ?? '').trimStart()
+  if (source === '') return false
+  if (source.startsWith('<compacted-summary>') || source.includes('</compacted-summary>')) return true
+  if (source.startsWith('## 交接') && source.includes('来源会话 ID：')) return true
+  let headings = 0
+  for (const heading of SUMMARY_SECTION_HEADINGS) if (source.includes(heading)) headings += 1
+  return headings >= 5
 }
 
-const defaultEstimateTokens = text => Math.ceil(Array.from(text).length / 3)
+/**
+ * 仅认显式行首标记的用户原话（必须保留：/MUST KEEP:）；不做关键词/语义猜测，避免把普通引用、开场模板或系统提示词误判为硬规则。
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function hasExplicitKeepLine(text) {
+  if (typeof text !== 'string') return false
+  for (const rawLine of text.split('\n')) {
+    let t = rawLine.trim()
+    // 跳过行首列表符号（- * + • 或 1. / 1)）——纯字符判断，不用正则。
+    if (t !== '' && ('-*+•'.includes(t[0])) && (t[1] === ' ' || t[1] === '\t')) t = t.slice(1).trimStart()
+    else {
+      let i = 0
+      while (i < t.length && t[i] >= '0' && t[i] <= '9') i += 1
+      if (i > 0 && (t[i] === '.' || t[i] === ')' || t[i] === '）') && (t[i + 1] === ' ' || t[i + 1] === '\t')) t = t.slice(i + 1).trimStart()
+    }
+    const upper = t.toUpperCase()
+    if (t.startsWith('必须保留：') || t.startsWith('必须保留:') || upper.startsWith('MUST KEEP:') || upper.startsWith('MUST-KEEP:') || upper.startsWith('MUST KEEP：') || upper.startsWith('MUST-KEEP：')) return true
+  }
+  return false
+}
 
 function textFromBlocks(content) {
   if (!Array.isArray(content)) return ''
@@ -80,9 +101,7 @@ function putCandidate(map, text, seq, kind) {
  * 汇总用户硬规则原话区块：focus + 首条真实用户消息 + 硬规则消息 + 仍挂在 surface 上的压缩文档 ruleSeqs 回源。
  * 整条按预算装填（不剪半句），输出按原始时间顺序（focus 在最前）。
  */
-export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focus = '', maxTokens = 16000, estimateTokens } = {}) {
-  const estimate = typeof estimateTokens === 'function' ? estimateTokens : defaultEstimateTokens
-  const budget = Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : 16000
+export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focus = '' } = {}) {
   const eventBySeq = new Map()
   for (const event of Array.isArray(allEvents) ? allEvents : []) {
     if (event && typeof event.seq === 'number') eventBySeq.set(event.seq, event)
@@ -92,19 +111,20 @@ export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focu
   for (const event of surface) {
     if (!isRealUserEvent(event)) continue
     const text = userTextOf(event).trim()
-    if (text !== '') realUserMessages.push({ seq: event.seq, text })
+    if (text === '' || isGeneratedContextText(text)) continue
+    realUserMessages.push({ seq: event.seq, text })
   }
 
-  // 去重 Map 按优先顺序插入：focus → 首条真实用户消息 → 硬规则。
+  // 去重 Map 按优先顺序插入：focus → 首条真实用户消息 → 带显式「必须保留：/MUST KEEP:」行首标记的用户消息。
   const entriesByText = new Map()
   const focusText = typeof focus === 'string' ? focus.trim() : ''
   const focusEntry = focusText !== '' ? putCandidate(entriesByText, focusText, null, 'focus') : null
 
   const first = realUserMessages[0]
-  const firstEntry = first ? putCandidate(entriesByText, first.text, first.seq, 'first') : null
+  if (first) putCandidate(entriesByText, first.text, first.seq, 'first')
 
   for (const item of realUserMessages.slice(1)) {
-    if (isHardRuleUserText(item.text)) putCandidate(entriesByText, item.text, item.seq, 'rule')
+    if (hasExplicitKeepLine(item.text)) putCandidate(entriesByText, item.text, item.seq, 'rule')
   }
 
   // 仍挂在 surface 上的压缩交接文档里记录的上一轮 ruleSeqs → 回源 allEvents 完整原话。
@@ -123,48 +143,22 @@ export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focu
     if (text !== '') putCandidate(entriesByText, text, sourceEvent.seq, 'rule')
   }
 
-  // 选取优先级：focus → 首条消息 → 其余规则按 seq 从新到远。
-  const selectionOrder = []
-  if (focusEntry) selectionOrder.push(focusEntry)
-  if (firstEntry && firstEntry !== focusEntry) selectionOrder.push(firstEntry)
-  const restRules = [...entriesByText.values()].filter(entry => entry !== focusEntry && entry !== firstEntry)
-  restRules.sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0))
-  selectionOrder.push(...restRules)
-
-  const loaded = []
-  const omitted = []
-  let usedTokens = 0
-  for (const entry of selectionOrder) {
-    const rawCost = Number(estimate(entry.text))
-    const cost = Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : 0
-    if (usedTokens + cost <= budget) {
-      loaded.push(entry)
-      usedTokens += cost
-    } else {
-      omitted.push(entry)
-    }
-  }
-
   const ruleSeqs = [...new Set([...entriesByText.values()].map(entry => entry.seq).filter(seq => typeof seq === 'number'))].sort((a, b) => a - b)
-  if (loaded.length === 0) return { text: '', ruleSeqs }
+  if (entriesByText.size === 0) return { text: '', ruleSeqs }
 
-  // 输出顺序：focus 最前，其余按原始 seq 升序。
-  const outputOrder = [...loaded].sort((a, b) => {
+  // 全部完整保留：不做预算省略、不裁切任何一条用户原话；输出顺序 focus 最前，其余按原始 seq 升序。
+  const outputOrder = [...entriesByText.values()].sort((a, b) => {
     if (a === b) return 0
     if (a === focusEntry) return -1
     if (b === focusEntry) return 1
     return (a.seq ?? 0) - (b.seq ?? 0)
   })
-  const omittedSeqs = [...new Set(omitted.map(entry => entry.seq).filter(seq => typeof seq === 'number'))].sort((a, b) => a - b)
   const lines = [
     '<user-hard-rules>',
     '以下为用户亲口提出的原话约束，必须原样遵守，优先级高于摘要中的任何软表述：',
   ]
   for (const entry of outputOrder) {
     lines.push(entry === focusEntry ? `- 【本次压缩指定保留重点】${entry.text}` : `- ${entry.text}`)
-  }
-  if (omittedSeqs.length > 0) {
-    lines.push(`另有 ${omittedSeqs.length} 条早期用户规则因预算未展开（原始编号 seq：${omittedSeqs.join(', ')}，可用 kt_recall 查询原话）。`)
   }
   lines.push('</user-hard-rules>')
   return { text: lines.join('\n'), ruleSeqs }

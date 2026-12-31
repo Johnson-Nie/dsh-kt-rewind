@@ -8,7 +8,6 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
-import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { HANDOFF_RECORD_TYPE } from './constants.mjs'
 import { messageOf } from './errors.mjs'
 import { createHandoffDraftManager, keyForSurfaceSeqs } from './handoff-draft.mjs'
@@ -17,22 +16,48 @@ import {
   buildFallbackHandoff,
   buildHandoffBasePrompt,
   buildHandoffSourceMaterial,
-  buildHandoffSummaryPrompt,
   checkHandoffSourceHeader,
   composeHandoffFirstMessage,
   composeHandoffTitle,
   normalizeHandoffImages,
   normalizeRequestedTitle,
   redactSecrets,
-  transcriptFromEvents,
-  truncateChars,
   currentSurfaceSeqs,
 } from './handoff.mjs'
-import { buildPreservationAppendix, collectPreservationFromEvents, stripHandoffPersonaSections } from './preservation.mjs'
+import { buildPreservationAppendix, collectPreservationFromEvents } from './preservation.mjs'
+import { collectHardRulesBlock } from './preserve-blocks.mjs'
+import { projectTrajectory, renderDialogueView } from './trajectory.mjs'
+import { callSummaryModelOnce, classifySummaryFailure } from './compaction-host.mjs'
 
-const SUMMARY_TIMEOUT_MS = 60_000
 const PREBUILD_TIMEOUT_MS = 120_000
-const MAX_FOCUS_CHARS = 2_000
+const HANDOFF_FAILURE_RECORD_TYPE = 'plugin:kt-rewind/handoff-summary-failure'
+const HANDOFF_SUMMARY_MAX_WAIT_MS = 55_000
+const HANDOFF_SUMMARY_MAX_ATTEMPTS = 2
+
+const RETRYABLE_SUMMARY_CATEGORIES = new Set(['skeleton_failed', 'timeout', 'empty_summary', 'tool_call', 'max_tokens', 'model_failed'])
+
+function isRetryableHandoffError(reason, signal) {
+  return RETRYABLE_SUMMARY_CATEGORIES.has(classifySummaryFailure(reason, signal))
+}
+
+/** 来源会话是否有可交接的对话内容（直接基于 A′ 轨迹与对话视图，不再经旧 transcriptFromEvents adapter）。 */
+function hasDialogueContent(events, surfaceSeqs) {
+  const trajectory = projectTrajectory(events, { surfaceSeqs })
+  return renderDialogueView(trajectory, {
+    maxTotalChars: HANDOFF_MAX_INPUT_CHARS,
+  }).trim() !== ''
+}
+
+/** 失败原因只落盘统一分级中的白名单类别，绝不写原始错误文本或摘要正文片段；外部取消返回 undefined 不落盘。 */
+function handoffFailureCategory(categoryOrReason, signal) {
+  const category = typeof categoryOrReason === 'string'
+    && ['aborted', 'timeout', 'max_tokens', 'empty_summary', 'tool_call', 'skeleton_failed', 'auth_config', 'model_failed'].includes(categoryOrReason)
+    ? categoryOrReason
+    : classifySummaryFailure(categoryOrReason, signal)
+  if (category === 'aborted') return undefined
+  if (category === 'auth_config') return '鉴权/配置错误（细节不落盘）'
+  return category
+}
 
 /** 兼容老宿主的会话事件快照。 */
 function eventsOf(session) {
@@ -52,6 +77,10 @@ function eventsOf(session) {
  */
 export function createHandoffHost(deps) {
   const { ctx, getLive, warn } = deps
+  const configuredMaxWait = Number(deps.handoffSummaryMaxWaitMs ?? ctx.get?.('handoffSummaryMaxWaitMs'))
+  const summaryMaxWaitMs = Number.isFinite(configuredMaxWait) && configuredMaxWait > 0
+    ? Math.min(HANDOFF_SUMMARY_MAX_WAIT_MS, Math.floor(configuredMaxWait))
+    : HANDOFF_SUMMARY_MAX_WAIT_MS
   const dataDirOf = typeof deps.dataDirOf === 'function' ? deps.dataDirOf : undefined
   const getPrecompact = typeof deps.getPrecompact === 'function' ? deps.getPrecompact : undefined
   const draftManager = createHandoffDraftManager({ getLive, warn })
@@ -71,6 +100,33 @@ export function createHandoffHost(deps) {
     } catch {
       return undefined
     }
+  }
+
+  /** 交接摘要失败类别落盘为来源会话的可忽略插件记录（只写白名单类别，不带正文与密钥）。 */
+  function recordHandoffSummaryFailure({ sourceId, reason, attempts, elapsedMs, signal, model }) {
+    try {
+      const category = handoffFailureCategory(reason, signal)
+      if (category === undefined) return
+      const live = liveSessionOf(String(sourceId ?? ''))
+      const payload = {
+        reason: category,
+        attempts,
+        elapsedMs: Math.max(0, Math.round(elapsedMs)),
+        model: typeof model === 'string' && model !== '' ? model : 'unknown',
+        at: Date.now(),
+      }
+      if (live) {
+        appendPluginRecord(live, HANDOFF_FAILURE_RECORD_TYPE, payload)
+        return
+      }
+      // 冷会话（非 live）失败也持久化到数据目录，便于事后排障（只写白名单类别，不带正文与密钥）。
+      const dataDir = typeof dataDirOf === 'function' ? dataDirOf() : undefined
+      if (typeof dataDir === 'string' && dataDir !== '') {
+        const file = path.join(dataDir, 'handoff-failures.jsonl')
+        fs.mkdirSync(dataDir, { recursive: true })
+        fs.appendFileSync(file, JSON.stringify({ sourceId: String(sourceId ?? ''), ...payload }) + '\n', 'utf8')
+      }
+    } catch { /* 失败原因落盘不影响降级交付 */ }
   }
 
   /** 取会话对应的 live Agent（不存在返回 undefined）。 */
@@ -268,107 +324,99 @@ export function createHandoffHost(deps) {
     return { header, events, title, sessionId: id }
   }
 
-  /** 默认模型单次流式文本调用（支持外部 signal 联动中止与超时清理）。 */
-  async function runSummaryStream({ system, user, timeoutMs = SUMMARY_TIMEOUT_MS, signal, sessionId, maxTokens = 3072 }) {
+  /** 保守路由：交接仍解析 agentDefaultModel.currentSelection()，不改模型路由与成本。 */
+  function resolveHandoffSelection(maxTokens = 3072) {
     const llm = ctx.get('llm')
     const defaults = ctx.get('agentDefaultModel')
     if (llm === undefined || typeof llm.prepareCall !== 'function') throw new Error('LLM 服务不可用')
-    if (defaults === undefined || typeof defaults.currentSelection !== 'function') throw new Error('默认模型选择不可用（agentDefaultModel）')
+    if (defaults === undefined || typeof defaults.currentSelection !== 'function') throw new Error('默认模型未配置（provider/model 为空）')
     const selection = defaults.currentSelection()
     if (selection === null || typeof selection !== 'object'
       || typeof selection.provider !== 'string' || selection.provider === ''
       || typeof selection.model !== 'string' || selection.model === '') {
       throw new Error('默认模型未配置（provider/model 为空）')
     }
-    const controller = new AbortController()
-    const onExternalAbort = () => {
-      try { controller.abort(signal?.reason ?? new Error('交接摘要已中止')) } catch { controller.abort() }
-    }
-    if (signal) {
-      if (signal.aborted) onExternalAbort()
-      else signal.addEventListener('abort', onExternalAbort, { once: true })
-    }
-    const timer = setTimeout(() => controller.abort(new Error('交接摘要超时')), timeoutMs)
-    timer.unref?.()
-    try {
-      controller.signal.throwIfAborted()
-      const call = await llm.prepareCall({
-        provider: selection.provider,
-        model: selection.model,
-        maxTokens,
-      }, controller.signal)
-      const options = {
-        ...call.config,
-        maxTokens,
-        messages: [createUserMessage({ content: [{ type: 'text', text: user }], source: { kind: 'user' } })],
-        system,
-        signal: controller.signal,
-        purpose: 'compaction',
-        ...(sessionId !== undefined && sessionId !== '' ? { sessionId: String(sessionId) } : {}),
-      }
-      delete options.tools
-      delete options.toolHistory
-      const assembler = new BlockAssembler()
-      for await (const chunk of call.stream(options)) {
-        controller.signal.throwIfAborted()
-        assembler.push(chunk)
-      }
-      const finish = assembler.finish
-      const text = assembler.blocks()
-        .filter(block => block?.type === 'text' && typeof block.text === 'string')
-        .map(block => block.text)
-        .join('')
-        .trim()
-      if (finish && (finish.kind === 'error' || finish.kind === 'aborted' || finish.kind === 'max-tokens')) {
-        const failure = finish.failure ?? {}
-        const detail = [typeof failure.code === 'string' ? failure.code : '', typeof failure.message === 'string' ? failure.message : '']
-          .filter(part => part !== '')
-          .join(' — ')
-        throw new Error(`模型调用失败（${finish.kind}${detail !== '' ? `：${detail}` : ''}）`)
-      }
-      if (text === '') throw new Error(`模型返回空摘要（finish: ${finish && typeof finish.kind === 'string' ? finish.kind : 'unknown'}）`)
-      return text
-    } finally {
-      clearTimeout(timer)
-      signal?.removeEventListener?.('abort', onExternalAbort)
-    }
-  }
-
-  /** 默认模型单次调用生成交接摘要（保留原签名与抛错行为）。 */
-  async function summarize({ title, transcript, focus, preservationAppendix, timeoutMs = SUMMARY_TIMEOUT_MS }) {
-    const { system, user } = buildHandoffSummaryPrompt({ title, transcript, focus, preservationAppendix })
-    return runSummaryStream({ system, user, timeoutMs, maxTokens: 3072 })
+    return { llm, selection: { ...selection, maxTokens } }
   }
 
   /** 生成焦点无关的交接底稿（供后台预写与现场兜底共用，永不向外抛异常）。 */
   async function buildBase({ source, sessionId, signal, timeoutMs = PREBUILD_TIMEOUT_MS }) {
+    const started = Date.now()
+    let attempts = 0
+    let lastError = ''
+    let lastCategory = 'model_failed'
     try {
       const events = Array.isArray(source?.events) ? source.events : []
       const surfaceSeqs = currentSurfaceSeqs(events)
+      const trajectory = projectTrajectory(events, { surfaceSeqs })
+      const transcript = renderDialogueView(trajectory, {
+        maxTotalChars: HANDOFF_MAX_INPUT_CHARS,
+      })
+      if (transcript.trim() === '') return { ok: false, error: '来源会话没有可交接的对话内容' }
       const material = buildHandoffSourceMaterial(events, { surfaceSeqs })
-      if (material.transcript.trim() === '') return { ok: false, error: '来源会话没有可交接的对话内容' }
       let precompactSummary = ''
       try {
         const precompact = typeof getPrecompact === 'function' ? getPrecompact() : undefined
         const markdown = precompact?.peek?.(String(sessionId))?.markdown
-        if (typeof markdown === 'string' && markdown !== '') precompactSummary = truncateChars(stripHandoffPersonaSections(markdown), 8_000)
+        if (typeof markdown === 'string' && markdown !== '') precompactSummary = markdown.trim()
       } catch { /* precompact 参考读取失败不影响底稿 */ }
       const { system, user } = buildHandoffBasePrompt({
         title: source?.title ?? '',
-        transcript: material.transcript,
+        transcript,
         priorSummaries: material.priorSummaries,
         firstUserText: material.firstUserText,
         precompactSummary,
       })
-      const markdown = await runSummaryStream({
-        system,
-        user,
-        timeoutMs,
+      const deadline = started + summaryMaxWaitMs
+      while (attempts < HANDOFF_SUMMARY_MAX_ATTEMPTS && Date.now() < deadline) {
+        attempts += 1
+        const remaining = Math.min(timeoutMs, deadline - Date.now())
+        if (remaining <= 0) break
+        try {
+          const { llm, selection } = resolveHandoffSelection(3072)
+          const result = await callSummaryModelOnce({
+            llm,
+            selection,
+            system,
+            user,
+            timeoutMs: remaining,
+            sessionId: String(sessionId ?? ''),
+            signal,
+            label: '交接摘要模型调用',
+          })
+          if (result.ok) {
+            try {
+              if (result.usage && typeof result.usage === 'object') {
+                warn(`kt-rewind: 交接摘要完成 usage_in=${Number(result.usage.inputTokens) || 0} usage_out=${Number(result.usage.outputTokens) || 0}`)
+              }
+            } catch { /* 日志失败不影响交接 */ }
+            return { ok: true, markdown: result.text.trim(), ...(result.usage ? { usage: result.usage } : {}) }
+          }
+          lastError = result.error
+          lastCategory = result.category ?? classifySummaryFailure(result.error, signal)
+        } catch (error) {
+          lastError = messageOf(error)
+          lastCategory = classifySummaryFailure(lastError, signal)
+        }
+        if (!isRetryableHandoffError(lastError, signal)) break
+      }
+      let model = 'unknown'
+      try {
+        const selection = ctx.get?.('agentDefaultModel')?.currentSelection?.()
+        if (typeof selection?.provider === 'string' && typeof selection?.model === 'string') {
+          model = `${selection.provider}/${selection.model}`
+        }
+      } catch { /* 模型信息缺失不影响降级交付 */ }
+      recordHandoffSummaryFailure({
+        sourceId: sessionId,
+        reason: lastCategory,
+        attempts,
+        elapsedMs: Date.now() - started,
         signal,
-        sessionId: String(sessionId ?? ''),
-        maxTokens: 3072,
+        model,
       })
-      return { ok: true, markdown }
+      try { warn(`kt-rewind: 交接摘要失败 category=${lastCategory} attempts=${attempts}`) } catch { /* 日志失败不影响降级 */ }
+      return { ok: false, error: lastError || '交接摘要不可用' }
     } catch (error) {
       return { ok: false, error: messageOf(error) }
     }
@@ -625,7 +673,7 @@ export function createHandoffHost(deps) {
       const bgKey = keyForSurfaceSeqs(bgSeqs)
       // 非阻塞后台预热底稿（默认关闭，仅 handoffPrebuild 显式开启时运行）：失败静默，绝不影响选项返回
       try {
-        if (getLive()?.handoffDialogPrebuild === true && transcriptFromEvents(bgEvents, { surfaceSeqs: bgSeqs }).trim() !== '') {
+        if (getLive()?.handoffDialogPrebuild === true && hasDialogueContent(bgEvents, bgSeqs)) {
           const bgSource = { title: source.title, events: bgEvents }
           draftManager.ensure({
             sessionId: id,
@@ -695,7 +743,7 @@ export function createHandoffHost(deps) {
           if (live?.header?.origin === 'subagent' || live?.header?.origin === 'side') return
           const events = eventsOf(live)
           const seqs = currentSurfaceSeqs(events)
-          if (transcriptFromEvents(events, { surfaceSeqs: seqs }).trim() === '') return
+          if (!hasDialogueContent(events, seqs)) return
           const bgSource = { title: '', events }
           draftManager.ensure({
             sessionId: id,
@@ -778,7 +826,7 @@ export function createHandoffHost(deps) {
         images: imageCheck.images,
       })
       const warningParts = []
-      if (composed.truncated) warningParts.push(`交接正文超过上限（${live.handoffMaxBytes} 字节），已截断`)
+      if (composed.exceededMaxBytes) warningParts.push(`交接正文超过 handoffMaxBytes（${live.handoffMaxBytes} 字节），已保留全文未截断`)
       if (created.warning !== '') warningParts.push(created.warning)
       if (input?.notifySourceSession !== undefined && input?.notifySourceSession !== null) {
         notifySource(input.notifySourceSession, { to: created.sessionId, title: created.title, open: live.handoffAutoOpen === true })
@@ -805,7 +853,7 @@ export function createHandoffHost(deps) {
       const live = getLive()
       if (live.handoffEnabled === false) return { ok: false, error: '交接功能已在设置中禁用（handoffEnabled=false）' }
       const sessionId = String(input?.sessionId ?? '')
-      const focus = typeof input?.focus === 'string' ? truncateChars(input.focus.trim(), MAX_FOCUS_CHARS) : ''
+      const focus = typeof input?.focus === 'string' ? input.focus.trim() : ''
       const imageCheck = normalizeHandoffImages(input?.images !== undefined ? input.images : input?.options?.images)
       if (!imageCheck.ok) return { ok: false, error: imageCheck.error }
       const images = imageCheck.images
@@ -834,12 +882,16 @@ export function createHandoffHost(deps) {
         agent: sourceAgentForOptions,
       })
       const surfaceSeqs = currentSurfaceSeqs(source.events)
-      const transcript = transcriptFromEvents(source.events, { maxChars: HANDOFF_MAX_INPUT_CHARS, surfaceSeqs })
-      if (transcript.trim() === '') return { ok: false, error: '来源会话没有可交接的对话内容' }
+      if (!hasDialogueContent(source.events, surfaceSeqs)) return { ok: false, error: '来源会话没有可交接的对话内容' }
+      const trajectory = projectTrajectory(source.events, { surfaceSeqs })
       const rawPreservation = collectPreservationFromEvents(source.events, surfaceSeqs)
-      // 只搬运用户点名保留项（Must-Keep），绝不搬运旧摘要里的 Agent Preset / persona 人设节，避免 A 的人设混进新预设的 B。
+      // 只搬运用户点名保留项（Must-Keep）；旧摘要的 Agent Preset / persona 不机械搬运。
       const preservation = { ...rawPreservation, agentRules: [] }
-      const preservationAppendix = buildPreservationAppendix(preservation)
+      // 新硬规则模型：focus + 首条真实用户消息 + 显式必须保留标记 + 旧压缩 ruleSeqs 回源，全文进入交接附录（不省略）。
+      const surfaceSeqSet = new Set(Array.isArray(surfaceSeqs) ? surfaceSeqs : [])
+      const surfaceEventList = (Array.isArray(source.events) ? source.events : []).filter(event => event && surfaceSeqSet.has(event.seq))
+      const hardRules = collectHardRulesBlock({ allEvents: source.events, surfaceEvents: surfaceEventList, focus })
+      const preservationAppendix = [buildPreservationAppendix(preservation), hardRules.text].filter(part => typeof part === 'string' && part.trim() !== '').join('\n\n')
       const sourceTitle = source.title
       let handoffText
       let warning = ''
@@ -851,11 +903,11 @@ export function createHandoffHost(deps) {
         waitMs: 55_000,
       })
       if (baseResult.ok) {
-        handoffText = redactSecrets(stripHandoffPersonaSections(baseResult.markdown))
+        handoffText = redactSecrets(baseResult.markdown.trim())
       } else {
         const reason = baseResult.timeout ? '预写摘要超时' : (baseResult.error || '摘要生成失败')
         warning = `自动摘要失败，已降级为最近对话节选（${reason}）`
-        handoffText = redactSecrets(stripHandoffPersonaSections(buildFallbackHandoff({ title: sourceTitle, transcript, focus, maxChars: 6_000, preservationAppendix })))
+        handoffText = buildFallbackHandoff({ title: sourceTitle, trajectory, focus, maxChars: 6_000, preservationAppendix }).trim()
       }
       // 引擎兜底：模型漏写的确定性保留项（规则/用户点名项）补在最前面，防止被字节截断从尾部裁掉。
       const missingPreservation = buildPreservationAppendix(preservation, { existingText: handoffText })
@@ -925,7 +977,6 @@ export function createHandoffHost(deps) {
 
   return {
     resolveSource,
-    summarize,
     createHandoffSession,
     handoffWithContent,
     handoffFromSource,

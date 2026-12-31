@@ -1,0 +1,6 @@
+# 自动适配代理固定使用的模型：DeepSeek V4.1 Flash Eco 1214 · Open Design。
+# 通过 DSH headless 的 patch 覆写 agent-default-model，其余 provider 配置沿用 ~/.dsh/profiles/headless。
+- id: agent-default-model
+  config:
+    provider: magpie
+    model: "opendesign/deepseek-v4.1-flash-eco-1214"

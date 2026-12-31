@@ -4,6 +4,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHandoffDraftManager, keyForSurfaceSeqs } from '../lib/handoff-draft.mjs'
 import { buildHandoffBasePrompt, buildHandoffSourceMaterial, normalizeHandoffImages } from '../lib/handoff.mjs'
+import { SUMMARY_SECTION_HEADINGS } from '../lib/compaction.mjs'
 
 function deferred() {
   let resolve
@@ -182,13 +183,13 @@ describe('handoff 素材与图片纯函数', () => {
   it('buildHandoffSourceMaterial 提取压缩摘要与最初目标并按 surfaceSeqs 过滤', () => {
     const events = [
       { type: 'user/message', seq: 1, surfaceOp: 'append', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '最初目标：做 X'.repeat(10) }] } },
-      { type: 'user/message', seq: 2, surfaceOp: 'append', data: { role: 'user', source: { kind: 'plugin:kt-rewind-compact' }, content: [{ type: 'text', text: '压缩摘要：已完成 A 和 B' }] } },
+      { type: 'user/message', seq: 2, surfaceOp: 'append', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '已被压缩的旧消息' }] } },
+      { type: 'user/message', seq: 4, surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 }, data: { role: 'user', source: { kind: 'plugin:kt-rewind-compact' }, content: [{ type: 'text', text: '压缩摘要：已完成 A 和 B' }] } },
       { type: 'user/message', seq: 99, surfaceOp: 'append', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '已被遮蔽的旧消息' }] } },
       { type: 'assistant/message', seq: 3, surfaceOp: 'append', data: { message: { content: [{ type: 'text', text: '实现中' }] } } },
     ]
-    const material = buildHandoffSourceMaterial(events, { surfaceSeqs: [1, 2, 3], firstMessageChars: 20 })
-    assert.ok(material.firstUserText.length <= 20)
-    assert.match(material.firstUserText, /最初目标：做 X/u)
+    const material = buildHandoffSourceMaterial(events, { surfaceSeqs: [1, 4, 3], firstMessageChars: 20 })
+    assert.equal(material.firstUserText.includes('最初目标：做 X'.repeat(10)), true, '最初目标整条保留，不按 firstMessageChars 截断')
     assert.equal(material.priorSummaries, '压缩摘要：已完成 A 和 B')
     assert.match(material.transcript, /实现中/u)
     assert.equal(material.transcript.includes('已被遮蔽的旧消息'), false)
@@ -201,10 +202,11 @@ describe('handoff 素材与图片纯函数', () => {
       firstUserText: material.firstUserText,
       precompactSummary: '近期进度预写摘要',
     })
-    for (const heading of ['## 目标', '## 当前状态', '## 已决事项', '## 关键文件与资料', '## 下一步', '## 建议技能']) {
+    for (const heading of SUMMARY_SECTION_HEADINGS) {
       assert.ok(prompt.system.includes(heading), heading)
     }
-    assert.match(prompt.system, /4500/u)
+    assert.match(prompt.system, /no fixed character cap/u)
+    assert.match(prompt.system, /omission\/not-included notice/u)
     assert.match(prompt.user, /近期进度预写摘要/u)
     assert.equal(prompt.system.includes('下一段对话的重点'), false)
   })

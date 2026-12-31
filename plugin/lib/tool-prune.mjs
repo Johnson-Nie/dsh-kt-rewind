@@ -1,4 +1,5 @@
 // lib/tool-prune.mjs — 日常旧工具输出预算裁剪（最新一步 + token 保护窗 + 批量阈值）。
+import { cleanPromptText } from './trajectory.mjs'
 //
 //   - 不依赖真实用户轮次边界：根会话、子代理会话（只有 agent-message）与超长单回合同样清理；
 //   - 最近一个 assistant/message 之后的工具结果（最新一步）一律保留，其余按 token 保护窗与条数上限保护；
@@ -137,7 +138,7 @@ function surfaceToolNames(session, nodes) {
  * keepRecent 为保护窗内最大保留条数硬上限（默认 100），主预算为 keepTokens（默认 15000，受模型窗口 maxTokensCapWindowRatio 封顶）。
  * 豁免工具（协作/派单/skill 等）既不清理也不计入保护窗；超出保护窗的候选累计 token < minPruneTokens（默认 8000）时本轮不清。
  * 手动传入的历史参数（autoPruneToolResults / minChars 等）不拦截本函数。
- * @param {{session: any, tokenMeter?: {estimateMessage: (message: any) => number}, keepTokens?: number, minPruneTokens?: number, maxTokensCapWindowRatio?: number, modelContextWindow?: number, keepRecent?: number, warn?: (message: string) => void}} options - 参数。
+ * @param {{session: any, tokenMeter?: {estimateMessage: (message: any) => number}, keepTokens?: number, minPruneTokens?: number, maxTokensCapWindowRatio?: number, modelContextWindow?: number, keepRecent?: number, events?: Iterable<any>, warn?: (message: string) => void}} options - 参数。
  * @returns {{pruned: number, charsRemoved: number, totalBefore: number, totalAfter: number, skipped?: string}} 结果。
  */
 export function pruneOldToolResults({
@@ -148,7 +149,11 @@ export function pruneOldToolResults({
   maxTokensCapWindowRatio = 0.1,
   modelContextWindow,
   keepRecent = TOOL_OUTPUT_PRUNE_KEEP_RECENT,
+  events,
   warn,
+  digestForSeq,
+  planOnly = false,
+  candidateItemsOverride,
 }) {
   const empty = { pruned: 0, charsRemoved: 0, totalBefore: 0, totalAfter: 0 }
   if (!session || !Array.isArray(session.surface?.nodes) || typeof session.eventAt !== 'function' || typeof session.append !== 'function' || typeof session.deriveEventMessage !== 'function') {
@@ -169,6 +174,18 @@ export function pruneOldToolResults({
   const batchMinTokens = Number.isFinite(minPruneTokens) && minPruneTokens >= 0 ? minPruneTokens : 8000
   const keep = Number.isInteger(keepRecent) && keepRecent > 0 ? keepRecent : TOOL_OUTPUT_PRUNE_KEEP_RECENT
 
+  // 错开宿主/压缩自己的裁剪区间：排除已被 compaction/prune|summary 记账过的历史 shadow 事件。
+  // 历史 shadow 事件不删不改，且双方各自保留紧邻 shadowedSeqs 一致的 compaction/prune + replace 写入。
+  const skipSeqs = new Set()
+  const shadowLog = events !== undefined && typeof events[Symbol.iterator] === 'function'
+    ? events
+    : (Array.isArray(session.events) ? session.events : [])
+  for (const event of shadowLog) {
+    if (event?.type !== 'compaction/prune' && event?.type !== 'compaction/summary') continue
+    const shadowed = event.data?.shadowedSeqs
+    if (Array.isArray(shadowed)) for (const seq of shadowed) skipSeqs.add(seq)
+  }
+
   const nameByCallId = surfaceToolNames(session, nodes)
   const candidatesNewestFirst = []
   for (let index = nodes.length - 1; index >= 0; index -= 1) {
@@ -176,6 +193,8 @@ export function pruneOldToolResults({
     const event = session.eventAt(seq)
     if (event?.type === 'user/message' && String(event?.data?.source?.kind ?? '').includes('compact')) break
     if (event?.type !== 'tool/result') continue
+    if (skipSeqs.has(seq)) continue
+    if (event.surfaceOp?.op === 'replace') continue
     const callId = event.data?.message?.toolCallId ?? event.data?.message?.source?.callId
     if (isPruneExemptTool(nameByCallId.get(callId))) continue
     let message
@@ -187,7 +206,7 @@ export function pruneOldToolResults({
   }
 
   // 最新一步的工具结果无条件保留；其余从新到旧落在保护窗与条数硬上限内的保留，越界后全部进入待清理集合。
-  const pruneCandidates = []
+  let pruneCandidates = []
   let protectedTokens = 0
   let protectedCount = 0
   let windowOpen = true
@@ -204,6 +223,7 @@ export function pruneOldToolResults({
     }
   }
 
+  if (Array.isArray(candidateItemsOverride)) pruneCandidates = candidateItemsOverride
   const totalBefore = candidatesNewestFirst.reduce((sum, item) => sum + item.chars, 0)
   let totalAfter = totalBefore
   const pruneBatchTokens = pruneCandidates.reduce((sum, item) => sum + item.tokens, 0)
@@ -211,11 +231,21 @@ export function pruneOldToolResults({
     return { pruned: 0, charsRemoved: 0, totalBefore, totalAfter }
   }
 
+  if (planOnly === true) {
+    return {
+      ...empty, totalBefore, totalAfter,
+      pruneCandidates: pruneCandidates.map(item => ({ seq: item.seq, chars: item.chars, text: toolMessageText(item.message) })),
+      _items: pruneCandidates,
+    }
+  }
   let pruned = 0
   let charsRemoved = 0
   // 按 surface 先后顺序执行替换。
   for (const item of [...pruneCandidates].reverse()) {
-    const placeholder = `[tool output cleared to save context: ${item.chars} chars; original at 〔seq:${item.seq}〕; use kt_recall to inspect]`
+    const digest = digestForSeq instanceof Map ? digestForSeq.get(item.seq) : undefined
+    const placeholder = typeof digest === 'string' && digest.trim() !== ''
+      ? `[tool output cleared to save context: AI 压缩为一句结论：${digest.trim()}（原输出 ${item.chars} 字符；原文在 〔seq:${item.seq}〕，可用 kt_recall 查看）]`
+      : `[tool output cleared to save context: ${item.chars} chars; original at 〔seq:${item.seq}〕; use kt_recall to inspect]`
     if (item.chars <= Array.from(placeholder).length) continue
     const cleared = clearedToolContent(item.message, placeholder)
     if (cleared === null) continue
@@ -247,4 +277,44 @@ export function pruneOldToolResults({
     totalAfter -= item.chars - afterChars
   }
   return { pruned, charsRemoved, totalBefore, totalAfter }
+}
+
+function toolMessageText(message) {
+  if (typeof message?.content === 'string') return message.content
+  if (!Array.isArray(message?.content)) return ''
+  return message.content.filter(block => block && block.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n')
+}
+
+/**
+ * 带一句话 AI 结论的旧工具输出清理：先按同一保护窗规则选出待清理候选，交给 condenseToolText 逐条压成一句简短结论（不截断原文），
+ * 再把整条旧输出替换为“一句话结论 + 原文 seq 回查指针”的占位；单条压缩失败回退为原有清理占位（绝不编造）。
+ * @param {{condenseToolText?: (input: {seq: number, text: string}) => Promise<{ok: true, text: string} | {ok: false, error: string}>}} options
+ * @returns {Promise<{pruned: number, charsRemoved: number, totalBefore: number, totalAfter: number}>}
+ */
+export async function pruneOldToolResultsWithDigest(options = {}) {
+  const { condenseToolText } = options
+  if (typeof condenseToolText !== 'function') return pruneOldToolResults(options)
+  const plan = pruneOldToolResults({ ...options, planOnly: true })
+  const candidates = Array.isArray(plan.pruneCandidates) ? plan.pruneCandidates : []
+  const digestForSeq = new Map()
+  const signal = options.signal
+  const maxCandidates = Number.isFinite(options.maxCandidates) && options.maxCandidates > 0 ? Math.min(24, Math.floor(options.maxCandidates)) : 8
+  const totalTimeoutMs = Number.isFinite(options.totalTimeoutMs) && options.totalTimeoutMs > 0 ? Math.min(30_000, Math.floor(options.totalTimeoutMs)) : 30_000
+  const deadline = Date.now() + totalTimeoutMs
+  for (const candidate of candidates.slice(0, maxCandidates)) {
+    if (signal?.aborted) break
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    if (typeof candidate.text !== 'string' || candidate.text === '') continue
+    const cleanedText = cleanPromptText(candidate.text, { untrusted: true })
+    try {
+      const res = await condenseToolText({ seq: candidate.seq, text: cleanedText, signal, timeoutMs: remaining })
+      if (signal?.aborted) break
+      if (res && res.ok === true && typeof res.text === 'string' && res.text.trim() !== '') {
+        const cleaned = cleanPromptText(res.text.trim(), { untrusted: true }).split('\n').map(part => part.trim()).filter(Boolean).join(' ')
+        if (cleaned !== '') digestForSeq.set(candidate.seq, cleaned)
+      }
+    } catch { /* 单条失败回退原有占位 */ }
+  }
+  return pruneOldToolResults({ ...options, digestForSeq, candidateItemsOverride: plan._items })
 }

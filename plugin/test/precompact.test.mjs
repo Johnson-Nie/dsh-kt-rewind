@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { createPrecompactManager, sameSeqList } from '../lib/precompact.mjs'
+import { createPrecompactManager, measurePressureSignals, sameSeqList, PRESSURE_WARN_MEDIA_BYTES, PRESSURE_WARN_STEP_THRESHOLD } from '../lib/precompact.mjs'
 
 function deferred() {
   let resolve
@@ -23,6 +23,34 @@ function makeManager(overrides = {}) {
 }
 
 describe('createPrecompactManager（后台预写草稿安全状态机）', () => {
+  it('C′ 三路观测各自可独立开关：关掉某一路只少该路预警，其余计量仍返回', () => {
+    const steps = Array.from({ length: PRESSURE_WARN_STEP_THRESHOLD }, (_, i) => ({ type: 'assistant/message', seq: i + 1, data: { message: { content: [] } } }))
+    const image = { type: 'user/message', seq: 999, data: { role: 'user', content: [{ type: 'image', attachment: { bytes: PRESSURE_WARN_MEDIA_BYTES } }] } }
+    const events = [...steps, image]
+    const session = { surface: { nodes: events.map(e => e.seq) }, eventAt: seq => events.find(e => e.seq === seq) }
+    const tokenMeter = { measure: () => ({ projectedTokens: 9000, contextWindow: 10000 }) }
+    const all = measurePressureSignals({ session, events, tokenMeter })
+    assert.equal(all.warnings.length, 3)
+    const noSteps = measurePressureSignals({ session, events, tokenMeter, warnSteps: false })
+    assert.equal(noSteps.warnings.length, 2)
+    assert.equal(noSteps.warnings.some(w => w.includes('步数')), false)
+    assert.equal(noSteps.stepsSinceCheckpoint, PRESSURE_WARN_STEP_THRESHOLD)
+    const noImages = measurePressureSignals({ session, events, tokenMeter, warnImages: false })
+    assert.equal(noImages.warnings.some(w => w.includes('图片媒体')), false)
+    assert.equal(noImages.mediaBytes, PRESSURE_WARN_MEDIA_BYTES)
+    const noTokens = measurePressureSignals({ session, events, tokenMeter, warnTokens: false })
+    assert.equal(noTokens.warnings.some(w => w.includes('tokens')), false)
+    assert.equal(noTokens.tokenRatio, 0.9)
+  })
+
+  it('小窗口/低阈值时提前量按阈值比例收敛，不因固定 60k 提前量误触发', () => {
+    const env = makeManager()
+    assert.equal(env.manager.maybeStart({ sessionId: 'small', contextTokens: 500, triggerTokens: 51200, shadowedSeqs: [1, 2] }).reason, 'below-lead')
+    assert.equal(env.manager.maybeStart({ sessionId: 'small', contextTokens: 38000, triggerTokens: 51200, shadowedSeqs: [1, 2] }).reason, 'below-lead')
+    const r = env.manager.maybeStart({ sessionId: 'small', contextTokens: 38500, triggerTokens: 51200, shadowedSeqs: [1, 2] })
+    assert.equal(r.started, true)
+  })
+
   it('未开启替代原生压缩或低于提前量时不启动，达到提前量后后台启动且不抛未处理拒绝', async () => {
     const env = makeManager()
     const disabledEnv = makeManager({ live: { compactReplaceNative: false } })
