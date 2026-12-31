@@ -113,10 +113,23 @@ export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focu
     const close = docText.indexOf('</user-hard-rules>', open)
     const inner = close > open ? docText.slice(open + '<user-hard-rules>'.length, close) : docText.slice(open + '<user-hard-rules>'.length)
     const lines = inner.split('\n').map(line => line.trim()).filter(Boolean).filter(line => !line.startsWith('以下为用户亲口'))
+    const normalizeLine = (line) => {
+      let t = String(line ?? '').trim()
+      if (t !== '' && '-*+•'.includes(t[0]) && (t[1] === ' ' || t[1] === '\t')) t = t.slice(1).trimStart()
+      return t.replace(/\s+/gu, ' ')
+    }
+    const existingLineKeys = new Set()
+    for (const entry of entriesByText.values()) {
+      for (const part of String(entry.text ?? '').split('\n')) {
+        const keyLine = normalizeLine(part)
+        if (keyLine !== '') existingLineKeys.add(keyLine)
+      }
+    }
     for (const line of lines) {
       let t = line
       if (t !== '' && '-*+•'.includes(t[0]) && (t[1] === ' ' || t[1] === '\t')) t = t.slice(1).trimStart()
-      if (t !== '') putCandidate(entriesByText, t, null, 'carried')
+      if (t.startsWith('【本次压缩指定保留重点】')) t = t.slice('【本次压缩指定保留重点】'.length).trim()
+      if (t !== '' && !existingLineKeys.has(normalizeLine(t))) putCandidate(entriesByText, t, null, 'carried')
     }
   }
   // 仍挂在 surface 上的压缩交接文档里记录的上一轮 ruleSeqs → 回源 allEvents 完整原话。

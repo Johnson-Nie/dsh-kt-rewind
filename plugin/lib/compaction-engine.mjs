@@ -282,8 +282,9 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
     const id = sessionId === undefined || sessionId === null ? undefined : String(sessionId)
     if (Number.isFinite(window) && window > 0 && id !== undefined) {
       activeContextWindows.set(id, window)
+      if (modelWindowOverrides.has(id) && modelWindowOverrides.get(id) !== window) modelWindowOverrides.delete(id)
     } else {
-      if (id !== undefined) activeContextWindows.delete(id)
+      if (id !== undefined) { activeContextWindows.delete(id); modelWindowOverrides.delete(id) }
     }
   }
   const warnNoEngineOnce = (message) => {
