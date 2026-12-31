@@ -35,9 +35,20 @@ function surfaceKeyOf(session) {
  * @param {any} session - 会话。
  * @returns {any | undefined} TokenMeasurement / contextPressure 结果。
  */
-export function measureContextTokens(tokenMeter, session) {
+function modelIdentityOf(session) {
+  try {
+    const header = typeof session?.requestHeader === 'function' ? session.requestHeader() : undefined
+    const cfg = header?.config ?? header
+    const p = cfg?.provider ?? ''
+    const m = cfg?.model ?? ''
+    if (p !== '' || m !== '') return `${p}/${m}`
+  } catch { /* 无 header */ }
+  return ''
+}
+
+export function measureContextTokens(tokenMeter, session, modelKey) {
   if (!tokenMeter || !session || typeof session !== 'object') return undefined
-  const key = surfaceKeyOf(session)
+  const key = `${surfaceKeyOf(session)}|${modelKey ?? modelIdentityOf(session)}`
   const cached = tokenMeasurementCache.get(session)
   if (cached && cached.key === key && cached.meter === tokenMeter) return cached.value
   let value

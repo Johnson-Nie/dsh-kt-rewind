@@ -273,6 +273,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
   // 各会话 contextWindow：由 agent/pre-step 的 precompactTick 按 sessionId 就地写入，
   // 避免在 config getter 里全量扫描会话、或在主/子会话交替时串用另一个会话的窗口。
   const activeContextWindows = new Map()
+  const modelWindowOverrides = new Map()
   // 按会话隔离压缩阈值窗口：用 AsyncLocalStorage 把当前宿主方法调用的会话 ID 绑定到整条异步调用链，
   // config getter 只读本调用链的会话窗口，不再依赖“最近一次 pre-step”的全局值。
   const sessionALS = new AsyncLocalStorage()
@@ -306,6 +307,8 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
 
   function readContextWindow(session) {
     try {
+      const id = session?.id !== undefined ? String(session.id) : undefined
+      if (id !== undefined && modelWindowOverrides.has(id)) return modelWindowOverrides.get(id)
       const tm = getTokenMeter()
       const pressure = measureContextTokens(tm, session)
       if (pressure && Number.isFinite(pressure.contextWindow) && pressure.contextWindow > 0) return pressure.contextWindow
@@ -375,7 +378,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
                 const signal = args.find(arg => arg && typeof arg === 'object' && typeof arg.aborted === 'boolean' && typeof arg.addEventListener === 'function')
                 const info = await llm.resolveModelInfo(provider, model, signal)
                 const newWindow = info?.context?.contextWindow
-                if (Number.isFinite(newWindow) && newWindow > 0) activeContextWindows.set(sessionId, newWindow)
+                if (Number.isFinite(newWindow) && newWindow > 0) { modelWindowOverrides.set(sessionId, newWindow); activeContextWindows.set(sessionId, newWindow) }
               }
             } catch { /* 解析失败保留原窗口/降级原生 */ }
           }
@@ -527,7 +530,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         // 绝对阈值按当前触发会话窗口换算；窗口未知时降级原生，不猜测。
         const storeSessionId = sessionALS.getStore()
         const configSessionId = typeof storeSessionId === 'string' && storeSessionId !== '' ? storeSessionId : undefined
-        const window = tokens > 0 && configSessionId !== undefined ? (activeContextWindows.get(configSessionId) ?? 0) : 0
+        const window = tokens > 0 && configSessionId !== undefined ? ((modelWindowOverrides.get(configSessionId) ?? activeContextWindows.get(configSessionId)) ?? 0) : 0
         const key = `${configSessionId ?? ''}:${percent}:${tokens}:${window}:${String(baseConfig?.thresholdRatio)}`
         if (configCache.key !== key) {
           configCache = { key, config: buildThresholdAdjustedConfig(baseConfig, { percent, tokens, contextWindow: window }) }

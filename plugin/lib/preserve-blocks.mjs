@@ -113,12 +113,11 @@ export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focu
     const close = docText.indexOf('</user-hard-rules>', open)
     const inner = close > open ? docText.slice(open + '<user-hard-rules>'.length, close) : docText.slice(open + '<user-hard-rules>'.length)
     const lines = inner.split('\n').map(line => line.trim()).filter(Boolean).filter(line => !line.startsWith('以下为用户亲口'))
-    const stripped = lines.map(line => {
+    for (const line of lines) {
       let t = line
       if (t !== '' && '-*+•'.includes(t[0]) && (t[1] === ' ' || t[1] === '\t')) t = t.slice(1).trimStart()
-      return t
-    }).filter(Boolean)
-    if (stripped.length > 0) putCandidate(entriesByText, stripped.join('\n'), null, 'carried')
+      if (t !== '') putCandidate(entriesByText, t, null, 'carried')
+    }
   }
   // 仍挂在 surface 上的压缩交接文档里记录的上一轮 ruleSeqs → 回源 allEvents 完整原话。
   const prevRuleSeqs = new Set()
