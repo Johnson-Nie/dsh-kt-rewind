@@ -363,6 +363,22 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         if (Number.isFinite(win) && win > 0) activeContextWindows.set(sessionId, win)
       }
       const invoke = async () => {
+        // 切模型时按新 header 的 provider/model 解析新窗口，避免 tokens 阈值继续用旧模型窗口换算。
+        if (sessionId !== undefined && (methodName === 'compactPressure' || methodName === 'compactStepPressure')) {
+          const headerArg = args[1]
+          const provider = headerArg?.provider ?? headerArg?.config?.provider
+          const model = headerArg?.model ?? headerArg?.config?.model
+          if (typeof provider === 'string' && provider !== '' && typeof model === 'string' && model !== '') {
+            try {
+              const llm = ctx.get('llm')
+              if (llm && typeof llm.resolveModelInfo === 'function') {
+                const info = await llm.resolveModelInfo(provider, model)
+                const newWindow = info?.context?.contextWindow
+                if (Number.isFinite(newWindow) && newWindow > 0) activeContextWindows.set(sessionId, newWindow)
+              }
+            } catch { /* 解析失败保留原窗口/降级原生 */ }
+          }
+        }
         const nestedState = pruneALS.getStore()
         const state = nestedState ?? { compacted: false }
         const surfaceBefore = Array.isArray(session?.surface?.nodes) ? session.surface.nodes.join(',') : undefined

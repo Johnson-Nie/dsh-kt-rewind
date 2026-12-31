@@ -1605,7 +1605,11 @@ export async function apply(ctx, config = {}) {
       if (tokens[0] === 'recall') {
         const rest = tokens.slice(1)
         if (rest.length === 0) return { kind: 'error', text: 'kt-rewind recall: 用法：/kt-rewind recall <seq|关键词>' }
-        if (rest.length === 1 && /^\d+$/u.test(rest[0])) return handleRecall(session, { seq: Number(rest[0]) })
+        if (/^\d+$/u.test(rest[0])) {
+          const offsetToken = rest.slice(1).find(token => token.startsWith('offset='))
+          const offset = offsetToken !== undefined && /^\d+$/u.test(offsetToken.slice(7)) ? Number(offsetToken.slice(7)) : undefined
+          return handleRecall(session, { seq: Number(rest[0]), ...(offset !== undefined ? { offset } : {}) })
+        }
         return handleRecall(session, { query: rest.join(' ') })
       }
       if (tokens.length === 1 && /^\d+$/u.test(tokens[0])) {

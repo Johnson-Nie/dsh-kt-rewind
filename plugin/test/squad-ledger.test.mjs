@@ -55,7 +55,7 @@ describe('squad-ledger 指纹与复用', () => {
     // 未跟踪文件也改变指纹
     fs.writeFileSync(path.join(repo, 'new.txt'), 'x\n')
     assert.notEqual(computeFingerprint(repo).fingerprint, fp0.fingerprint)
-    assert.equal(checkReuse({ ledger, cwd: repo, command: 'npm test' }).reusable, false)
+    assert.equal(checkReuse({ ledger, cwd: repo, command: 'npm test' }).reusable, true, 'scope=[a.txt] 的记录不受 scope 外未跟踪文件影响')
   })
 
   it('非 git 目录退回文件内容哈希并支持 scope 过滤', () => {

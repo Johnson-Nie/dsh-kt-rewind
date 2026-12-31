@@ -79,15 +79,21 @@ export function computeFingerprint(cwd = process.cwd(), { scope } = {}) {
       head = git(abs, ['rev-parse', 'HEAD'], { buffer: false }).trim()
     } catch { /* 无提交仓库按 unborn 处理 */ }
     let diff = Buffer.alloc(0)
+    let trackedTree = ''
+    const pathArgs = scopes.length > 0 ? ['--', ...scopes] : []
     try {
-      diff = git(abs, head === 'unborn' ? ['diff', '--binary'] : ['diff', 'HEAD', '--binary'])
+      trackedTree = head === 'unborn' ? '' : git(abs, ['ls-tree', '-r', 'HEAD', ...pathArgs], { buffer: false })
+    } catch { trackedTree = '' }
+    try {
+      diff = git(abs, head === 'unborn' ? ['diff', '--binary', ...pathArgs] : ['diff', 'HEAD', '--binary', ...pathArgs])
     } catch { diff = Buffer.alloc(0) }
     let untracked = []
     try {
-      const out = git(abs, ['ls-files', '--others', '--exclude-standard', '-z'], { buffer: false })
+      const out = git(abs, ['ls-files', '--others', '--exclude-standard', '-z', ...pathArgs], { buffer: false })
       untracked = out.split('\0').filter(Boolean).sort().map((rel) => hashFileOrStat(path.join(abs, rel), rel))
     } catch { untracked = [] }
-    const fingerprint = sha256Hex(JSON.stringify({ v: 1, git: true, head, diff: sha256Hex(diff), untracked }))
+    // 有 scope 时只按 scope 内跟踪树/改动/未跟踪文件算指纹；无 scope 保持整仓 HEAD 指纹。
+    const fingerprint = sha256Hex(JSON.stringify({ v: 1, git: true, head: scopes.length > 0 ? undefined : head, tree: scopes.length > 0 ? trackedTree : undefined, diff: sha256Hex(diff), untracked }))
     return { fingerprint, git: true, cwd: abs }
   }
 
@@ -159,9 +165,19 @@ export function checkReuse({ ledger, cwd = process.cwd(), command, scope } = {})
   const entries = readLedger(target).filter(e => e && e.command === command && Number(e.exitCode) === 0 && (typeof e.cwd !== 'string' || e.cwd === fp.cwd))
   let hit = null
   if (fp.git) {
-    for (let i = entries.length - 1; i >= 0; i--) {
-      if (entries[i].git === false || entries[i].scope !== undefined && Array.isArray(entries[i].scope) && entries[i].scope.length > 0 && entries[i].git === undefined) continue
-      if (entries[i].fingerprint === fp.fingerprint) { hit = entries[i]; break }
+    if (normalizeScope(scope).length > 0) {
+      for (let i = entries.length - 1; i >= 0; i--) if (entries[i].fingerprint === fp.fingerprint) { hit = entries[i]; break }
+    } else {
+      const scopedFps = new Map()
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const e = entries[i]
+        if (e.git === false) continue
+        const sc = normalizeScope(e.scope)
+        if (sc.length === 0) { if (e.fingerprint === fp.fingerprint) { hit = e; break } continue }
+        const key = JSON.stringify(sc)
+        if (!scopedFps.has(key)) scopedFps.set(key, computeFingerprint(cwd, { scope: sc }).fingerprint)
+        if (e.fingerprint === scopedFps.get(key)) { hit = e; break }
+      }
     }
   } else {
     const explicitScope = normalizeScope(scope)
