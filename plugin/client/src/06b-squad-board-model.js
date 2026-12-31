@@ -5,6 +5,114 @@
 
       var SQUAD_EMPTY_TITLE = '当前没有小队'
       var SQUAD_EMPTY_DESC = '启用 squad 预设后，成员、任务和台账会显示在这里。'
+      var SQUAD_DIRECT_MAX_CHARS = 4000
+
+      /** 成员行监控徽标：只认 monitor 的 paused / stalled；无状态返回 null（不显示异常）。 */
+      function squadMonitorBadgeOf(status) {
+        if (status === 'paused') return { status: 'paused', label: '配额暂停', tone: 'danger' }
+        if (status === 'stalled') return { status: 'stalled', label: '无响应', tone: 'warn' }
+        return null
+      }
+
+      function squadDirectIdleState(notice) {
+        return { targetId: '', targetName: '', draft: '', sending: false, error: '', notice: typeof notice === 'string' ? notice : '' }
+      }
+
+      function squadDirectOpen(member) {
+        var id = member && typeof member.id === 'string' ? member.id : ''
+        var name = member && typeof member.name === 'string' && member.name !== '' ? member.name : '成员'
+        return id === '' ? squadDirectIdleState('') : { targetId: id, targetName: name, draft: '', sending: false, error: '', notice: '' }
+      }
+
+      function squadDirectDraft(state, draft) {
+        return Object.assign({}, state, { draft: String(draft === undefined || draft === null ? '' : draft), error: '' })
+      }
+
+      function squadDirectSending(state) {
+        return Object.assign({}, state, { sending: true, error: '' })
+      }
+
+      function squadDirectFailure(state, error) {
+        return Object.assign({}, state, { sending: false, error: String(error === undefined || error === null || error === '' ? '发送失败' : error) })
+      }
+
+      function squadDirectSuccess(state, data) {
+        var name = state && state.targetName ? state.targetName : '成员'
+        var trace = data && data.trace && typeof data.trace === 'object' ? data.trace : null
+        var notice = '已发送给 ' + name
+        if (trace) {
+          notice += trace.recorded
+            ? ' · 已写入任务留痕'
+            : ' · 留痕未写入' + (trace.error ? '：' + formatRemoteError(trace.error) : '')
+        }
+        return squadDirectIdleState(notice)
+      }
+
+      /** 校验并归一化直连文本（与 Host squad-direct 同口径：trim、非空、上限 4000 字）。 */
+      function normalizeSquadDirectText(text) {
+        var value = String(text === undefined || text === null ? '' : text).trim()
+        if (value === '') return { ok: false, error: '消息不能为空' }
+        if (value.length > SQUAD_DIRECT_MAX_CHARS) {
+          return { ok: false, error: '消息过长（' + value.length + ' 字），上限 ' + SQUAD_DIRECT_MAX_CHARS + ' 字' }
+        }
+        return { ok: true, text: value }
+      }
+
+      /** 生成 squadDirectSend tidyCall 入参；目标或会话缺失时安全拒绝。 */
+      function buildSquadDirectSendPayload(rootSessionId, targetAgentId, text) {
+        var rootId = typeof rootSessionId === 'string' ? rootSessionId.trim() : ''
+        var targetId = typeof targetAgentId === 'string' ? targetAgentId.trim() : ''
+        if (rootId === '') return { ok: false, error: '缺少小队会话标识' }
+        if (targetId === '') return { ok: false, error: '缺少成员目标' }
+        var normalized = normalizeSquadDirectText(text)
+        if (!normalized.ok) return normalized
+        return { ok: true, payload: { op: 'squadDirectSend', rootSessionId: rootId, targetAgentId: targetId, text: normalized.text } }
+      }
+
+      /** 解析 tidyCall 外层 RemoteResult 与内层 {ok,json}；失败保留具体错误。 */
+      function parseSquadDirectSendResult(raw) {
+        var outcome = normalizeRemoteOutcome(raw)
+        if (!outcome.ok) return { ok: false, error: outcome.error }
+        var value = outcome.value || {}
+        if (value.ok === false) return { ok: false, error: value.error || '发送失败' }
+        var data = {}
+        if (typeof value.json === 'string') {
+          if (value.json !== '') {
+            try { data = JSON.parse(value.json) } catch { return { ok: false, error: '响应 JSON 解析失败' } }
+          }
+        } else if (value.json && typeof value.json === 'object') {
+          data = value.json
+        }
+        return { ok: true, data: data }
+      }
+
+      /**
+       * 提交直连消息：校验 → sending → 调用发送函数 → 成功清输入并留 notice / 失败保留草稿与具体错误。
+       * @returns {Promise<{ ok: boolean, sent: boolean, error: string, state: any }>}
+       */
+      function submitSquadDirectMessage(state, rootSessionId, sendFn) {
+        var current = state && typeof state === 'object' ? state : squadDirectIdleState('')
+        var built = buildSquadDirectSendPayload(rootSessionId, current.targetId, current.draft)
+        if (!built.ok) {
+          return Promise.resolve({ ok: false, sent: false, error: built.error, state: squadDirectFailure(current, built.error) })
+        }
+        if (typeof sendFn !== 'function') {
+          return Promise.resolve({ ok: false, sent: false, error: '发送服务不可用', state: squadDirectFailure(current, '发送服务不可用') })
+        }
+        var sending = squadDirectSending(current)
+        var pending
+        try { pending = Promise.resolve(sendFn(built.payload)) } catch (caught) { pending = Promise.reject(caught) }
+        return pending.then(function (result) {
+          if (result && result.ok) {
+            return { ok: true, sent: true, error: '', state: squadDirectSuccess(sending, result.data) }
+          }
+          var error = result && typeof result.error === 'string' && result.error !== '' ? result.error : '发送失败'
+          return { ok: false, sent: false, error: error, state: squadDirectFailure(sending, error) }
+        }, function (caught) {
+          var error = formatRemoteError(caught)
+          return { ok: false, sent: false, error: error, state: squadDirectFailure(sending, error) }
+        })
+      }
 
       function squadToneOf(status) {
         if (status === 'running' || status === 'in_progress') return 'accent'
@@ -132,6 +240,87 @@
         }
       }
 
+      function renderSquadMembersColumn(createElement, vm, ui) {
+        var handlers = ui && typeof ui === 'object' ? ui : {}
+        var message = handlers.message && typeof handlers.message === 'object' ? handlers.message : squadDirectIdleState('')
+        var rows = vm.columns.members.map(function (member) {
+          var badges = [
+            createElement('span', { key: 'role', className: 'kt-r-badge kt-r-badge-' + (member.role === 'lead' ? 'cyan' : 'neutral') }, member.roleLabel),
+            createElement('span', { key: 'status', className: 'kt-r-badge kt-r-badge-' + member.statusTone }, member.statusLabel),
+          ]
+          if (member.monitorBadge) {
+            badges.push(createElement('span', {
+              key: 'monitor',
+              className: 'kt-r-badge kt-r-badge-' + member.monitorBadge.tone,
+              'data-squad-monitor': member.monitorBadge.status,
+              'aria-label': '监控状态：' + member.monitorBadge.label,
+            }, member.monitorBadge.label))
+          }
+          var messageNode = null
+          if (member.canMessage && message.targetId === member.id) {
+            var sending = message.sending === true
+            messageNode = createElement('div', { className: 'kt-r-squad-msg', 'data-squad-msg-form': member.id },
+              createElement('input', {
+                type: 'text',
+                className: 'kt-r-squad-msg-input kt-r-input',
+                'aria-label': '发给 ' + member.name + ' 的消息',
+                placeholder: '输入消息',
+                value: typeof message.draft === 'string' ? message.draft : '',
+                disabled: sending,
+                onChange: function (event) {
+                  if (typeof handlers.onDraft === 'function') handlers.onDraft(event && event.target ? event.target.value : '')
+                },
+                onKeyDown: function (event) {
+                  if (event && event.key === 'Enter' && !event.shiftKey) {
+                    if (event.preventDefault) event.preventDefault()
+                    if (!sending && typeof handlers.onSubmit === 'function') handlers.onSubmit()
+                  }
+                },
+              }),
+              createElement('div', { className: 'kt-r-squad-msg-actions' },
+                createElement('button', {
+                  type: 'button',
+                  className: 'kt-r-squad-msg-send kt-r-btn kt-r-btn-primary',
+                  disabled: sending,
+                  onClick: function () { if (!sending && typeof handlers.onSubmit === 'function') handlers.onSubmit() },
+                }, sending ? '发送中…' : '发送'),
+                createElement('button', {
+                  type: 'button',
+                  className: 'kt-r-squad-msg-cancel kt-r-btn',
+                  disabled: sending,
+                  onClick: function () { if (typeof handlers.onCancel === 'function') handlers.onCancel() },
+                }, '取消')),
+              message.error ? createElement('div', { className: 'kt-r-squad-msg-error', role: 'alert' }, message.error) : null)
+          } else if (member.canMessage) {
+            messageNode = createElement('button', {
+              type: 'button',
+              className: 'kt-r-squad-msg-open kt-r-btn kt-r-btn-sm',
+              'aria-label': member.messageAriaLabel,
+              title: member.messageAriaLabel,
+              onClick: function () { if (typeof handlers.onOpen === 'function') handlers.onOpen(member) },
+            }, '发消息')
+          }
+          return createElement('div', { key: 'squad-member-' + member.id, className: 'kt-r-squad-row', 'data-squad-member': member.id },
+            createElement('div', { className: 'kt-r-squad-rowtop' },
+              createElement('span', { className: 'kt-r-squad-name', title: member.id }, member.name),
+              badges),
+            createElement('div', { className: 'kt-r-squad-meta' }, member.presetLabel + ' · ' + member.modelLabel),
+            createElement('div', { className: 'kt-r-squad-task' }, (member.taskId ? '认领：' : '') + member.taskLabel),
+            createElement('div', { className: 'kt-r-squad-activity' }, '最近活动 ' + member.activityLabel),
+            messageNode ? createElement('div', { className: 'kt-r-squad-msgwrap' }, messageNode) : null)
+        })
+        var notice = message.notice ? createElement('div', { className: 'kt-r-squad-msg-notice', role: 'status' }, message.notice) : null
+        return createElement('section', { key: 'squad-col-members', className: 'kt-r-card kt-r-squad-col', 'aria-label': '成员' },
+          createElement('div', { className: 'kt-r-card-head' },
+            createElement('div', { className: 'kt-r-card-title' }, '成员'),
+            createElement('span', { className: 'kt-r-squad-count' }, String(vm.summary.members))),
+          notice,
+          rows.length > 0
+            ? createElement('div', { className: 'kt-r-squad-list' }, rows)
+            : createElement('div', { className: 'kt-r-squad-none' }, '暂无成员'))
+      }
+
+
       /**
        * projection.squad → 三栏只读 view-model。
        * @param {any} snapshot
@@ -156,6 +345,7 @@
           var taskId = typeof member.taskId === 'string' && member.taskId !== '' ? member.taskId : ''
           var taskSubject = typeof member.taskSubject === 'string' ? member.taskSubject : ''
           var hasTask = taskId !== ''
+          var monitorStatus = member.monitorStatus === 'paused' || member.monitorStatus === 'stalled' ? member.monitorStatus : ''
           return {
             id: id,
             name: name,
@@ -169,6 +359,10 @@
             taskId: taskId,
             taskLabel: hasTask ? taskId + (taskSubject ? ' · ' + squadText(taskSubject, 64) : '') : '未认领任务',
             activityLabel: formatSquadRelativeTime(member.recentAt, now),
+            monitorStatus: monitorStatus,
+            monitorBadge: squadMonitorBadgeOf(monitorStatus),
+            canMessage: role !== 'lead' && id !== '',
+            messageAriaLabel: '给成员 ' + name + ' 发消息',
           }
         })
 

@@ -111,6 +111,7 @@ export function createSquadBoardHost(options = {}) {
   const now = typeof options.now === 'function' ? options.now : () => Date.now()
   const appendRecord = typeof options.appendRecord === 'function' ? options.appendRecord : appendPluginRecord
   const timers = options.timers ?? { setTimeout, clearTimeout, setInterval, clearInterval }
+  const getMonitorStates = typeof options.getMonitorStates === 'function' ? options.getMonitorStates : () => ({})
   /** @type {Map<string, { lastKey: string, lastAppendAt: number, pending: any }>} */
   const roots = new Map()
   let pollTimer = null
@@ -232,6 +233,15 @@ export function createSquadBoardHost(options = {}) {
     if (entry.pending && typeof entry.pending.unref === 'function') entry.pending.unref()
   }
 
+  /** @returns {Record<string, any>} Monitor 状态快照；服务不可用时安全降级为空。 */
+  function monitorStatesNow() {
+    try {
+      const states = getMonitorStates()
+      return states && typeof states === 'object' ? states : {}
+    } catch { /* 监控不可用 → 不显示异常徽标 */ }
+    return {}
+  }
+
   /**
    * 立即刷新一个 squad 根会话并（内容变化时）追加快照记录。
    * @param {any} rootSession
@@ -289,6 +299,7 @@ export function createSquadBoardHost(options = {}) {
       members: memberInputs,
       tasks: rawTasks,
       ledgerEntries,
+      monitorStates: monitorStatesNow(),
       now: now(),
     })
     const key = JSON.stringify({ ...snapshot, updatedAt: 0 })
@@ -374,6 +385,12 @@ export function createSquadBoardHost(options = {}) {
 
   return {
     refresh,
+    refreshRoot(rootId) {
+      const id = typeof rootId === 'string' ? rootId : ''
+      if (id === '') return null
+      const session = findSession(id)
+      return session ? refresh(session) : null
+    },
     tick,
     discoverRoots,
     dispose() {

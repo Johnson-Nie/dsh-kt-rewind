@@ -4,6 +4,7 @@ import { createHandoffHost } from './handoff-host.mjs'
 import { createSquadMode } from './squad-mode.mjs'
 import { createSquadBoardHost } from './squad-board-host.mjs'
 import { createSquadMonitor } from './squad-monitor.mjs'
+import { deliverUserDirectMessage } from './squad-direct.mjs'
 import { createSubagentModelSync } from './subagent-model-sync.mjs'
 import { createTidyHost } from './tidy-host.mjs'
 import { createToolStatusController } from './tool-status.mjs'
@@ -36,8 +37,16 @@ export function createHostServices(deps) {
   }
   // 小队 Live board（#7）：采集成员/任务板/台账快照为 ignorable 记录，projection.squad 折叠可重启恢复。
   let squadBoardHost = null
+  let squadMonitor = null
   try {
-    squadBoardHost = createSquadBoardHost({ ctx, dataDirOf, warn })
+    squadBoardHost = createSquadBoardHost({
+      ctx,
+      dataDirOf,
+      warn,
+      getMonitorStates: () => {
+        try { return squadMonitor?.getMemberStates?.() ?? {} } catch { return {} }
+      },
+    })
     ctx.effect(() => () => squadBoardHost?.dispose(), 'kt-rewind.squad-board.dispose')
   } catch (error) {
     warn(`squad-board init failed: ${messageOf(error)}`)
@@ -53,7 +62,7 @@ export function createHostServices(deps) {
   // 小队 Monitor：周期扫描任务板与会话活动，标记 stalled / 配额 paused 并通知队长。
   // 失败隔离：初始化异常仅告警，不影响回退、交接与整理主功能。
   try {
-    const squadMonitor = createSquadMonitor({ ctx, getLive, warn })
+    squadMonitor = createSquadMonitor({ ctx, getLive, warn })
     squadMonitor.start()
     ctx.effect(() => () => squadMonitor.dispose(), 'kt-rewind.squad-monitor.dispose')
   } catch (error) {
@@ -109,5 +118,68 @@ export function createHostServices(deps) {
       return { ok: false, error: messageOf(error) }
     }
   }
-  return { handoffHost, tidyHost, contextGuardGet, contextGuardAction, toolStatus }
+  /** 按 session id 查 live agent（含 session），全部防御式。 */
+  function findLiveAgent(id) {
+    if (typeof id !== 'string' || id === '') return undefined
+    try {
+      const direct = ctx?.get?.('agents')?.get?.(id)
+      if (direct?.session) return direct
+    } catch { /* fall through */ }
+    try {
+      const session = ctx?.get?.('sessions')?.get?.(id)
+      if (session) return { id, session }
+    } catch { /* fall through */ }
+    try {
+      const list = ctx?.get?.('agents')?.list?.()
+      if (Array.isArray(list)) {
+        return list.find(item => String(item?.id ?? '') === id || String(item?.session?.header?.id ?? '') === id)
+      }
+    } catch { /* ignore */ }
+    return undefined
+  }
+  /**
+   * 用户直连小队成员（#10）：只允许从 squad 根会话发给自己的直接子成员；投递成功且留痕后刷新 board。
+   * @param {Record<string, any>} op - squadDirectSend 入参。
+   * @returns {Promise<{ok: true, json: string} | {ok: false, error: string}>}
+   */
+  const squadDirectSend = async (op = {}) => {
+    try {
+      const rootSessionId = typeof op?.rootSessionId === 'string' ? op.rootSessionId.trim() : ''
+      const targetAgentId = typeof op?.targetAgentId === 'string' ? op.targetAgentId.trim() : ''
+      if (rootSessionId === '') return { ok: false, error: '缺少小队会话标识' }
+      const rootAgent = findLiveAgent(rootSessionId)
+      const rootHeader = rootAgent?.session?.header
+      if (!rootAgent || !rootHeader) return { ok: false, error: '找不到小队队长会话' }
+      if (rootHeader.agentPreset !== 'squad' || rootHeader.parentSession) {
+        return { ok: false, error: '只有小队根会话可以向成员发送直连消息' }
+      }
+      if (targetAgentId === '') return { ok: false, error: '缺少成员目标' }
+      if (targetAgentId === rootSessionId) return { ok: false, error: '不能向队长自身发送直连消息' }
+      const target = findLiveAgent(targetAgentId)
+      if (!target?.session?.header) return { ok: false, error: '找不到目标成员，或该成员不属于当前小队' }
+      const parentId = String(target.session.header.parentSession ?? target.session.header.parentId ?? '')
+      if (parentId !== rootSessionId) return { ok: false, error: '目标成员不属于当前小队' }
+      const result = await deliverUserDirectMessage({
+        ctx,
+        rootAgent,
+        targetAgentId,
+        text: op?.text,
+        ...(typeof op?.requestId === 'string' && op.requestId !== '' ? { requestId: op.requestId } : {}),
+        ...(typeof op?.now === 'number' && Number.isFinite(op.now) ? { now: op.now } : {}),
+      })
+      if (!result.ok) return { ok: false, error: result.error || '发送失败' }
+      let refreshed = false
+      if (result.trace?.recorded) {
+        try {
+          refreshed = Boolean(squadBoardHost?.refreshRoot?.(rootSessionId))
+        } catch (error) {
+          warn(`squad direct board refresh failed: ${messageOf(error)}`)
+        }
+      }
+      return { ok: true, json: JSON.stringify({ ...result, refreshed }) }
+    } catch (error) {
+      return { ok: false, error: messageOf(error) }
+    }
+  }
+  return { handoffHost, tidyHost, contextGuardGet, contextGuardAction, toolStatus, squadBoardHost, squadMonitor, squadDirectSend }
 }

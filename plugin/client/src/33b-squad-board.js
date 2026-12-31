@@ -1,8 +1,16 @@
       // ============================================================================
-      // client/src/33b-squad-board.js — 设置页「小队」只读三栏面板（成员 / 任务 / 台账证据）
+      // client/src/33b-squad-board.js — 设置页「小队」三栏面板（成员 / 任务 / 台账证据）
       // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
-      // 只读：不提供 steering / 认领 / 重试 / 编辑，仅订阅 sessions 列表里的 squad 投影。
+      // 仅订阅 sessions 列表里的 squad 投影；唯一写操作是成员行直连消息（#10），不提供 pause/kill/改派等 steering。
       // ============================================================================
+
+      function sendSquadDirectMessage(payload) {
+        return callTidy('tidyCall', [JSON.stringify(payload)]).then(function (raw) {
+          return parseSquadDirectSendResult(raw)
+        }, function (caught) {
+          return { ok: false, error: formatRemoteError(caught) }
+        })
+      }
 
       function useSquadBoardListState() {
         var list = runtime._sessions && runtime._sessions.list ? runtime._sessions.list : null
@@ -21,26 +29,6 @@
 
       function squadBadgeNode(key, label, tone) {
         return createElement('span', { key: key, className: 'kt-r-badge kt-r-badge-' + tone }, label)
-      }
-
-      function renderSquadMembersColumn(vm) {
-        var rows = vm.columns.members.map(function (member) {
-          return createElement('div', { key: 'squad-member-' + member.id, className: 'kt-r-squad-row', 'data-squad-member': member.id },
-            createElement('div', { className: 'kt-r-squad-rowtop' },
-              createElement('span', { className: 'kt-r-squad-name', title: member.id }, member.name),
-              createElement('span', { className: 'kt-r-badge kt-r-badge-' + (member.role === 'lead' ? 'cyan' : 'neutral') }, member.roleLabel),
-              createElement('span', { className: 'kt-r-badge kt-r-badge-' + member.statusTone }, member.statusLabel)),
-            createElement('div', { className: 'kt-r-squad-meta' }, member.presetLabel + ' · ' + member.modelLabel),
-            createElement('div', { className: 'kt-r-squad-task' }, (member.taskId ? '认领：' : '') + member.taskLabel),
-            createElement('div', { className: 'kt-r-squad-activity' }, '最近活动 ' + member.activityLabel))
-        })
-        return createElement('section', { key: 'squad-col-members', className: 'kt-r-card kt-r-squad-col', 'aria-label': '成员' },
-          createElement('div', { className: 'kt-r-card-head' },
-            createElement('div', { className: 'kt-r-card-title' }, '成员'),
-            createElement('span', { className: 'kt-r-squad-count' }, String(vm.summary.members))),
-          rows.length > 0
-            ? createElement('div', { className: 'kt-r-squad-list' }, rows)
-            : createElement('div', { className: 'kt-r-squad-none' }, '暂无成员'))
       }
 
       function renderSquadTasksColumn(vm) {
@@ -95,15 +83,33 @@
       function SquadBoardPanel() {
         var listState = useSquadBoardListState()
         var picked = pickSquadSession(listState, runtime._activeSessionId)
+        var messagePair = useState(squadDirectIdleState(''))
+        var messageState = messagePair[0]
+        var setMessageState = messagePair[1]
         var vm = buildSquadBoardViewModel(picked ? picked.snapshot : null, {
           now: Date.now(),
           sessionTitle: picked ? picked.title : '',
         })
+        var sessionId = vm.header.sessionId
+        useEffect(function () { setMessageState(squadDirectIdleState('')) }, [sessionId])
         if (!vm.hasSquad) {
           return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-empty': 'true' },
             createElement('div', { className: 'kt-r-empty' },
               createElement('div', { className: 'kt-r-empty-title' }, vm.emptyTitle),
               createElement('div', { className: 'kt-r-empty-desc' }, vm.emptyDesc)))
+        }
+        var ui = {
+          message: messageState,
+          onOpen: function (member) { setMessageState(squadDirectOpen(member)) },
+          onDraft: function (value) { setMessageState(function (previous) { return squadDirectDraft(previous, value) }) },
+          onCancel: function () { setMessageState(squadDirectIdleState('')) },
+          onSubmit: function () {
+            if (messageState.sending === true) return
+            setMessageState(squadDirectSending(messageState))
+            submitSquadDirectMessage(messageState, vm.header.sessionId, sendSquadDirectMessage).then(function (outcome) {
+              setMessageState(outcome.state)
+            })
+          },
         }
         return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-session': vm.header.sessionId },
           createElement('div', { className: 'kt-r-squad-head' },
@@ -113,7 +119,7 @@
               ? createElement('span', { className: 'kt-r-squad-updated' }, vm.header.updatedLabel)
               : null),
           createElement('div', { className: 'kt-r-squad-grid' },
-            renderSquadMembersColumn(vm),
+            renderSquadMembersColumn(createElement, vm, ui),
             renderSquadTasksColumn(vm),
             renderSquadLedgerColumn(vm)))
       }

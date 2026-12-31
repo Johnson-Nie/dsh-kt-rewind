@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto'
 import { searchEvidence } from './compaction.mjs'
 
 export async function registerHostSurface(deps) {
-  const { appendHideRangeRecord, archiveAndReplace, cancelManualCompaction, compactionSettingsInfo, contextGuardAction, contextGuardGet, contextPanelInfo, contextUsageInfo, ctx, drain, handleCommand, handleHandoff, handoffHost, performTruncation, performUndo, recordsFor, renderRecallHits, schedule, setCompactionSettings, setPreserveDocument, tidyHost, toolStatus, warn } = deps
+  const { appendHideRangeRecord, archiveAndReplace, cancelManualCompaction, compactionSettingsInfo, contextGuardAction, contextGuardGet, contextPanelInfo, contextUsageInfo, ctx, drain, handleCommand, handleHandoff, handoffHost, performTruncation, performUndo, recordsFor, renderRecallHits, schedule, setCompactionSettings, setPreserveDocument, squadDirectSend, tidyHost, toolStatus, warn } = deps
   ctx.commands.register({
     name: COMMAND_NAME,
     description: '对话上下文工具：原地回退、撤销回退、归档、压缩交接文档、证据检索、整理老对话、交接为新对话与兼容自检。',
@@ -287,6 +287,10 @@ export async function registerHostSurface(deps) {
           if (op.op === 'contextPanelGet') return await contextPanelInfo(typeof op.sessionId === 'string' ? op.sessionId : undefined)
           if (op.op === 'contextGuardGet') return contextGuardGet(op)
           if (op.op === 'contextGuardAction') return await contextGuardAction(op)
+          if (op.op === 'squadDirectSend') {
+            if (typeof squadDirectSend !== 'function') return { ok: false, error: '小队直连服务不可用' }
+            return await squadDirectSend(op)
+          }
           if (op.op === 'toolStatusGet') return { ok: true, json: JSON.stringify(toolStatus.getOverview(typeof op.sessionId === 'string' ? op.sessionId : '')) }
           if (op.op === 'toolStatusSetServer') {
             const out = await toolStatus.setServerEnabled(typeof op.sessionId === 'string' ? op.sessionId : '', typeof op.server === 'string' ? op.server : '', op.enabled === true)

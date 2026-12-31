@@ -33,6 +33,7 @@ export const squadMemberSchema = z.object({
   taskSubject: z.string().max(200).nullable(),
   taskStatus: nullableTaskStatusSchema,
   recentAt: nonNegativeInt.nullable(),
+  monitorStatus: z.enum(['stalled', 'paused']).nullable().optional(),
 })
 
 /** 任务阻塞项（指向被依赖任务）。 */
@@ -302,6 +303,13 @@ export function buildSquadSnapshot(input = {}) {
     })
   }
   const claimedTasks = new Map()
+  const monitorStates = input.monitorStates && typeof input.monitorStates === 'object' ? input.monitorStates : {}
+  for (const raw of rawMembers) {
+    const state = monitorStates[raw.id]
+    if (!state || typeof state !== 'object') continue
+    if (state.paused) raw.monitorStatus = 'paused'
+    else if (state.stalled) raw.monitorStatus = 'stalled'
+  }
   for (const task of board.tasks) {
     if (!task.ownerId) continue
     const list = claimedTasks.get(task.ownerId) ?? []
@@ -333,6 +341,7 @@ export function buildSquadSnapshot(input = {}) {
       taskSubject: primary ? primary.subject : null,
       taskStatus: primary ? primary.status : null,
       recentAt: raw.recentAt,
+      ...(raw.monitorStatus ? { monitorStatus: raw.monitorStatus } : {}),
     })
   }
   return squadSnapshotSchema.parse({

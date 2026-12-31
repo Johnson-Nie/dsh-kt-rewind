@@ -274,3 +274,56 @@ describe('squad-board 真实 Session / 投影集成', () => {
     }
   })
 })
+
+describe('squad-board monitor 状态合并（#10 成员行徽标）', () => {
+  it('stalled/paused 写入 snapshot.monitorStatus，恢复后字段消失；无状态/监控异常不出现异常字段', async () => {
+    const dataDir = await fs.mkdtemp(path.join(process.env.TMPDIR || '/tmp', 'kt-rewind-squad-monitor-'))
+    const world = makeFakeTeamWorld(dataDir)
+    const records = []
+    let states = {}
+    let throwOnRead = false
+    const host = createSquadBoardHost({
+      ctx: world.ctx,
+      dataDirOf: () => dataDir,
+      pollMs: 0,
+      refreshDelayMs: 5,
+      minAppendIntervalMs: 0,
+      now: () => NOW,
+      warn: () => {},
+      getMonitorStates: () => { if (throwOnRead) throw new Error('monitor offline'); return states },
+      appendRecord: (session, type, data) => { records.push({ sessionId: session.id, type, data }); return { type, data } },
+    })
+    try {
+      const first = host.refresh(world.root)
+      assert.equal(records.length, 1)
+      assert.equal(first.members.some(m => 'monitorStatus' in m), false)
+      assert.equal('monitorStatus' in first.members.find(m => m.id === 'root-1'), false)
+
+      states = {
+        'child-a': { paused: true, stalled: true },
+        'child-b': { stalled: true },
+        'child-c': { paused: false, stalled: false },
+      }
+      const second = host.refresh(world.root)
+      assert.equal(records.length, 2)
+      assert.equal(second.members.find(m => m.id === 'child-a').monitorStatus, 'paused')
+      assert.equal(second.members.find(m => m.id === 'child-b').monitorStatus, 'stalled')
+      assert.equal('monitorStatus' in second.members.find(m => m.id === 'child-c'), false)
+      assert.equal('monitorStatus' in second.members.find(m => m.id === 'child-d'), false)
+
+      // 监控恢复（空状态）→ 字段消失，并再次追加新快照。
+      states = { 'child-a': {}, 'child-b': { stalled: false }, 'child-c': {} }
+      const third = host.refresh(world.root)
+      assert.equal(records.length, 3)
+      assert.equal(third.members.some(m => 'monitorStatus' in m), false)
+
+      // 监控服务抛错 → 安全降级为无状态徽标。
+      throwOnRead = true
+      const fourth = host.refresh(world.root)
+      assert.equal(fourth.members.some(m => 'monitorStatus' in m), false)
+    } finally {
+      host.dispose()
+      await fs.rm(dataDir, { recursive: true, force: true })
+    }
+  })
+})
