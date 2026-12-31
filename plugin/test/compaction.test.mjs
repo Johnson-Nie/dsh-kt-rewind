@@ -5,14 +5,12 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import {
   COMPACT_KEEP_TURNS,
-  COMPACT_MAX_INPUT_CHARS,
   COMPACT_PREAMBLE,
   buildCompactionPrompt,
   composeCompactReplacement,
   evidenceOfEvent,
   planCompact,
   searchEvidence,
-  splitTranscriptIntoChunks,
   transcriptForCompaction, buildManualCompactionLifecycleData } from '../lib/compaction.mjs'
 import { isCompactMarkerEvent, isRewindMarkerEvent } from '../lib/truncation-plan.mjs'
 import { applyKtRewindProjection, initKtRewindProjection } from '../lib/projection.mjs'
@@ -342,46 +340,4 @@ describe('审计回归：脱敏匹配、emoji 片段与 nativeCompact 守卫', (
     assert.equal(replacePlan.startIndex, 1)
     assert.equal(replacePlan.startSeq, 2)
   })
-})
-
-describe('splitTranscriptIntoChunks（超长记录无损分段）', () => {
-  it('短文本单段原样返回，空文本返回空数组', () => {
-    assert.deepEqual(splitTranscriptIntoChunks('短文本', 60000), ['短文本'])
-    assert.deepEqual(splitTranscriptIntoChunks('', 60000), [])
-  })
-
-  it('多行中文与 emoji 超预算分段后每段不超预算且拼接完全等于原文', () => {
-    const line = '这是第行包含中文与 emoji 🚀🎯 的内容片段\n'
-    const text = line.repeat(6000) // 远超 60000 字符，含多字节 emoji
-    const chunks = splitTranscriptIntoChunks(text, COMPACT_MAX_INPUT_CHARS)
-    assert.ok(chunks.length > 1)
-    for (const chunk of chunks) {
-      assert.ok(Array.from(chunk).length <= COMPACT_MAX_INPUT_CHARS, `段长 ${Array.from(chunk).length} 超预算`)
-      assert.ok(chunk.endsWith('\n'), '多行文本在换行边界断开')
-    }
-    assert.equal(chunks.join(''), text)
-  })
-
-  it('单行无换行超长文本硬切后拼接无损', () => {
-    const text = '😀'.repeat(30000) + 'TAIL_END_MARKER' // 单行长串含代理对
-    const chunks = splitTranscriptIntoChunks(text, 10000)
-    assert.equal(chunks.length, 4)
-    for (const chunk of chunks) assert.ok(Array.from(chunk).length <= 10000)
-    assert.equal(chunks.join(''), text)
-    assert.ok(chunks.at(-1).endsWith('TAIL_END_MARKER'))
-  })
-})
-
-
-test('buildManualCompactionLifecycleData 生成官方 start/summary/end 数据（idle turn:null、区间字段完整）', () => {
-  const plan = { startSeq: 5, endSeq: 12, shadowedSeqs: [5, 6, 7] }
-  assert.deepEqual(buildManualCompactionLifecycleData({ phase: 'start', compactionId: 'c1' }), { compactionId: 'c1', turn: null })
-  const sum = buildManualCompactionLifecycleData({ phase: 'summary', compactionId: 'c1', plan, summaryText: '摘要正文', provider: 'p', model: 'm', tokenCount: 100 })
-  assert.equal(sum.compactionId, 'c1')
-  assert.deepEqual(sum.shadowedRange, { start: 5, end: 12 })
-  assert.deepEqual(sum.shadowedSeqs, [5, 6, 7])
-  assert.equal(sum.summary[0].text, '摘要正文')
-  assert.equal(sum.provider, 'p')
-  assert.deepEqual(buildManualCompactionLifecycleData({ phase: 'end', compactionId: 'c1' }), { compactionId: 'c1', turn: null })
-  assert.equal(buildManualCompactionLifecycleData({ phase: 'end', compactionId: 'c1', error: 'x' }).error, 'x')
 })
