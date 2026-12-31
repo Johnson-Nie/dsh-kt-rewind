@@ -478,10 +478,16 @@ export async function apply(ctx, config = {}) {
       } catch { return null }
     })()
     if (!shadowedSeqs) return
+    let modelKey = ''
+    try {
+      const hdr = typeof session.requestHeader === 'function' ? session.requestHeader() : undefined
+      const cfg = hdr?.config ?? hdr
+      modelKey = `${cfg?.provider ?? ''}/${cfg?.model ?? ''}`
+    } catch { modelKey = '' }
     precompact.maybeStart({
       sessionId: String(session.id), contextTokens, triggerTokens,
       modelContextWindow: contextWindow, batchTokens: live.compactSummaryBatchTokens,
-      shadowedSeqs,
+      shadowedSeqs, modelKey,
     })
   }
 

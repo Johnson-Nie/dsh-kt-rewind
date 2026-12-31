@@ -454,7 +454,13 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
               let progressMarkdown = ''
               let meta = {}
               if (live.precompactBackground !== false && precompact) {
-                const draft = await precompact.takeMatching({ sessionId, shadowedSeqs, timeoutMs: 90_000 })
+                let draftModelKey = ''
+                try {
+                  const hdr = typeof agent?.session?.requestHeader === 'function' ? agent.session.requestHeader() : undefined
+                  const cfg = hdr?.config ?? hdr
+                  draftModelKey = `${cfg?.provider ?? ''}/${cfg?.model ?? ''}`
+                } catch { draftModelKey = '' }
+                const draft = await precompact.takeMatching({ sessionId, shadowedSeqs, modelKey: draftModelKey || undefined, timeoutMs: 90_000 })
                 if (draft && typeof draft.markdown === 'string' && draft.markdown.trim() !== '') {
                   progressMarkdown = draft.markdown
                   meta = draft

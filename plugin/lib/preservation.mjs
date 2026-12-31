@@ -5,7 +5,7 @@
 //   引擎不用关键词正则猜语义。
 // - 引擎只做确定性的两件事：收集带显式“必须保留：/MUST KEEP:”标记的用户消息原话；
 //   从旧摘要/旧交接文档里机械搬运受保护两节。
-// 所有保留内容受总字符预算约束（优先最新项），超出预算时保留截断标记与原文检索提示。
+// 所有保留内容整条完整带入，不做预算省略、不按标题正则删文。
 
 import { COMPACT_SOURCE_KIND } from './constants.mjs'
 import { hasExplicitKeepLine, isGeneratedContextText } from './generated-docs.mjs'
@@ -22,12 +22,8 @@ const SUMMARY_CLOSE_TAG = /^<\/?(?:compacted-summary|summary)\b/i
 const HTML_COMMENT_LINE = /^<!--[\s\S]*-->$/
 
 /** 送入模型时单个工具结果保留的头/尾字符数。 */
-export const TOOL_RESULT_HEAD_CHARS = 1200
-export const TOOL_RESULT_TAIL_CHARS = 400
 /** 机械保留的单条内容最大字符数（超出时保留开头并注明原文位置）。 */
-export const PRESERVED_ITEM_MAX_CHARS = 6000
 /** 确定性保留附录的总字符预算（避免把摘要/压缩请求撑爆）。 */
-export const PRESERVATION_APPENDIX_MAX_CHARS = 3000
 
 /**
  * 把消息 content（字符串或 block 数组）转成纯文本。

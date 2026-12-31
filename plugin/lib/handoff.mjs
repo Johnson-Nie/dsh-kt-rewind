@@ -4,7 +4,7 @@
 // - 从会话事件里提取「真实对话记录」（只取 source.kind==='user' 的用户消息与
 //   助手文本；跳过宿主注入、插件标记、忽略记录与工具流水）。
 // - 生成 /handoff 规范的摘要提示词；模型不可用时生成最近对话节选（降级）。
-// - 脱敏、按 UTF-8 字节上限截断、拼装新会话首条消息与默认标题。
+// - 脱敏、按 UTF-8 字节上限告警（保留全文）、拼装新会话首条消息与默认标题。
 import { cleanPromptText, projectTrajectory, redactSecrets, renderDialogueView, renderFallbackExcerpt, sanitizeUntrustedText, SUMMARY_SPEC_TEXT } from './trajectory.mjs'
 
 export { redactSecrets, sanitizeUntrustedText }
@@ -248,7 +248,7 @@ export function buildFallbackHandoff(input) {
 }
 
 /**
- * 拼装新会话首条用户消息（交接正文 + 可选下一步任务），并做脱敏与字节上限截断。
+ * 拼装新会话首条用户消息（交接正文 + 可选下一步任务），并做脱敏与字节上限告警（保留全文）。
  * 来源会话 ID 固定写在 `## 交接` 开头的元信息行，方便新会话里的 agent 回去查原对话；
  * 字节截断从尾部裁剪，因此来源 ID 始终保留。
  * @param {{ handoff?: string, task?: string, sourceSessionId?: string, maxBytes?: number }} input - 输入。
