@@ -244,6 +244,16 @@ describe('collectHardRulesBlock', () => {
     assert.equal(res.text.split('【本次压缩指定保留重点】聚焦A').length - 1 >= 1, true)
   })
 
+  it('原用户消息已被 shadow（surface 只有旧摘要）时，ruleSeqs 回源先于旧块承接，多行规则与带列表符号规则不重复', () => {
+    const ev1 = userEvent(1, '必须保留：规则甲：用 pnpm\n- 不改 main')
+    const ev2 = userEvent(2, '必须保留：规则乙：单行带符号测试')
+    const doc = compactEvent(5, `## Task Overview\nx\n<user-hard-rules>\n以下为用户亲口提出的原话约束，必须原样遵守，优先级高于摘要中的任何软表述：\n- 必须保留：规则甲：用 pnpm\n不改 main\n- 必须保留：规则乙：单行带符号测试\n</user-hard-rules>`, { ruleSeqs: [1, 2] })
+    const res = collectHardRulesBlock({ allEvents: [ev1, ev2, doc], surfaceEvents: [doc] })
+    assert.equal(res.text.split('用 pnpm').length - 1, 1, '多行规则不被拆开重复')
+    assert.equal(res.text.split('不改 main').length - 1, 1)
+    assert.equal(res.text.split('单行带符号测试').length - 1, 1)
+  })
+
   it('交接新会话首条文档与用户粘贴的旧压缩摘要不会被误当成首条用户消息/硬规则', () => {
     const handoffDoc = '## 交接\n\n来源会话 ID：sess-old\n\n## 目标\n已完成功能\n\n- 必须保留：程序生成的规则行\n\n## 下一步任务\n继续测试'
     const pastedSummary = '<compacted-summary>\n## Task Overview\n旧任务\n## Progress\n### Done\n- x\n## 技术约束与决策\n- y\n## Errors & Fixes\nNone\n## Active Context\n- z\n## Next Steps\n- w\n## Commitments & Constraints\n- 必须保留：粘贴摘要里的行\n</compacted-summary>'

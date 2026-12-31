@@ -103,6 +103,23 @@ export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focu
     if (hasExplicitKeepLine(item.text)) putCandidate(entriesByText, item.text, item.seq, 'rule')
   }
 
+  // 仍挂在 surface 上的压缩交接文档里记录的上一轮 ruleSeqs → 回源 allEvents 完整原话。
+  const prevRuleSeqs = new Set()
+  for (const event of surface) {
+    if (!isCompactSummaryEvent(event)) continue
+    const meta = parseMetaFromText(userTextOf(event))
+    if (Array.isArray(meta?.ruleSeqs)) {
+      for (const seq of meta.ruleSeqs) if (typeof seq === 'number') prevRuleSeqs.add(seq)
+    }
+  }
+  for (const seq of [...prevRuleSeqs].sort((a, b) => a - b)) {
+    const sourceEvent = eventBySeq.get(seq)
+    if (!isRealUserEvent(sourceEvent)) continue
+    const text = userTextOf(sourceEvent).trim()
+    if (text !== '') putCandidate(entriesByText, text, sourceEvent.seq, 'rule')
+  }
+
+
   // 仍挂在 surface 上的旧压缩/交接文档：先按结构承接其中的 <user-hard-rules> 原块（去重靠 entriesByText）。
   for (const event of surface) {
     if (!isRealUserEvent(event) && !isCompactSummaryEvent(event)) continue
@@ -132,22 +149,6 @@ export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focu
       if (t !== '' && !existingLineKeys.has(normalizeLine(t))) putCandidate(entriesByText, t, null, 'carried')
     }
   }
-  // 仍挂在 surface 上的压缩交接文档里记录的上一轮 ruleSeqs → 回源 allEvents 完整原话。
-  const prevRuleSeqs = new Set()
-  for (const event of surface) {
-    if (!isCompactSummaryEvent(event)) continue
-    const meta = parseMetaFromText(userTextOf(event))
-    if (Array.isArray(meta?.ruleSeqs)) {
-      for (const seq of meta.ruleSeqs) if (typeof seq === 'number') prevRuleSeqs.add(seq)
-    }
-  }
-  for (const seq of [...prevRuleSeqs].sort((a, b) => a - b)) {
-    const sourceEvent = eventBySeq.get(seq)
-    if (!isRealUserEvent(sourceEvent)) continue
-    const text = userTextOf(sourceEvent).trim()
-    if (text !== '') putCandidate(entriesByText, text, sourceEvent.seq, 'rule')
-  }
-
   const ruleSeqs = [...new Set([...entriesByText.values()].map(entry => entry.seq).filter(seq => typeof seq === 'number'))].sort((a, b) => a - b)
   if (entriesByText.size === 0) return { text: '', ruleSeqs }
 

@@ -25,7 +25,9 @@ function surfaceKeyOf(session) {
   const nodes = session?.surface?.nodes
   if (!Array.isArray(nodes) || nodes.length === 0) return '0'
   const last = nodes[nodes.length - 1]
-  return `${nodes.length}:${String(last)}`
+  let eventCount = 0
+  try { eventCount = typeof session.snapshotEvents === 'function' ? session.snapshotEvents().length : (Array.isArray(session.events) ? session.events.length : 0) } catch { eventCount = 0 }
+  return `${nodes.length}:${String(last)}:${eventCount}`
 }
 
 /**
@@ -241,11 +243,11 @@ export function createPrecompactManager({ getLive, generate, leadTokens = 60_000
     if (contextTokens < triggerTokens - lead) return { started: false, reason: 'below-lead' }
 
     if (s.inflight) {
-      if (s.inflight.epoch === s.epoch && sameSeqList(s.inflight.shadowedSeqs, shadowedSeqs)) return { started: false, reason: 'already-running' }
+      if (s.inflight.epoch === s.epoch && sameSeqList(s.inflight.shadowedSeqs, shadowedSeqs) && (modelKey === undefined || s.inflight.modelKey === modelKey)) return { started: false, reason: 'already-running' }
       try { s.inflight.controller.abort(new Error('superseded by newer precompact')) } catch { /* noop */ }
       s.inflight = null
     }
-    if (s.draft && s.draft.epoch === s.epoch && sameSeqList(s.draft.shadowedSeqs, shadowedSeqs)) {
+    if (s.draft && s.draft.epoch === s.epoch && sameSeqList(s.draft.shadowedSeqs, shadowedSeqs) && (modelKey === undefined || s.draft.modelKey === modelKey)) {
       return { started: false, reason: 'already-ready' }
     }
 
@@ -300,7 +302,7 @@ export function createPrecompactManager({ getLive, generate, leadTokens = 60_000
       const inflight = s.inflight
       const res = await withTimeout(inflight.promise, timeoutMs)
       if (s.cooldown || s.epoch !== inflight.epoch || controllerAborted(inflight)) return null
-      if (s.draft && s.draft.epoch === s.epoch && sameSeqList(s.draft.shadowedSeqs, shadowedSeqs)) {
+      if (s.draft && s.draft.epoch === s.epoch && sameSeqList(s.draft.shadowedSeqs, shadowedSeqs) && (modelKey === undefined || s.draft.modelKey === modelKey)) {
         const d = s.draft
         s.draft = null
         return { markdown: d.markdown, provider: d.provider, model: d.model, fromDraft: true }
