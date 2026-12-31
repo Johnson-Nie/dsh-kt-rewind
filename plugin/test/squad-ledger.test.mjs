@@ -152,7 +152,7 @@ describe('squad-ledger 非 git scope 复用端到端', () => {
 
 describe('squad-ledger 逗号写法 scope', () => {
   it('record --scope a,b 后改 a 内文件 check 必须失效', async () => {
-    const { recordEntry, checkReuse, main } = await import('../lib/squad-ledger.mjs')
+    const { checkReuse, main } = await import('../lib/squad-ledger.mjs')
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'squad-comma-'))
     fs.mkdirSync(path.join(dir, 'a')); fs.mkdirSync(path.join(dir, 'b'))
     fs.writeFileSync(path.join(dir, 'a', 'x.txt'), '1'); fs.writeFileSync(path.join(dir, 'b', 'y.txt'), '1')

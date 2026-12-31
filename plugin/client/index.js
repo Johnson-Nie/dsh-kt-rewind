@@ -6347,6 +6347,7 @@
               isNative: false,
               isTokens: true,
               sliderValue: 80,
+              rawTokens: tokenThreshold,
               badge: '绝对阈值',
               tone: baseMeta.tone,
               headline: '绝对阈值 ' + tokenThreshold + ' token',
@@ -6365,7 +6366,8 @@
           var preserveText = typeof compactCfg.preserveContent === 'string' ? compactCfg.preserveContent : ''
           var preserveActive = compactCfg.preserveExists === true && (typeof compactCfg.preserveContent !== 'string' || preserveText.trim() !== '')
           var hasPreserveFile = compactCfg.preserveExists === true
-          var thresholdStatus = isPending('threshold')
+          var thresholdBusy = isPending('threshold') || isPending('threshold-tokens')
+          var thresholdStatus = thresholdBusy
             ? createElement('span', { className: 'kt-r-badge kt-r-badge-neutral' }, ktSpin(), '保存中…')
             : thresholdSaved
               ? createElement('span', { className: 'kt-r-badge kt-r-badge-good' }, ktIcon('check', 12), '已生效')
@@ -6414,7 +6416,7 @@
                 createElement('div', { style: { minWidth: 0 } },
                   createElement('div', { style: { fontSize: '13px', fontWeight: 600, color: 'var(--kt-r-text-strong)', textWrap: 'balance' } }, shownMeta.headline),
                   createElement('div', { style: { fontSize: '11.5px', color: 'var(--kt-r-text-muted)', marginTop: '3px', lineHeight: '17px' } }, shownMeta.detail)),
-                createElement('div', { className: 'kt-r-big-num' }, shownMeta.isNative && sliderPreview === null ? '原生' : shownMeta.sliderValue + '%')),
+                createElement('div', { className: 'kt-r-big-num' }, shownMeta.isTokens && sliderPreview === null ? shownMeta.rawTokens + ' token' : (shownMeta.isNative && sliderPreview === null ? '原生' : shownMeta.sliderValue + '%'))),
               createElement('div', { className: 'kt-r-gauge-box' },
                 createElement('input', {
                   type: 'range',
@@ -6424,7 +6426,8 @@
                   step: 1,
                   'aria-label': '触发压缩的上下文占比滑块（20%–95%）',
                   'data-kt-rewind-compact-slider': '',
-                  'data-native': shownMeta.isNative ? 'true' : 'false',
+                  'data-native': shownMeta.isNative || (shownMeta.isTokens && sliderPreview === null) ? 'true' : 'false',
+                  'aria-valuetext': shownMeta.isTokens && sliderPreview === null ? '绝对阈值 ' + shownMeta.rawTokens + ' token，拖动切换为百分比' : undefined,
                   value: shownMeta.sliderValue,
                   style: { '--kt-r-pct': pctFill.toFixed(2) + '%' },
                   onChange: function (event) { onSliderInput(event && event.target ? event.target.value : 50) },
@@ -6441,9 +6444,14 @@
                     type: 'button',
                     className: 'kt-r-chip',
                     'aria-pressed': active ? 'true' : 'false',
-                    disabled: isPending('threshold'),
+                    disabled: isPending('threshold') || isPending('threshold-tokens'),
                     'data-kt-r-threshold-chip': String(chip.value),
                     onClick: function () {
+                      if (chip.value === 0 && (compactCfg.thresholdTokens || 0) > 0) {
+                        setThresholdDraft('')
+                        void commitThresholdTokens('0')
+                        return
+                      }
                       setThresholdDraft(chip.value > 0 ? String(chip.value) : '')
                       void commitThreshold(String(chip.value))
                     },
@@ -6461,7 +6469,7 @@
                     step: 1,
                     autoComplete: 'off',
                     name: 'kt-compact-threshold',
-                    placeholder: '原生…',
+                    placeholder: '跟随…',
                     className: 'kt-r-input kt-r-input-num',
                     'data-kt-rewind-compact-threshold': '',
                     'aria-invalid': thresholdFieldErr ? 'true' : 'false',
@@ -6481,7 +6489,7 @@
                   }),
                   createElement('span', { className: 'kt-r-input-suffix' }, '%'),
                   createElement(KtBtn, { size: 'sm', variant: 'outline', minWidth: 56, loading: isPending('threshold'), onClick: function () { void commitThreshold(thresholdDraft) } }, isPending('threshold') ? '…' : '应用')),
-                createElement('span', { style: { fontSize: '11px', color: 'var(--kt-r-text-dim)' } }, '0 或留空 = 原生（1–99 整数）')),
+                createElement('span', { style: { fontSize: '11px', color: 'var(--kt-r-text-dim)' } }, '0 或留空 = 跟随原生/绝对阈值（1–99 整数）')),
               thresholdFieldErr ? createElement('div', { className: 'kt-r-field-err', role: 'alert', style: { marginTop: '-4px' } }, thresholdFieldErr) : null,
               createElement('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginTop: '6px', paddingTop: '8px', borderTop: '1px solid var(--kt-r-border)' } },
                 createElement('div', { className: 'kt-r-num-inline' },
