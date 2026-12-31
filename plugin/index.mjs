@@ -83,6 +83,7 @@ import { createContextGuard, mountScopedPlugin } from './lib/context-guard.mjs'
 import { createToolStatusController } from './lib/tool-status.mjs'
 import { createSquadMode } from './lib/squad-mode.mjs'
 import { installSquadWorktrees } from './lib/squad-worktree.mjs'
+import { createSquadMonitor } from './lib/squad-monitor.mjs'
 import { installDirectorRecovery } from './lib/director-recovery.mjs'
 import { createSubagentModelSync } from './lib/subagent-model-sync.mjs'
 import { checkHostCompatibility, readHostDshVersion } from './lib/compat.mjs'
@@ -204,6 +205,10 @@ export function resolveConfig(config = {}) {
     toolPruneKeepTokens: readConfigField(raw.toolPruneKeepTokens) ?? DEFAULTS.TOOL_PRUNE_KEEP_TOKENS,
     toolPruneMinPruneTokens: readConfigField(raw.toolPruneMinPruneTokens) ?? DEFAULTS.TOOL_PRUNE_MIN_PRUNE_TOKENS,
     squadModeEnabled: readConfigField(raw.squadModeEnabled) ?? DEFAULTS.SQUAD_MODE_ENABLED,
+    squadMonitorEnabled: readConfigField(raw.squadMonitorEnabled) ?? DEFAULTS.SQUAD_MONITOR_ENABLED,
+    squadStallMinutes: readConfigField(raw.squadStallMinutes) ?? DEFAULTS.SQUAD_STALL_MINUTES,
+    squadMonitorIntervalMinutes: readConfigField(raw.squadMonitorIntervalMinutes) ?? DEFAULTS.SQUAD_MONITOR_INTERVAL_MINUTES,
+    squadModelScenarios: readConfigField(raw.squadModelScenarios) ?? DEFAULTS.SQUAD_MODEL_SCENARIOS,
     directorRecoveryEnabled: readConfigField(raw.directorRecoveryEnabled) ?? DEFAULTS.DIRECTOR_RECOVERY_ENABLED,
     subagentModelSync: readConfigField(raw.subagentModelSync) ?? DEFAULTS.SUBAGENT_MODEL_SYNC,
   }
@@ -292,6 +297,15 @@ export async function apply(ctx, config = {}) {
     ctx.effect(() => () => squadWorktrees?.dispose(), 'kt-rewind.squad-worktree.dispose')
   } catch (error) {
     warn(`squad-worktree init failed: ${messageOf(error)}`)
+  }
+  // 小队 Monitor：周期扫描任务板与会话活动，标记 stalled / 配额 paused 并通知队长。
+  // 失败隔离：初始化异常仅告警，不影响回退、交接与整理主功能。
+  try {
+    const squadMonitor = createSquadMonitor({ ctx, getLive, warn })
+    squadMonitor.start()
+    ctx.effect(() => () => squadMonitor.dispose(), 'kt-rewind.squad-monitor.dispose')
+  } catch (error) {
+    warn(`squad-monitor init failed: ${messageOf(error)}`)
   }
   // 导演模式现场恢复（director-v2）：回退/压缩后从项目磁盘重建现场卡；
   // 只对当前活跃的导演项目生效，未绑定项目的会话完全不注入。

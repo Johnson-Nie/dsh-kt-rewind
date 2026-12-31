@@ -15,6 +15,7 @@ import path from 'node:path'
 import { SETTINGS_NS } from './constants.mjs'
 import { SQUAD_PRESET_ID, VERIFIER_PRESET_ID, buildSquadPresetDefinition } from './squad-preset.mjs'
 import { buildVerifierPresetDefinition, verifierContractText } from './squad-verifier.mjs'
+import { buildSquadModelScenariosText, checkSquadSubagentModelArgs, readAllowedModelRoutes } from './squad-models.mjs'
 import {
   ensureSquadStateDir,
   squadLedgerCliPath,
@@ -37,7 +38,7 @@ const EXECUTOR_PERSONA = [
   '完成工单全部要求并跑过验收检查后再收尾，最终一次性回报：改了哪些文件、跑了哪些验证命令及结果、遗留问题或风险。',
 ].join('\n')
 
-function leadContextText(stateDir, cliPath) {
+function leadContextText(stateDir, cliPath, modelScenariosText) {
   return [
     '## 小队运行环境（插件注入）',
     `- 状态目录：${stateDir}`,
@@ -46,7 +47,18 @@ function leadContextText(stateDir, cliPath) {
     '- Worktree 隔离：写任务（write_scopes 非空）在 team_task_create 时自动建独立 worktree，返回结果里附 worktree 路径与分支；派单给 subagent 时必须传 `cwd: "<该任务的 worktree 路径>"`，否则插件会拒绝提到任务号的派单（主工作区不被成员改动污染）。只读任务（write_scopes 为空）不建 worktree，共享工作区只读。',
     '- 写任务完成流程：成员回报后调用 `squad_worktree` 工具（action="diffstat"）看相对派单 base 的完整 diffstat → action="merge" 合并，或 action="rework" 退回同一 worktree/成员会话返工，或 action="discard" 丢弃。合并冲突时主工作区保留冲突现场（MERGE_HEAD），worktree 与分支保留：可让人在 main 解决并 git add 后再 action="merge" 继续，或 action="abort" 中止合并（保留成员改动），或 rework / discard。合并或丢弃后插件自动清理 worktree 与分支。',
     '- 非 git 工作区：team_task_create 返回里会明示降级为 write_scopes 软约束（没有隔离 worktree），派单时按互不重叠的写范围分工。',
+    ...(typeof modelScenariosText === 'string' && modelScenariosText ? ['', modelScenariosText] : []),
   ].join('\n')
+}
+
+/** 读取活配置里的模型场景表并附带 Host 白名单渲染成队长提示段；失败时返回空串。 */
+function modelScenariosPromptFor(ctx, getLive) {
+  try {
+    const raw = typeof getLive === 'function' ? getLive()?.squadModelScenarios : undefined
+    return buildSquadModelScenariosText(raw, { allowedRoutes: readAllowedModelRoutes(ctx) })
+  } catch {
+    return ''
+  }
 }
 
 function squadLedgerPathFromDir(stateDir) {
@@ -182,16 +194,45 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
   // ---- Host 层全局叶子约束与去队长化人设兜底 ----
   const removePreExecute = ctx.on('tools/pre-execute', (exec, next) => {
     try {
-      if (leafGuardAllowedCall(exec)) return next()
-      return {
-        kind: 'deny',
-        reason: '小队叶子节点约束：小队派出的执行子代理不得再调用 subagent 往下派活。请你自己直接读码、改码、跑验证完成当前工单。',
+      if (!leafGuardAllowedCall(exec)) {
+        return {
+          kind: 'deny',
+          reason: '小队叶子节点约束：小队派出的执行子代理不得再调用 subagent 往下派活。请你自己直接读码、改码、跑验证完成当前工单。',
+        }
       }
+      // 模型场景表白名单校验：仅约束小队根（队长）的 subagent 派单，白名单外明确降级为继承主对话。
+      const routeDenial = subagentModelRouteDenial(exec)
+      if (routeDenial) return { kind: 'deny', reason: routeDenial }
+      return next()
     } catch (error) {
       ctx.logger?.warn?.(`squad-mode: leaf guard failed: ${messageOf(error)}`)
       return next()
     }
   })
+
+  function subagentModelRouteDenial(exec) {
+    if (!exec || exec.name !== 'subagent') return ''
+    const agent = exec.agent
+    const header = agent?.session?.header
+    if (!agent || !header) return ''
+    if (depthOf(agent, header) !== 0 || header.parentSession) return ''
+    if (currentPresetId(ctx, agent) !== SQUAD_PRESET_ID) return ''
+    let allowedRoutes
+    try {
+      allowedRoutes = readAllowedModelRoutes(ctx)
+    } catch {
+      allowedRoutes = undefined
+    }
+    let parentSelection
+    try {
+      const current = typeof agent.model?.current === 'function' ? agent.model.current() : undefined
+      if (current && typeof current.provider === 'string' && typeof current.model === 'string') {
+        parentSelection = { provider: current.provider, model: current.model }
+      }
+    } catch { /* 父路由未知时按白名单未启用处理 */ }
+    const decision = checkSquadSubagentModelArgs(exec.arguments, { allowedRoutes, parentSelection })
+    return decision.ok ? '' : decision.reason
+  }
 
   function leafGuardAllowedCall(exec) {
     if (!exec || !LEAF_TOOLS.has(exec.name)) return true
@@ -284,7 +325,7 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
             addSection(agent, {
               name: SQUAD_CONTEXT_SECTION,
               order: agent.ctx?.get?.('systemPrompt')?.getSectionOrder?.('DEPLOYMENT_PERSONA_PREFIX') ?? 0,
-              text: leadContextText(stateDir, cliPath),
+              text: leadContextText(stateDir, cliPath, modelScenariosPromptFor(ctx, getLive)),
             })
           } catch (error) {
             logWarn(`squad-mode: 注入小队环境段失败：${messageOf(error)}`)

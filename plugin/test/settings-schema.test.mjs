@@ -173,3 +173,23 @@ describe('wire 交接结果 schema（strict codec 不得剥掉 defer 字段）',
     assert.equal('unknownField' in parsed, false)
   })
 })
+
+
+describe('小队 Monitor 与模型场景表设置', () => {
+  it('resolveConfig 给出 Monitor/场景表默认值，validate 接受合法配置并拒绝越界', () => {
+    const cfg = resolveConfig({})
+    assert.equal(cfg.squadMonitorEnabled, true)
+    assert.equal(cfg.squadStallMinutes, 10)
+    assert.equal(cfg.squadMonitorIntervalMinutes, 1)
+    assert.equal(cfg.squadModelScenarios, '')
+    assert.doesNotThrow(() => validateKtRewindSettings({ ...cfg }))
+    const custom = resolveConfig({ squadStallMinutes: 5, squadMonitorIntervalMinutes: 2, squadModelScenarios: '{"verify":{"provider":"p","model":"m"}}' })
+    assert.equal(custom.squadStallMinutes, 5)
+    assert.equal(custom.squadMonitorIntervalMinutes, 2)
+    assert.ok(custom.squadModelScenarios.includes('"verify"'))
+    assert.throws(() => validateKtRewindSettings({ ...cfg, squadStallMinutes: 0 }), /squadStallMinutes/)
+    assert.throws(() => validateKtRewindSettings({ ...cfg, squadMonitorIntervalMinutes: 61 }), /squadMonitorIntervalMinutes/)
+    assert.throws(() => validateKtRewindSettings({ ...cfg, squadMonitorEnabled: 'yes' }), /squadMonitorEnabled/)
+    assert.throws(() => validateKtRewindSettings({ ...cfg, squadModelScenarios: {} }), /squadModelScenarios/)
+  })
+})

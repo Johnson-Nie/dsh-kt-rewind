@@ -93,6 +93,10 @@ function buildKtRewindSettingsSchema(mark) {
     toolPruneKeepTokens: mark(z.number().min(1000).max(50000).step(1).default(DEFAULTS.TOOL_PRUNE_KEEP_TOKENS)),
     toolPruneMinPruneTokens: mark(z.number().min(1000).max(50000).step(1).default(DEFAULTS.TOOL_PRUNE_MIN_PRUNE_TOKENS)),
     squadModeEnabled: mark(z.boolean().default(DEFAULTS.SQUAD_MODE_ENABLED)),
+    squadMonitorEnabled: mark(z.boolean().default(DEFAULTS.SQUAD_MONITOR_ENABLED)),
+    squadStallMinutes: mark(z.number().min(LIMITS.MIN_SQUAD_STALL_MINUTES).max(LIMITS.MAX_SQUAD_STALL_MINUTES).step(1).default(DEFAULTS.SQUAD_STALL_MINUTES)),
+    squadMonitorIntervalMinutes: mark(z.number().min(LIMITS.MIN_SQUAD_MONITOR_INTERVAL_MINUTES).max(LIMITS.MAX_SQUAD_MONITOR_INTERVAL_MINUTES).step(1).default(DEFAULTS.SQUAD_MONITOR_INTERVAL_MINUTES)),
+    squadModelScenarios: mark(z.string().default(DEFAULTS.SQUAD_MODEL_SCENARIOS)),
     directorRecoveryEnabled: mark(z.boolean().default(DEFAULTS.DIRECTOR_RECOVERY_ENABLED)),
     subagentModelSync: mark(z.union([...SUBAGENT_MODEL_SYNC_MODES]).default(DEFAULTS.SUBAGENT_MODEL_SYNC)),
   })
@@ -151,6 +155,11 @@ export function validateKtRewindSettings(value) {
   }
   if (typeof value.handoffPrebuild !== 'boolean') throw new Error('kt-rewind settings: handoffPrebuild must be a boolean')
   if (typeof value.squadModeEnabled !== 'boolean') throw new Error('kt-rewind settings: squadModeEnabled must be a boolean')
+  if (typeof value.squadMonitorEnabled !== 'boolean') throw new Error('kt-rewind settings: squadMonitorEnabled must be a boolean')
+  for (const [key, min, max] of [['squadStallMinutes', LIMITS.MIN_SQUAD_STALL_MINUTES, LIMITS.MAX_SQUAD_STALL_MINUTES], ['squadMonitorIntervalMinutes', LIMITS.MIN_SQUAD_MONITOR_INTERVAL_MINUTES, LIMITS.MAX_SQUAD_MONITOR_INTERVAL_MINUTES]]) {
+    if (!Number.isInteger(value[key]) || value[key] < min || value[key] > max) throw new Error(`kt-rewind settings: ${key} must be an integer in [${min}, ${max}]`)
+  }
+  if (typeof value.squadModelScenarios !== 'string') throw new Error('kt-rewind settings: squadModelScenarios must be a string')
   if (typeof value.directorRecoveryEnabled !== 'boolean') throw new Error('kt-rewind settings: directorRecoveryEnabled must be a boolean')
   if (!SUBAGENT_MODEL_SYNC_MODES.includes(/** @type {any} */ (value.subagentModelSync))) {
     throw new Error(`kt-rewind settings: subagentModelSync ${JSON.stringify(value.subagentModelSync)} must be one of ${SUBAGENT_MODEL_SYNC_MODES.join('|')}`)

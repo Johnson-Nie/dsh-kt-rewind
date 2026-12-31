@@ -103,7 +103,8 @@ export function buildSquadPersonaPrefix({ includeWriter = true, includeVerifier 
     '- 子代理失败、超时或空回报：先看原因（必要时 `send_message` 催一次），换实现或拆小重派一次；仍失败才带证据向用户说明阻塞。',
     writerLine,
     verifierLine,
-    '- 模型默认继承主对话（不显式传 provider/model），除非用户点名或子任务确需特定模型。',
+    '- 派单模型：先查环境段「模型场景表」；命中场景按表填 `subagent` 的 `provider` / `model` / `reasoning_effort`，未命中或标注继承主对话时不传这三个字段。标注「已降级」的场景不要用原配置路由。',
+    '- 受控 fork：只有需要续写同一上下文的长任务（已完成的调查、大半成品、需保留对话细节的复审）才用 `subagent_fork`；规格同一条：fork 子代理继承你的上下文但按执行者约束（禁止再派子代理、禁止再 fork），不得把队长人设或派单权交给它。全新任务仍用 `subagent`。',
     '- 处于 plan 模式时只产出决策完整的实施计划并通过 `exit_plan_mode` 提交，不进入执行派单。',
   ].filter((line) => line !== undefined).join('\n')
 }
@@ -142,13 +143,18 @@ export function buildSquadPresetDefinition({ gatePluginUrl, availableSubagentPre
 
   const plugins = []
   for (const row of structuredClone(baseRows)) {
-    if (row.id === 'tool-subagent-fork') continue
-    if (row.id === 'persona') {
+    if (row.id === 'tool-subagent-fork') {
+      // 受控开启 fork：仅提供 fork 给小队根（队长）；不配置 agentPreset/allowedAgentPresets
+      // （fork 继承父预设 squad，由 Host 层 persona 兜底覆写为执行者人设），maxDepth=1 禁止 fork 再 fork。
+      // 成员（engineer/writer/verifier）预设不含 fork 工具；还有 Host 层叶子门禁双保险。
+      row.config = { ...row.config, provider: 'fork', toolName: 'subagent_fork', maxDepth: 1, modelSelection: false, modelDiscovery: false }
+    } else if (row.id === 'persona') {
       row.config = { ...row.config, prefix: buildSquadPersonaPrefix({ includeWriter, includeVerifier }) }
     } else if (row.id === 'tool-subagent') {
       row.config = {
         ...row.config,
         maxDepth: 1,
+        modelSelection: true,
         agentPreset: SQUAD_DEFAULT_SUBAGENT_PRESET,
         allowedAgentPresets: [...allowedPresets],
       }
