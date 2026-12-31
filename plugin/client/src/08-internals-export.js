@@ -115,6 +115,8 @@
     normalizeHandoffImageType: normalizeHandoffImageType,
     validateHandoffImageList: validateHandoffImageList,
     mergeHandoffImages: mergeHandoffImages,
+    TIDY_SETTINGS_TABS: TIDY_SETTINGS_TABS,
+    tidyTabBarStyle: tidyTabBarStyle,
     compactNormalizeStats: compactNormalizeStats,
     compactFormatTokenCount: compactFormatTokenCount,
     compactFormatDuration: compactFormatDuration,

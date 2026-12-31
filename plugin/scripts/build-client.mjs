@@ -26,6 +26,7 @@ export const CLIENT_SRC_FILES = Object.freeze([
   '01-rewind-model.js',
   '02-remote-descriptors.js',
   '03-tidy-policy.js',
+  '03b-tidy-tabs-model.js',
   '04-compact-threshold-view.js',
   '04b-context-panel-view.js',
   '05-tidy-view-helpers.js',

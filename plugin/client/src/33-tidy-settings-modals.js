@@ -177,6 +177,8 @@
               createElement('span', { className: 'kt-r-dot ' + autoStatus.dot, 'aria-hidden': 'true' }), autoStatus.text)),
           createElement('div', {
             key: 'tabs', ref: tabsBarRef, className: 'kt-r-tabs', role: 'tablist', 'aria-label': '对话整理分区', onKeyDown: onTabsKeyDown,
+            style: tidyTabBarStyle(tabs.length),
+            'data-kt-tabs-count': String(tabs.length),
           },
             createElement('span', { ref: tabsIndRef, className: 'kt-r-tabs-ind', 'aria-hidden': 'true' }),
             tabs.map(function (t) {
