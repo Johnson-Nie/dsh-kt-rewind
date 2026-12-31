@@ -103,6 +103,21 @@
     normalizeHandoffImageType: normalizeHandoffImageType,
     validateHandoffImageList: validateHandoffImageList,
     mergeHandoffImages: mergeHandoffImages,
+    compactNormalizeStats: compactNormalizeStats,
+    compactFormatTokenCount: compactFormatTokenCount,
+    compactFormatDuration: compactFormatDuration,
+    compactFormatStatsLine: compactFormatStatsLine,
+    compactStatsViewModel: compactStatsViewModel,
+    compactStatsEntries: compactStatsEntries,
+    compactStatsLineForMarker: compactStatsLineForMarker,
+    compactProgressText: compactProgressText,
+    compactNormalizeCancelFeedback: compactNormalizeCancelFeedback,
+    compactStatusViewModel: compactStatusViewModel,
+    isManualCompactCommandNode: isManualCompactCommandNode,
+    detectCompactRunningFromSnapshot: detectCompactRunningFromSnapshot,
+    compactCancelTidyPayload: compactCancelTidyPayload,
+    compactCancelFeedbackFromTidyResult: compactCancelFeedbackFromTidyResult,
+    KT_COMPACT_FEEDBACK_TIMEOUT_MS: KT_COMPACT_FEEDBACK_TIMEOUT_MS,
   })
 
   if (typeof globalScope !== 'undefined' && globalScope) {

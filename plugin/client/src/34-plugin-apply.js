@@ -74,12 +74,22 @@
           }, VisibilityHost)
         })
         ctx.slots.inject('conversation.composer.dock', function () {
-          return ctx.slots.register({
+          var disposeCompactStatus = ctx.slots.register({
+            name: 'conversation.composer.dock',
+            id: 'kt-compact-status',
+            order: 4,
+            inject: function (sessionId) { return { sessionId: sessionId ? String(sessionId) : '' } },
+          }, CompactStatusLine)
+          var disposeToolStatus = ctx.slots.register({
             name: 'conversation.composer.dock',
             id: 'kt-tool-status',
             order: 5,
             inject: function (sessionId) { var sid = sessionId ? String(sessionId) : ''; if (sid) runtime._activeSessionId = sid; return { sessionId: sid } },
           }, ToolStatusPill)
+          return function () {
+            try { disposeToolStatus() } catch { /* noop */ }
+            try { disposeCompactStatus() } catch { /* noop */ }
+          }
         })
 
         var mounted = false

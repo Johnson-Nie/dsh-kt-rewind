@@ -55,6 +55,7 @@
         markerSeq: isFiniteNumber(item.markerSeq) ? item.markerSeq : undefined,
       }
       if (Array.isArray(item.seqs)) entry.seqs = item.seqs.filter(isFiniteNumber)
+      if (item.stats && typeof item.stats === 'object') entry.stats = item.stats
       out.push(entry)
     }
     out.sort(function (a, b) {

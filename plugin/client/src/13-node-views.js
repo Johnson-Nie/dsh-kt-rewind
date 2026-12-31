@@ -36,7 +36,23 @@
       function CompactDocNodeView(props) {
         var data = (props.node && props.node.data) || {}
         var seq = data.seq == null ? '' : String(data.seq)
-        return createElement('details', {
+        var projection = typeof props.useProjection === 'function' ? props.useProjection(PROJECTION_KEY) : null
+        var statsEntry = compactStatsLineForMarker(projection, data.seq)
+        var statsLine = statsEntry
+          ? createElement('div', {
+            'data-kt-compact-stats-line': '',
+            'data-kt-compact-stats-for': seq,
+            'data-kt-compact-prewrite': statsEntry.prewrite ? '' : undefined,
+            style: {
+              marginTop: '8px',
+              fontSize: '11px',
+              lineHeight: '16px',
+              color: 'var(--dsw-alias-label-caption, #8a8f98)',
+              fontVariantNumeric: 'tabular-nums',
+            },
+          }, statsEntry.line)
+          : null
+        var card = createElement('details', {
           open: true,
           'data-kt-rewind-compact-doc': seq,
           style: {
@@ -59,6 +75,8 @@
               color: 'var(--dsw-alias-label-primary, inherit)',
             },
           }, typeof data.text === 'string' ? data.text : ''))
+        if (!statsLine) return card
+        return createElement(react.Fragment, null, card, statsLine)
       }
 
       // --- 旧行隐藏宿主（conversation.input.overlay 常驻条目）：注入 style、自检 DOM。---
@@ -163,6 +181,59 @@
             if (observer) observer.disconnect()
           }
         }, [ranges.length, hiddenKeys.length, hiddenKeys.join('\u0000')])
+
+        // #11 自动 compact-checkpoint 分隔线账目行：原生压缩行不归本插件渲染，按 hidden 区间 stats 在行下补一行小字。
+        var statsEntries = useMemo(function () { return compactStatsEntries(projection) }, [projection])
+        var autoStatsSignature = statsEntries.map(function (entry) { return String(entry.markerSeq) + ':' + entry.line }).join('\u0000')
+        useEffect(function () {
+          if (typeof document === 'undefined') return undefined
+          var cancelled = false
+          var wanted = {}
+          for (var i = 0; i < statsEntries.length; i++) {
+            if (statsEntries[i].markerSeq === undefined || statsEntries[i].markerSeq === null) continue
+            wanted[String(statsEntries[i].markerSeq)] = statsEntries[i]
+          }
+          function sync() {
+            if (cancelled) return
+            var injected = document.querySelectorAll('[data-kt-compact-stats-injected]')
+            for (var j = 0; j < injected.length; j++) {
+              var el = injected[j]
+              var key = el.getAttribute('data-kt-compact-stats-for')
+              var entry = wanted[key]
+              if (!entry || el.getAttribute('data-kt-compact-stats-text') !== entry.line) el.parentNode.removeChild(el)
+            }
+            Object.keys(wanted).forEach(function (key) {
+              var selector = '[data-kt-compact-stats-injected][data-kt-compact-stats-for="' + escapeCssAttributeValue(key) + '"]'
+              if (document.querySelector(selector)) return
+              var button = document.querySelector('[data-compaction-seq="' + escapeCssAttributeValue(key) + '"]')
+              if (!button || !button.parentNode) return
+              var row = typeof button.closest === 'function' ? button.closest('[class*="compactionRow"]') : null
+              var anchor = row && row.parentNode ? row : button.parentNode
+              if (!anchor || !anchor.parentNode) return
+              var line = document.createElement('div')
+              line.setAttribute('data-kt-compact-stats-injected', '')
+              line.setAttribute('data-kt-compact-stats-for', key)
+              line.setAttribute('data-kt-compact-stats-text', wanted[key].line)
+              if (wanted[key].prewrite) line.setAttribute('data-kt-compact-prewrite', '')
+              line.textContent = wanted[key].line
+              line.style.cssText = 'margin:4px 0 8px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-caption, #8a8f98);font-variant-numeric:tabular-nums;text-align:center;'
+              anchor.parentNode.insertBefore(line, anchor.nextSibling)
+            })
+          }
+          sync()
+          var observer = typeof MutationObserver === 'function' && document.body
+            ? new MutationObserver(function () { sync() })
+            : null
+          if (observer) observer.observe(document.body, { childList: true, subtree: true })
+          return function () {
+            cancelled = true
+            if (observer) observer.disconnect()
+            var leftovers = document.querySelectorAll('[data-kt-compact-stats-injected]')
+            for (var k = 0; k < leftovers.length; k++) {
+              if (leftovers[k].parentNode) leftovers[k].parentNode.removeChild(leftovers[k])
+            }
+          }
+        }, [autoStatsSignature, sessionId])
 
         var degradedNotice = support === 'missing' && hiddenKeys.length > 0
           ? createElement('div', {
