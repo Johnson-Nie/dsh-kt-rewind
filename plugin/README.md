@@ -11,10 +11,6 @@ dsh plugin --profile desktop add dsh-kt-rewind@latest
 # Web 端用 --profile web；安装或升级后重启 DSH 生效
 ```
 
-![长上下文主动压缩基准测试](https://raw.githubusercontent.com/Johnson-Nie/dsh-kt-rewind/main/plugin/assets/compaction-benchmark-subq.png)
-
-长上下文基准：142M–184M 累计处理 token、多轮主动交接压缩下，单请求上下文峰值保持在 38 万 token 以内，系统提示词与核心工作规则完整保留。
-
 ## 快速上手
 
 1. 输入 `/kt-rewind` 查看当前会话检查点（每条用户消息自动记录），再输入 `/kt-rewind <短号>` 回退到该消息之前；确认弹窗会展示影响范围。
@@ -61,8 +57,4 @@ dsh plugin --profile desktop add dsh-kt-rewind@latest
 
 ## 仓库与反馈
 
-[GitHub 仓库](https://github.com/Johnson-Nie/dsh-kt-rewind) · [提 issue](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new)
-
-## 反馈
-
-Bug 与功能建议：[GitHub Issues](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new/choose)，请附 DSH 版本、插件版本与复现步骤。
+[GitHub 仓库](https://github.com/Johnson-Nie/dsh-kt-rewind) · [提 issue / 功能建议](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new/choose)（请附 DSH 版本、插件版本与复现步骤）
