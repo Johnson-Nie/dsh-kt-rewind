@@ -91,21 +91,21 @@ export async function collectLiveStateSnapshot({ ctx, agent, session, warn, ledg
   const snapshot = { capturedAt: new Date(now).toISOString(), members: [], tasks: [], squadGreen: [] }
   const noteWarn = (message) => { try { warn?.(message) } catch { /* noop */ } }
 
-  // 1) 任务板（agentTeams）：活跃后台任务 = in-progress；同时用于成员认领任务。
+  // 1) 任务板（agentTeams）：活跃后台任务 = in_progress（宿主规范值）；同时用于成员认领任务。
   let teamTasks = []
   try {
     const team = service(ctx, 'agentTeams')
     if (team && typeof team.listTasks === 'function') {
       const enabled = typeof team.isEnabled === 'function' ? team.isEnabled(agent) !== false : true
       if (enabled && agent) {
-        const rows = team.listTasks(agent)
+        const rows = await team.listTasks(agent)
         if (Array.isArray(rows)) {
-          teamTasks = rows.filter(t => t && t.status === 'in-progress').map(t => ({
+          teamTasks = rows.filter(t => t && t.status === 'in_progress').map(t => ({
             id: String(t.id ?? ''),
             subject: String(t.subject ?? ''),
             ownerId: t.ownerId !== undefined && t.ownerId !== null ? String(t.ownerId) : undefined,
             ownerName: t.ownerName !== undefined ? String(t.ownerName) : undefined,
-            status: 'in-progress',
+            status: 'in_progress',
           }))
           snapshot.tasks = teamTasks
         }
@@ -217,7 +217,7 @@ function renderSnapshotLines(snapshot, members, tasks, green, omitted) {
   lines.push('tasks_in_progress:')
   if (tasks.length === 0) lines.push('- (none)')
   for (const t of tasks) {
-    lines.push(`- id=${joinOrDash(t.id)} | subject=${joinOrDash(t.subject)} | owner=${joinOrDash(t.ownerName ?? t.ownerId)} | status=in-progress`)
+    lines.push(`- id=${joinOrDash(t.id)} | subject=${joinOrDash(t.subject)} | owner=${joinOrDash(t.ownerName ?? t.ownerId)} | status=in_progress`)
   }
   if (green.length > 0) {
     lines.push('squad_ledger_recent_green:')
@@ -233,7 +233,7 @@ function renderSnapshotLines(snapshot, members, tasks, green, omitted) {
 }
 
 /**
- * 纯函数：渲染 <live-state> 块。无 live 成员且无 in-progress 任务 → 返回空串（不生成空块）。
+ * 纯函数：渲染 <live-state> 块。无 live 成员且无 in_progress 任务 → 返回空串（不生成空块）。
  * 超 token 上限时按最近活动截断（先丢最旧的台账/成员/任务），并注明省略数。
  * @param {any} snapshot - 快照。
  * @param {{maxTokens?: number, estimateTokens?: (text: string) => number}} [options] - 上限与计量。
@@ -245,7 +245,7 @@ export function renderLiveStateBlock(snapshot, { maxTokens = LIVE_STATE_TOKEN_LI
   const liveMembers = (Array.isArray(snapshot.members) ? snapshot.members : [])
     .filter(m => m && m.status === 'running')
     .sort(compareActivityDesc)
-  const inProgress = (Array.isArray(snapshot.tasks) ? snapshot.tasks : []).filter(t => t && t.status === 'in-progress')
+  const inProgress = (Array.isArray(snapshot.tasks) ? snapshot.tasks : []).filter(t => t && t.status === 'in_progress')
   if (liveMembers.length === 0 && inProgress.length === 0) return ''
   const green = Array.isArray(snapshot.squadGreen) ? [...snapshot.squadGreen] : []
 

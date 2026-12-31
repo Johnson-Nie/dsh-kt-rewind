@@ -48,8 +48,8 @@ function fakeHost({ failSubagents = false } = {}) {
     agentPresets: { presetForSession: s => (s === sessions.get('child-1') ? 'reviewer-preset' : null) },
     agentTeams: {
       isEnabled: () => true,
-      listTasks: () => [
-        { id: 'task-8', subject: '压缩账目 + live-state', status: 'in-progress', ownerId: 'child-1', ownerName: 'reviewer' },
+      listTasks: async () => [
+        { id: 'task-8', subject: '压缩账目 + live-state', status: 'in_progress', ownerId: 'child-1', ownerName: 'reviewer' },
         { id: 'task-9', subject: '已完成任务', status: 'completed', ownerId: 'child-2', ownerName: 'old-helper' },
         { id: 'task-10', subject: '未认领', status: 'pending' },
       ],
@@ -89,7 +89,7 @@ test('live-state：运行中压缩采集运行成员/任务板/最近绿记录�
   assert.ok(block.includes('subagent_capacity: running=1 limit=6'))
   assert.ok(block.includes('name=reviewer | id=child-1 | status=running | preset=reviewer-preset | model=deepseek/v4 | task=压缩账目 + live-state | recent=assistant: 正在核对验收清单'))
   assert.ok(block.includes('tasks_in_progress:'))
-  assert.ok(block.includes('id=task-8 | subject=压缩账目 + live-state | owner=reviewer | status=in-progress'))
+  assert.ok(block.includes('id=task-8 | subject=压缩账目 + live-state | owner=reviewer | status=in_progress'))
   assert.ok(block.includes('squad_ledger_recent_green:'))
   assert.ok(block.includes('command=node --test'))
   assert.ok(!block.includes('old-helper'))
@@ -101,7 +101,7 @@ test('live-state：运行中压缩采集运行成员/任务板/最近绿记录�
 test('live-state：无运行成员且无 in-progress 任务时不生成空块', async () => {
   const host = fakeHost()
   host.ctx.get('subagents').listDescendants = async () => []
-  host.ctx.get('agentTeams').listTasks = () => [{ id: 't', subject: 's', status: 'completed' }]
+  host.ctx.get('agentTeams').listTasks = async () => [{ id: 't', subject: 's', status: 'completed' }]
   const snapshot = await collectLiveStateSnapshot({ ...host, ledgerPath: tempLedger([{ ts: 'x', command: 'c', exitCode: 0 }]), warn: () => {} })
   assert.equal(snapshot.members.length, 0)
   assert.equal(snapshot.tasks.length, 0)
@@ -135,7 +135,7 @@ test('live-state：再次压缩以最新快照覆盖旧块，不累积、不残�
     { kind: 'child', id: 'child-9', parentId: 'root', depth: 1, path: 'builder', mode: 'continuable', label: 'builder', activity: 'running' },
   ]
   host.ctx.get('agents').get = id => (id === 'child-9' ? { status: 'running', model: { current: () => ({ provider: 'deepseek', model: 'v4' }) }, session: { snapshotEvents: () => [{ seq: 1, type: 'tool/result', time: host.now - 1000, data: { toolName: 'bash' } }] } } : undefined)
-  host.ctx.get('agentTeams').listTasks = () => []
+  host.ctx.get('agentTeams').listTasks = async () => []
   const secondSnap = await collectLiveStateSnapshot({ ...host, ledgerPath: tempLedger([]), warn: () => {} })
   const second = renderLiveStateBlock(secondSnap)
   const composed = [stripLiveStateBlocks(oldMarkdown), second].filter(Boolean).join('\n\n')
