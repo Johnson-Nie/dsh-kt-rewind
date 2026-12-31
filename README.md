@@ -2,7 +2,7 @@
 
 GitHub：[Johnson-Nie/dsh-kt-rewind](https://github.com/Johnson-Nie/dsh-kt-rewind) · npm：`dsh-kt-rewind`
 
-生产安装：`dsh plugin --profile desktop add dsh-kt-rewind@latest`（装完重启 DSH 桌面端）；或见 [`plugin/README.md`](plugin/README.md#安装生产)。
+生产安装与升级：见 [`plugin/README.md` · 安装与升级](plugin/README.md#安装与升级)（安装/升级命令只在该节维护，本文不复制）。
 
 DeepSeek Harness（DSH）的上下文窗口管理插件：围绕「模型能看到什么」做四件事——原地回退/删除/撤回重发；接管原生压缩（自定义触发百分比、按指南与保留要求生成压缩交接文档、硬规则不丢失、原始证据可取回）；把对话交接为新会话；整理老对话。只针对对话上下文，不改工作区文件、git、宿主代码/配置，不做 fork（本插件自身开关经 DSH Settings 保存）。
 
@@ -12,6 +12,7 @@ DeepSeek Harness（DSH）的上下文窗口管理插件：围绕「模型能看�
 - 测试环境与真实验收记录：[`docs/TEST-PROFILE.md`](docs/TEST-PROFILE.md)
 - 测试矩阵与 DSH 升级检查清单：[`docs/TEST-MATRIX.md`](docs/TEST-MATRIX.md)
 - 架构决策：[`docs/adr/`](docs/adr/)，术语：[`GLOSSARY.md`](GLOSSARY.md)，接手说明：[`HANDOFF.md`](HANDOFF.md)
+- 贡献指南与文档规则（单一来源、HANDOFF/状态口径、ADR 编号）：[`CONTRIBUTING.md`](CONTRIBUTING.md)
 - Go 离线日志/整理批处理 CLI：[`vacuum/README.md`](vacuum/README.md)
 
 ## 长上下文基准测试
@@ -47,4 +48,4 @@ cd plugin && npm test && npm run test:integration && node --test client/*.test.m
 cd ../vacuum && go test ./...
 ```
 
-已验证宿主：DSH `0.3.0-rc.4`、`0.4.0-rc.1`、`0.4.0-rc.2`、`0.4.1-alpha.1`（Node 24，macOS；Go 1.25）。许可证 Apache-2.0，保留底座归属（见 `plugin/LICENSE`、`plugin/THIRD_PARTY_NOTICES.md`）。
+已验证宿主、支持区间与环境要求以 [`plugin/docs/compatibility.md`](plugin/docs/compatibility.md) 为准（唯一维护处）。许可证 Apache-2.0，保留底座归属（见 `plugin/LICENSE`、`plugin/THIRD_PARTY_NOTICES.md`）。

@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| DSH | `0.3.0-rc.4`、`0.4.0-rc.1`、`0.4.0-rc.2`、`0.4.1-alpha.1`（`@deepseek-ai/dsh-session` 版本口径，运行时兼容区间见 `plugin/lib/compat.mjs`） |
+| DSH | 已验证宿主与兼容区间以 [`plugin/docs/compatibility.md`](../plugin/docs/compatibility.md) 为准（唯一维护处；运行时白名单在 `plugin/lib/compat.mjs`），本文件不复制清单 |
 | Node | 24.11.1（既有基线）；24.22.1（`0.4.1-alpha.1` 隔离实测）；`engines.node`: >=24.9 <25 |
 | Go | 1.25.3（仅 `vacuum/` CLI） |
 | 平台 | macOS（arm64）实机；JS 侧不写死平台 |
@@ -39,7 +39,7 @@
 ## DSH 升级后检查清单
 
 1. 读新版本变更/API 差异，在隔离测试 profile 试装，不直接装进真实 profile。
-2. 若 API 有变：改代码并补测试；确认无误后把新版本号加入 `plugin/lib/compat.mjs` 的 `SUPPORTED_DSH_VERSIONS`，同步 `plugin/package.json` 的 `engines.dsh` 与 `dshWorkshop.compatibility.dshVersions`、`plugin/docs/compatibility.md` 与本文件。
+2. 若 API 有变：改代码并补测试；确认无误后把新版本号加入 `plugin/lib/compat.mjs` 的 `SUPPORTED_DSH_VERSIONS`，同步 `plugin/package.json` 的 `engines.dsh` 与 `dshWorkshop.compatibility.dshVersions`，并只更新 `plugin/docs/compatibility.md` 的已验证列表（唯一维护处）；本文件与其它文档只链接，不复制清单。
 3. 更新 devDependencies 到新版本并 `npm install`，跑全部自动化（上表）。
 4. `scripts/create-test-profile.sh --apply`、`scripts/install-plugin.sh --apply`、`scripts/build-vacuum.sh --install --data-dir ~/.dsh-kt-test/kt-rewind`、`scripts/launch-test-profile.sh --apply`。
 5. 在测试实例执行 `/kt-rewind selfcheck`，期望全部 `[ok]`（含 `host version`）。

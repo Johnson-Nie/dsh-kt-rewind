@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "KT Rewind",
-    "description": "In-place conversation rewind, message/turn delete, withdraw & resend, conversation handoff to a fresh session, old-conversation tidy with official archive / plugin trash / audit, and a compatibility selfcheck."
+    "description": "Context window management: in-place conversation rewind, message/turn delete, withdraw & resend, compaction takeover with hard-rule preservation and evidence recall, conversation handoff to a fresh session, old-session tidy with official archive / plugin trash / audit, and a compatibility selfcheck."
   }
 }

@@ -4,6 +4,8 @@ DeepSeek Harness（DSH）的上下文窗口管理插件：原地回退与删消�
 
 ## 安装与升级
 
+本节是安装/升级命令的唯一维护处，其它文档只链接到这里。
+
 ```sh
 dsh plugin --profile desktop add dsh-kt-rewind@latest
 # Web 端用 --profile web；安装或升级后重启 DSH 生效
@@ -44,7 +46,7 @@ dsh plugin --profile desktop add dsh-kt-rewind@latest
 
 ## 兼容性与许可证
 
-- 已验证宿主：DSH `0.3.0-rc.4`、`0.4.0-rc.1`、`0.4.0-rc.2`、`0.4.1-alpha.1`（Node 24，macOS）；升级后先跑 `/kt-rewind selfcheck`。详见[兼容性说明](docs/compatibility.md)。
+- 支持的 DSH 版本区间、已验证宿主列表、环境要求与升级后检查：见[兼容性说明](docs/compatibility.md)（唯一维护处，本文不复制清单）。
 - 许可证：Apache-2.0（见 [LICENSE](LICENSE)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
 
 ## 仓库与反馈

@@ -1,13 +1,10 @@
-# KT Rewind (dsh-kt-rewind)
+# KT Rewind · Context Window Management (dsh-kt-rewind)
 
-A pure DSH plugin for conversation context: in-place rewind, message deletion, compaction, handoff, and old-session tidy.
+Context window management for DeepSeek Harness (DSH): in-place rewind and deletion, compaction takeover with hard-rule preservation and evidence recall, conversation handoff, and old-session tidy. Operates only on what the model sees; never touches workspace files or git.
 
 ## Install & upgrade
 
-```sh
-dsh plugin --profile desktop add dsh-kt-rewind@latest
-# Use --profile web for Web; restart DSH to load the changes
-```
+See [Install & upgrade](README.md#安装与升级) — the single place where install/upgrade commands are maintained.
 
 ## Quick start
 
@@ -44,7 +41,7 @@ Only conversation messages and the plugin's own data directory are touched — n
 
 ## Compatibility & license
 
-- Verified hosts: DSH `0.3.0-rc.4`, `0.4.0-rc.1`, `0.4.0-rc.2`, `0.4.1-alpha.1` (Node 24, macOS); run `/kt-rewind selfcheck` after upgrading DSH. See [compatibility](docs/compatibility.md).
+- Supported DSH range, verified hosts, environment requirements, and post-upgrade checks: see [compatibility](docs/compatibility.md) (single source; not duplicated here).
 - License: Apache-2.0 (see [LICENSE](LICENSE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 ## Repository & feedback

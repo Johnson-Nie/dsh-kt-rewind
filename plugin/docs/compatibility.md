@@ -1,5 +1,7 @@
 # 兼容性
 
+本文件是面向用户的已验证宿主列表、兼容区间与环境要求的唯一维护处；运行时白名单在 `plugin/lib/compat.mjs`（`scripts/compat-watch` 收尾时同步 manifest）。其它文档只链接到这里，不复制清单。
+
 ## 声明
 
 | 项 | 值 |
