@@ -1,5 +1,7 @@
 # KT Rewind · 上下文窗口管理
 
+> **English summary** — KT Rewind is a context-window management plugin for DeepSeek Harness (DSH): in-place conversation rewind/delete/withdraw, compaction takeover with verbatim hard-rule preservation and evidence recall (`kt_recall`), conversation handoff to a fresh session, old-session tidy, and a squad (multi-agent) mode with a lead gate and shared verification ledger. It only manages what the model sees — it never touches workspace files or git. Install: `dsh plugin --profile desktop add dsh-kt-rewind@latest`, then restart DSH. Feedback: [GitHub Issues](https://github.com/Johnson-Nie/dsh-kt-rewind/issues).
+
 GitHub：[Johnson-Nie/dsh-kt-rewind](https://github.com/Johnson-Nie/dsh-kt-rewind) · npm：`dsh-kt-rewind`
 
 生产安装：`dsh plugin --profile desktop add dsh-kt-rewind@latest`（装完重启 DSH 桌面端）；或见 [`plugin/README.md`](plugin/README.md#安装生产)。
@@ -13,6 +15,16 @@ DeepSeek Harness（DSH）的上下文窗口管理插件：围绕「模型能看�
 - 测试矩阵与 DSH 升级检查清单：[`docs/TEST-MATRIX.md`](docs/TEST-MATRIX.md)
 - 架构决策：[`docs/adr/`](docs/adr/)，术语：[`GLOSSARY.md`](GLOSSARY.md)，接手说明：[`HANDOFF.md`](HANDOFF.md)
 - Go 离线日志/整理批处理 CLI：[`vacuum/README.md`](vacuum/README.md)
+
+## 快速上手（装完先做这三步）
+
+1. 重启 DSH 后在任意会话输入 `/kt-rewind`，能看到检查点列表即安装成功；悬停消息行有回退/删除/撤回按钮。
+2. 打开 **设置 →「对话整理」→ 智能压缩**，开启 KT 压缩引擎并设置触发百分比（默认关，不开则只有回退/交接/整理）。这是本插件最强的部分：硬规则原话保留、原始证据可 `kt_recall` 取回。
+3. 长会话交接用 `/kt-handoff`；多 agent 协作在预设里选小队模式。
+
+## 反馈
+
+Bug 与功能建议请提 [GitHub Issue](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new/choose)，附 DSH 版本、插件版本与复现步骤。
 
 ## 长上下文基准测试
 
