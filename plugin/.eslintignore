@@ -1,0 +1,3 @@
+# client/src 是按功能域拆分的客户端源码分片，由 scripts/build-client.mjs 拼接为单文件入口。
+# 分片共享同一个 IIFE / factory 闭包作用域，不能单独解析或运行；lint 检查生成物 client/index.js。
+client/src/

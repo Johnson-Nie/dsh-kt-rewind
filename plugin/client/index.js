@@ -1,8 +1,14 @@
+// ============================================================================
+// 生成物，勿手改，改 client/src 后运行 node scripts/build-client.mjs 重新生成。
+// 本文件由 scripts/build-client.mjs 拼接 client/src/*.js 生成；直接编辑会在重建时被覆盖。
+// 浏览器 / 宿主只加载本文件（window.__ModuleLoader__.load 单包，零运行时依赖）。
+// ============================================================================
+
 // client/index.js — dsh-kt-rewind（KT Rewind）浏览器半：消息级动作
 // （撤回重发 / 删除单条 / 回退到此）、「已回退到此处」分隔条、旧行隐藏与降级。
 //
-// 无构建步骤：手写 window.__ModuleLoader__.load 客户端包（与底座设置面板同
-// 形态），React 经 require('react') 由壳层提供。纯函数集中在文件顶部并通过
+// 单文件入口：客户端包与底座设置面板同形态，React 经 require('react') 由壳层提供。
+// 源码按功能域分片在 client/src/，由零依赖脚本拼成本文件；纯函数位于源码前部并通过
 // globalThis.__ktRewindInternals 暴露给 node:test（浏览器里无副作用）。
 //
 // 对照 DSH 0.3.0-rc.4 真实源码：
@@ -17,6 +23,10 @@
 (function (globalScope) {
   'use strict'
 
+  // ============================================================================
+  // client/src/01-rewind-model.js — 撤回/回退标记、隐藏区间与渲染文档定义（纯函数，Node 可测）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   // ---------------------------------------------------------------------------
   // 纯函数区（可在 Node 下单测；不触碰 window/document）。
   // ---------------------------------------------------------------------------
@@ -608,6 +618,10 @@
     }
   }
 
+  // ============================================================================
+  // client/src/02-remote-descriptors.js — Typert Remote 描述符（与宿主 typert 清单同形）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   // --- Typert Remote descriptors（与宿主 typert 清单保持同形；改这里必须同步
   // lib/wire.mjs 的 ktRewind 描述符）。codec 只需 mode:'strict' + create()。---
   var SOURCE_LOCATION = Object.freeze({ file: 'lib/wire.mjs', line: 1, column: 1 })
@@ -710,6 +724,10 @@
     descriptor('tidyCall', [OP_PARAM], 'JsonResult', parseJsonResult),
   ])
 
+  // ============================================================================
+  // client/src/03-tidy-policy.js — 「对话整理」策略、预设与草稿校验（纯逻辑）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   // --- 设置页「对话整理」纯逻辑（Node 可测，无 DOM 依赖）。---
   var DAY_MS = 86400000
   var TIDY_POLICY_KEYS = Object.freeze([
@@ -929,6 +947,10 @@
     }
   }
 
+  // ============================================================================
+  // client/src/04-compact-threshold-view.js — 压缩阈值视图模型（tokens / 百分比 / 原生三态）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   var COMPACT_THRESHOLD_HEADROOM_DEFAULT = 16384
   var COMPACT_THRESHOLD_MAX_TOKENS = 2000000
   var COMPACT_THRESHOLD_CHIPS = [
@@ -1153,6 +1175,10 @@
     }
   }
 
+  // ============================================================================
+  // client/src/05-tidy-view-helpers.js — 整理视图辅助函数（按钮 props、效果摘要、时间与标题）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   function subagentModelSyncCardModel(current) {
     var mode = current === 'mirror' || current === 'prune-only' ? current : 'off'
     return {
@@ -1378,6 +1404,10 @@
     }
   }
 
+  // ============================================================================
+  // client/src/06-context-guard-model.js — 上下文守护纯逻辑（横幅/状态/已关闭记录持久化）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   /** token 估算值格式化：51900 → '51.9K'，950 → '950'。 */
   function formatTokenCount(value) {
     var n = Number(value)
@@ -1635,6 +1665,10 @@
     return removed
   }
 
+  // ============================================================================
+  // client/src/07-action-models.js — 交接图片校验、工具状态与批量结果的纯逻辑
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   /** 批量操作结果摘要：全失败或部分失败给错误文案并列出失败数；0 成功且 0 总数返回 null；成功才给 ok 文案。 */
   function summarizeBatchOutcome(kind, total, okCount, errors) {
     var n = isFiniteNumber(total) ? total : 0
@@ -1803,6 +1837,10 @@
     return !!(snapshot.running === true || inboxUnsettled || legacyPending || snapshot.awaitingFirstTurn === true)
   }
 
+  // ============================================================================
+  // client/src/08-internals-export.js — globalThis.__ktRewindInternals 导出（供 node:test 使用）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   var core = Object.freeze({
     PACKAGE: PACKAGE,
     PROJECTION_KEY: PROJECTION_KEY,
@@ -1907,6 +1945,11 @@
     return
   }
 
+  // ============================================================================
+  // client/src/09-browser-bootstrap.js — 浏览器半引导：ModuleLoader 入口、React 读取与 domSupport store
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
+
   // ---------------------------------------------------------------------------
   // 浏览器半：React UI + Cordis 插件。
   // ---------------------------------------------------------------------------
@@ -1962,8 +2005,12 @@
         return pair[0]
       }
 
+      // ============================================================================
+      // client/src/10-styles-actions.js — 样式表（一）：消息动作、设计令牌与通用组件
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 样式（一次性注入 head，插件卸载时移除）。---
-      var STYLES = [
+      var STYLES_ACTIONS = [
         '.kt-rewind-actions { display: inline-flex; align-items: center; gap: 8px; margin-inline-start: 0; vertical-align: middle; }',
         '.kt-rewind-action-wrap { position: relative; display: inline-flex; width: 28px; height: 28px; }',
         '.kt-rewind-action { appearance: none; border: none; background: transparent; color: var(--dsw-alias-label-tertiary, #adb2b8); display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 6px; border-radius: 8px; box-sizing: border-box; cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }',
@@ -2166,6 +2213,13 @@
         '.kt-r-icon-btn:disabled { opacity: 0.45; cursor: default; }',
         '.kt-r-spin { display: inline-block; width: 12px; height: 12px; border: 1.5px solid currentColor; border-top-color: transparent; border-radius: 50%; flex: none; animation: kt-r-rotate 0.65s linear infinite; corner-shape: round; }',
         '@keyframes kt-r-rotate { to { transform: rotate(360deg); } }',
+      ].join('\n')
+
+      // ============================================================================
+      // client/src/11-styles-tidy.js — 样式表（二）：对话整理 / 设置页 / 交接表单
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
+      var STYLES_TIDY = [
         '.kt-r-mode-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }',
         '.kt-r-mode-card { appearance: none; display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 12px; border-radius: 10px; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-well); color: var(--kt-r-text); text-align: left; cursor: pointer; transition: transform 240ms var(--kt-r-spring), background-color 200ms ease, border-color 200ms ease, box-shadow 240ms ease; }',
         '.kt-r-mode-card:active:not(:disabled) { transform: scale(0.96); }',
@@ -2345,6 +2399,12 @@
         '.kt-rewind-tidy-meta { color: var(--kt-r-text-muted); font-size: 12px; }',
       ].join('\n')
 
+      var STYLES = STYLES_ACTIONS + '\n' + STYLES_TIDY
+
+      // ============================================================================
+      // client/src/12-styles-handoff-feedback.js — 交接弹窗样式、样式注入、toast 与输入框回填
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       var HANDOFF_STYLES = [
         '.kt-h-source-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: 12px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); }',
         '.kt-h-source-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }',
@@ -2470,6 +2530,10 @@
         tryOnce()
       }
 
+      // ============================================================================
+      // client/src/13-node-views.js — 对话节点渲染器：已回退分隔条、压缩交接文档、可见性宿主
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 分隔条渲染器（conversation.chat.node keyed 'kt-rewind-marker'）。---
       function RewindMarkerNodeView(props) {
         var data = (props.node && props.node.data) || {}
@@ -2640,6 +2704,10 @@
           }))
       }
 
+      // ============================================================================
+      // client/src/14-dialog-shells.js — 弹窗外壳与确认 / 兜底复制弹窗
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 确认弹窗（portal 到 body；react-dom 不可用时退回内联 fixed）。---
       function DialogShell(props) {
         useEffect(function () {
@@ -2768,6 +2836,10 @@
             }, '关闭')))
       }
 
+      // ============================================================================
+      // client/src/15-message-actions.js — 消息级动作（撤回重发 / 删除单条 / 回退到此）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       var ACTION_META = {
         withdraw: {
           title: '撤回并重发',
@@ -3012,6 +3084,10 @@
         return createElement(react.Fragment, null, children)
       }
 
+      // ============================================================================
+      // client/src/16-browser-runtime.js — 全局弹框 store、runtime 与 tidy / contextGuard 远程调用
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 全局弹框 store（右键菜单/设置页触发；第一个挂载的 host 渲染）---
       var globalDialogState = null
       var globalDialogListeners = new Set()
@@ -3104,6 +3180,10 @@
         })
       }
 
+      // ============================================================================
+      // client/src/17-context-guard-banner.js — 上下文守护横幅（composer 上方轻量询问）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       /** 对话内轻量询问横幅：挂在 VisibilityHost（composer overlayAnchor）内，绝对定位于输入框上方。 */
       function ContextGuardBanner(props) {
         var sessionId = props.sessionId
@@ -3458,6 +3538,10 @@
         return createPortal && typeof document !== 'undefined' && document.body ? createPortal(outer, document.body) : outer
       }
 
+      // ============================================================================
+      // client/src/18-tool-status-pill.js — 底部 dock「工具现状」胶囊控制器
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 底部 dock「工具现状」胶囊控制器：查看本会话工具/MCP，收回误放行的 MCP。 ---
       function toolStatusCallOp(body, sessionId) {
         const op = Object.assign({}, body)
@@ -3772,6 +3856,10 @@
         }
       }
 
+      // ============================================================================
+      // client/src/19-kt-select.js — KtSelect 自定义下拉选择器
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 自定义下拉选择器（select-only combobox + portal 浮层，不被弹窗滚动区裁切）。---
       function KtSelect(props) {
         var groups = Array.isArray(props.groups) ? props.groups : []
@@ -4003,6 +4091,10 @@
         return createElement('div', { className: 'kt-h-select-wrap' }, children)
       }
 
+      // ============================================================================
+      // client/src/20-handoff-dialog.js — HandoffDialog（上）：状态、图片处理与提交动作
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       function optionDomId(listId, value) {
         return listId + '-opt-' + String(value).replace(/[^a-zA-Z0-9_-]/g, '_')
       }
@@ -4405,6 +4497,11 @@
           void doSubmit(options)
         }
 
+        // ============================================================================
+        // client/src/21-handoff-dialog-view.js — HandoffDialog（下）：渲染
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
+
         var loading = !options && !optionsError
         var teamAvailable = options ? options.teamAvailable !== false : true
         var currentGroups = options ? groupsOf(options) : []
@@ -4684,6 +4781,10 @@
         )
       }
 
+      // ============================================================================
+      // client/src/22-session-dialogs-menu.js — 移入回收站弹窗、全局弹框宿主、会话信息与侧栏菜单项
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 弹框：移入回收站（右键菜单危险操作二次确认）---
       function TidyTrashDialog(props) {
         var pendingPair = useState(false)
@@ -4945,6 +5046,10 @@
         }, '移入回收站')
       }
 
+      // ============================================================================
+      // client/src/23-kt-controls.js — 设置页设计系统（一）：图标、按钮、徽标、步进器与策略网格
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 设置页「对话整理」标签页（settings.section）· Flexoki Ink & Copper 设计系统 ---
 
       var KT_ICON_PATHS = {
@@ -5113,6 +5218,10 @@
           }))
       }
 
+      // ============================================================================
+      // client/src/24-kt-motion.js — 设置页设计系统（二）：动效与折叠 / 文案 / 计数 / Tab 组件
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- Motion helpers（WAAPI + CSS transitions，可中断；按用户要求不随系统减弱动效降级）。---
       var KT_EASE_OUT = 'cubic-bezier(0.23, 1, 0.32, 1)'
 
@@ -5363,6 +5472,10 @@
           }))
       }
 
+      // ============================================================================
+      // client/src/25-kt-dialog-primitives.js — 设置页设计系统（三）：弹窗、提示与卡片容器
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       function KtFallbackModal(props) {
         useEffect(function () {
           function onKeyDown(event) {
@@ -5551,6 +5664,10 @@
             createElement('span', { className: 'kt-r-input-suffix' }, '分钟')))
       }
 
+      // ============================================================================
+      // client/src/26-context-guard-settings.js — 上下文守护设置面板（服务器卡片与阈值表单）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       function ContextGuardServerCard(props) {
         var s = props.server
         var triggers = Array.isArray(s.triggers) ? s.triggers : []
@@ -5765,6 +5882,10 @@
               }))
       }
 
+      // ============================================================================
+      // client/src/27-tidy-settings-state.js — TidySettingsSection（一）：策略转换、状态与数据加载
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       function policyToRaw(policy) {
         var p = policy || {}
         var raw = {}
@@ -6052,6 +6173,10 @@
           })
         }
 
+        // ============================================================================
+        // client/src/28-tidy-settings-actions.js — TidySettingsSection（二）：标题补全、刷新、阈值保存与子代理镜像卡
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
         /** 标题异步补全：跳过在途 id；按 100 个分片并发请求，单片成功即合并，失败静默且释放该片 id。 */
         function requestTitles(requests) {
           var list = Array.isArray(requests) ? requests : []
@@ -6292,6 +6417,10 @@
           runtime.startSessionWithDraft(prompt)
         }
 
+        // ============================================================================
+        // client/src/29-tidy-settings-policy.js — TidySettingsSection（三）：策略保存、预设/工作区编辑、整理执行与撤销
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
         function updatePolicyRaw(key, value) {
           setPolicyRaw(function (cur) { var next = Object.assign({}, cur || {}); next[key] = value; return next })
           setPolicyErrors(function (cur) { if (!cur || !cur[key]) return cur || {}; var next = Object.assign({}, cur); delete next[key]; return next })
@@ -6570,6 +6699,10 @@
           }
         }
 
+        // ============================================================================
+        // client/src/30-tidy-settings-compact-tab.js — TidySettingsSection（四）：候选列表与紧凑阈值 Tab 渲染
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
         function candidateListView(items) {
           var list = Array.isArray(items) ? items : []
           if (list.length === 0) return null
@@ -6901,6 +7034,10 @@
           )
         }
 
+        // ============================================================================
+        // client/src/31-tidy-settings-tidy-tab.js — TidySettingsSection（五）：Tab 2 会话整理渲染
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
         // ---------------- Tab 2：会话整理 ----------------
         function renderTidyTab() {
           if (!data || !data.state || !policyRaw) {
@@ -7135,6 +7272,10 @@
           })())
         }
 
+        // ============================================================================
+        // client/src/32-tidy-settings-trash-tab.js — TidySettingsSection（六）：Tab 3 回收站、保护与审计渲染
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
         // ---------------- Tab 3：回收站、保护与审计 ----------------
         function renderTrashTab() {
           if (!data || !data.state) {
@@ -7280,6 +7421,10 @@
             }, auditBody))
         }
 
+        // ============================================================================
+        // client/src/33-tidy-settings-modals.js — TidySettingsSection（七）：弹窗渲染与组件主返回
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
         // ---------------- 弹窗渲染 ----------------
         function renderConfirmModal() {
           if (confirmState !== null) lastConfirmRef.current = confirmState
@@ -7523,6 +7668,10 @@
           createElement(GlobalDialogsHost, { onClose: closeGlobalDialog, onOpenSession: function (id) { runtime.openSession(id) } }))
       }
 
+      // ============================================================================
+      // client/src/34-plugin-apply.js — 插件本体：Cordis apply、插槽注册与导出
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 插件本体。 ---
       var name = PACKAGE
       var inject = ['slots', 'remote', 'sessions', 'uiConversation', 'conversation', 'uiWorkspace']
