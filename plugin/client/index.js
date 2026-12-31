@@ -115,6 +115,20 @@
     return undefined
   }
 
+  /**
+   * 宿主合成节点的 anchorSeq 带小数偏移（见 dsh-client-ui-chat 的 CHAT_SYNTHETIC_SEQ_OFFSETS）：
+   * turn-process = controlAnchorSeq - 0.1；中断补全 assistant = boundary.seq - 0.9；
+   * 中断补全 tool-result = interruptedAt.seq - 0.8；turn-tail = data.seq + 0.1；
+   * turn-max-tokens = finalNode.seq + 0.05。它们属于哪个真实事件 seq 就按哪个 seq 判定隐藏，
+   * 否则负数偏移会落到区间起点之前（如 89.9 < 90），在已删除/已回退的位置留下空的「已完成」过程卡。
+   */
+  function owningAnchorSeq(node) {
+    var anchor = node.anchorSeq
+    if (!isFiniteNumber(anchor) || Math.floor(anchor) === anchor) return anchor
+    if (node.kind === 'turn-tail' || node.kind === 'turn-max-tokens') return Math.floor(anchor)
+    return Math.ceil(anchor)
+  }
+
   function computeHiddenNodeKeys(nodes, ranges) {
     if (!Array.isArray(nodes) || !Array.isArray(ranges) || ranges.length === 0) return []
     var keys = []
@@ -125,7 +139,8 @@
       // 部分过程卡（失败提示、回合尾部）没有 anchorSeq，只能靠回合号兜底，
       // 不能因为缺 anchorSeq 就直接跳过，否则回退后它们会残留在界面上。
       var hasAnchor = isFiniteNumber(node.anchorSeq)
-      var hit = hasAnchor && isSeqHidden(ranges, node.anchorSeq)
+      var anchorSeq = hasAnchor ? owningAnchorSeq(node) : undefined
+      var hit = hasAnchor && isSeqHidden(ranges, anchorSeq)
       if (!hit) {
         var nodeTurn = turnOfViewNode(node)
         if (nodeTurn !== undefined) {
@@ -137,7 +152,7 @@
             if (hasAnchor && node.anchorSeq === range.markerSeq) continue
             // 「回退到此」保留选中的消息，只移除其后的内容；同轮里 seq 早于移除起点的节点必须留下
             // （本区间抬高的 endSeq 已把它们排除在外，回合兜底不能反过来吞掉它们）。
-            if (hasAnchor && node.anchorSeq < range.startSeq) continue
+            if (hasAnchor && anchorSeq < range.startSeq) continue
             hit = true
             break
           }

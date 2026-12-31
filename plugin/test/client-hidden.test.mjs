@@ -171,3 +171,68 @@ test('只隐藏该轮部分节点时不隐藏工具过程分组容器（回退�
   assert.ok(!core.buildHideCss(hiddenKeys, turns).includes('[data-chat-group-key]'),
     '部分隐藏不能输出组容器规则，否则会连累同轮保留的消息')
 })
+
+// 宿主合成节点的 anchorSeq 带小数偏移：turn-process = controlAnchorSeq - 0.1，
+// 中断补全 assistant = boundary - 0.9，中断 tool-result = interruptedAt - 0.8，
+// turn-tail = data.seq + 0.1，turn-max-tokens = finalNode.seq + 0.05。
+// 它们按归属事件 seq 判定隐藏，否则会以「已完成，用时 2 秒」空卡片残留在已删除/已回退的位置。
+const DELETE_ONE_TEXT = '此处的一条消息已被删除，不再进入当前上下文。'
+
+test('回退到此：被移除回复的 turn-process 合成节点随归属 assistant 消息一起隐藏，选中消息保留', () => {
+  const nodes = [
+    { key: 't8-user-kept', kind: 'user', anchorSeq: 88, location: loc(8) },
+    { key: 't8-turn-process', kind: 'turn-process', anchorSeq: 89.9, location: { kind: 'turn', turn: { turn: 8 } } },
+    { key: 't8-ai-removed', kind: 'assistant-step', anchorSeq: 90, location: loc(8) },
+    { key: 't8-turn-tail', kind: 'turn-tail', anchorSeq: 92.1, location: { kind: 'turn', turn: { turn: 8 } } },
+    { key: 'marker', kind: 'kt-rewind-marker', anchorSeq: 93, location: loc(8), data: markerData(93, 90, 90, REWIND_TEXT) },
+  ]
+  const uiRanges = core.computeEffectiveUiRanges(nodes, [{ startSeq: 90, endSeq: 90, markerSeq: 93, seqs: [85, 86, 87, 89, 90, 91, 92] }])
+  const keys = core.computeHiddenNodeKeys(nodes, uiRanges)
+  assert.ok(keys.includes('t8-ai-removed'), '被回退的回复消息隐藏')
+  assert.ok(keys.includes('t8-turn-process'), '已完成卡片（controlAnchorSeq-0.1）必须随归属消息隐藏，不能只留空卡片')
+  assert.ok(keys.includes('t8-turn-tail'), '回合尾卡（+0.1）随归属 turn/end 隐藏')
+  assert.ok(!keys.includes('t8-user-kept'), '「回退到此」选中的用户消息必须保留')
+  assert.ok(!keys.includes('marker'), '分隔条保持可见')
+})
+
+test('删除单条助手回复：turn-process 随该回复隐藏；仅删用户消息时助手回复与其过程卡保留', () => {
+  const nodes = [
+    { key: 't7-user', kind: 'user', anchorSeq: 76, location: loc(7) },
+    { key: 't7-turn-process', kind: 'turn-process', anchorSeq: 76.9, location: { kind: 'turn', turn: { turn: 7 } } },
+    { key: 't7-ai', kind: 'assistant-step', anchorSeq: 77, location: loc(7) },
+    { key: 'marker-ai', kind: 'kt-rewind-marker', anchorSeq: 80, location: loc(7), data: markerData(80, 77, 77, DELETE_ONE_TEXT) },
+    { key: 'marker-user', kind: 'kt-rewind-marker', anchorSeq: 82, location: loc(7), data: markerData(82, 76, 76, DELETE_ONE_TEXT) },
+  ]
+  const onlyUserDeleted = core.computeHiddenNodeKeys(nodes, [{ startSeq: 76, endSeq: 76, markerSeq: 82, seqs: [76] }])
+  assert.ok(onlyUserDeleted.includes('t7-user'), '被删除的用户消息隐藏')
+  assert.ok(!onlyUserDeleted.includes('t7-ai'), '未被删除的助手回复保留')
+  assert.ok(!onlyUserDeleted.includes('t7-turn-process'), '助手回复仍可见时，它的已完成过程卡不能误隐藏')
+
+  const onlyAiDeleted = core.computeHiddenNodeKeys(nodes, [{ startSeq: 77, endSeq: 77, markerSeq: 80, seqs: [77] }])
+  assert.ok(onlyAiDeleted.includes('t7-ai'), '被删除的助手回复隐藏')
+  assert.ok(onlyAiDeleted.includes('t7-turn-process'), '回复被删后，它的已完成过程卡不能留下空卡片')
+  assert.ok(!onlyAiDeleted.includes('t7-user'), '未被删除的用户消息保留')
+
+  const bothDeleted = core.computeHiddenNodeKeys(nodes, [
+    { startSeq: 77, endSeq: 77, markerSeq: 80, seqs: [77] },
+    { startSeq: 76, endSeq: 76, markerSeq: 82, seqs: [76] },
+  ])
+  assert.ok(bothDeleted.includes('t7-turn-process'), '提问与回复都删后，过程卡不能残留')
+})
+
+test('负偏移合成子节点按归属事件隐藏，正偏移的尾部/提示节点不被相邻区间误伤', () => {
+  const nodes = [
+    { key: 'interrupted-ai', kind: 'assistant', anchorSeq: 89.1, location: loc(8) },
+    { key: 'interrupted-tool', kind: 'tool-result', anchorSeq: 89.2, location: loc(8) },
+    { key: 'turn-tail', kind: 'turn-tail', anchorSeq: 100.1, location: { kind: 'turn', turn: { turn: 9 } } },
+    { key: 'notice', kind: 'turn-max-tokens', anchorSeq: 100.05, location: { kind: 'turn', turn: { turn: 9 } } },
+  ]
+  const keys = core.computeHiddenNodeKeys(nodes, [{ startSeq: 90, endSeq: 90, markerSeq: 93, seqs: [90] }])
+  assert.ok(keys.includes('interrupted-ai'), '中断补全 assistant（seq-0.9）归到边界 seq 后随它隐藏')
+  assert.ok(keys.includes('interrupted-tool'), '中断补全 tool-result（seq-0.8）归到边界 seq 后随它隐藏')
+
+  // 只隐藏 101 这个事件时，100 的尾部节点（100.1 / 100.05）属于 100，不能误伤
+  const keep = core.computeHiddenNodeKeys(nodes, [{ startSeq: 101, endSeq: 101, markerSeq: 105, seqs: [101] }])
+  assert.ok(!keep.includes('turn-tail'))
+  assert.ok(!keep.includes('notice'))
+})
