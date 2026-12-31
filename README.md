@@ -27,6 +27,12 @@ DeepSeek Harness（DSH）的上下文窗口管理插件：围绕「模型能看�
 
 Bug 与功能建议请提 [GitHub Issue](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new/choose)，附 DSH 版本、插件版本与复现步骤。
 
+## 界面
+
+| 智能压缩 | 上下文守护 | 会话整理 |
+|---|---|---|
+| ![智能压缩](docs/assets/settings-compaction.jpg) | ![上下文守护](docs/assets/settings-context-guard.jpg) | ![会话整理](docs/assets/settings-tidy.jpg) |
+
 ## 长上下文基准测试
 
 ![长上下文主动压缩基准测试](docs/assets/compaction-benchmark-subq.png)
