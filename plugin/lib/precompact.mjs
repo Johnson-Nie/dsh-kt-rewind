@@ -138,6 +138,41 @@ export function sameSeqList(a, b) {
   return true
 }
 
+/**
+ * 预写启动提前量：按真实触发线的 25% 收敛，上限 leadTokens（默认 60k）。
+ * 预写 tick 与不变量测试共用本函数，保证“何时开始预写”只有一个定义。
+ * @param {number} triggerTokens - 宿主真实触发线。
+ * @param {number} [leadTokens] - 提前量上限。
+ * @returns {number}
+ */
+export function prewriteLeadTokens(triggerTokens, leadTokens = 60_000) {
+  if (!Number.isFinite(triggerTokens) || triggerTokens <= 0) return 0
+  return Math.min(leadTokens, Math.max(0, Math.floor(triggerTokens * 0.25)))
+}
+
+/**
+ * 预写最早启动线：上下文 token 达到该值即进入预写窗口。
+ * @param {number} triggerTokens - 宿主真实触发线。
+ * @param {number} [leadTokens] - 提前量上限。
+ * @returns {number}
+ */
+export function prewriteStartTokens(triggerTokens, leadTokens = 60_000) {
+  return triggerTokens - prewriteLeadTokens(triggerTokens, leadTokens)
+}
+
+/**
+ * 草稿配置键：除区间（shadowedSeqs）与 epoch 外，模型、窗口、摘要批次任一变化都必须另起草稿。
+ * @param {{modelKey?: unknown, modelContextWindow?: unknown, batchTokens?: unknown}} input
+ * @returns {string}
+ */
+function draftConfigKey({ modelKey, modelContextWindow, batchTokens } = {}) {
+  return JSON.stringify([
+    typeof modelKey === 'string' ? modelKey : '',
+    Number.isFinite(modelContextWindow) && modelContextWindow > 0 ? modelContextWindow : null,
+    Number.isFinite(batchTokens) && batchTokens > 0 ? batchTokens : null,
+  ])
+}
+
 function withTimeout(promise, timeoutMs) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise
   let timer
@@ -239,15 +274,16 @@ export function createPrecompactManager({ getLive, generate, leadTokens = 60_000
     if (!Array.isArray(shadowedSeqs) || shadowedSeqs.length < 2) return { started: false, reason: 'empty-range' }
     if (!Number.isFinite(triggerTokens) || triggerTokens <= 0 || !Number.isFinite(contextTokens)) return { started: false, reason: 'no-pressure' }
     // 提前量按阈值比例收敛（小窗口/低阈值时不能固定 60k，否则 triggerTokens - lead 为负会立即触发预写）。
-    const lead = Math.min(leadTokens, Math.max(0, Math.floor(triggerTokens * 0.25)))
+    const lead = prewriteLeadTokens(triggerTokens, leadTokens)
     if (contextTokens < triggerTokens - lead) return { started: false, reason: 'below-lead' }
 
+    const configKey = draftConfigKey({ modelKey, modelContextWindow, batchTokens })
     if (s.inflight) {
-      if (s.inflight.epoch === s.epoch && sameSeqList(s.inflight.shadowedSeqs, shadowedSeqs) && (modelKey === undefined || s.inflight.modelKey === modelKey)) return { started: false, reason: 'already-running' }
+      if (s.inflight.epoch === s.epoch && sameSeqList(s.inflight.shadowedSeqs, shadowedSeqs) && s.inflight.configKey === configKey) return { started: false, reason: 'already-running' }
       try { s.inflight.controller.abort(new Error('superseded by newer precompact')) } catch { /* noop */ }
       s.inflight = null
     }
-    if (s.draft && s.draft.epoch === s.epoch && sameSeqList(s.draft.shadowedSeqs, shadowedSeqs) && (modelKey === undefined || s.draft.modelKey === modelKey)) {
+    if (s.draft && s.draft.epoch === s.epoch && sameSeqList(s.draft.shadowedSeqs, shadowedSeqs) && s.draft.configKey === configKey) {
       return { started: false, reason: 'already-ready' }
     }
 
@@ -266,7 +302,7 @@ export function createPrecompactManager({ getLive, generate, leadTokens = 60_000
           s.inflight = null
           if (res && res.ok === true && typeof res.markdown === 'string' && res.markdown.trim() !== '') {
             s.failCount = 0
-            s.draft = { markdown: res.markdown, shadowedSeqs: [...seqsCopy], epoch: epochAtStart, modelKey, provider: res.provider, model: res.model, createdAt: Date.now() }
+            s.draft = { markdown: res.markdown, shadowedSeqs: [...seqsCopy], epoch: epochAtStart, modelKey, configKey, provider: res.provider, model: res.model, createdAt: Date.now() }
             return { ok: true, markdown: res.markdown }
           }
           s.failCount += 1
@@ -281,28 +317,29 @@ export function createPrecompactManager({ getLive, generate, leadTokens = 60_000
         },
       )
 
-    s.inflight = { runId, epoch: epochAtStart, shadowedSeqs: [...seqsCopy], modelKey, controller, promise }
+    s.inflight = { runId, epoch: epochAtStart, shadowedSeqs: [...seqsCopy], modelKey, configKey, controller, promise }
     return { started: true }
   }
 
   /**
    * 在真正压缩路径取草稿：只接受同 epoch、非冷静期、shadowedSeqs 逐元素一致的草稿（在跑的同区间任务可限时等待）。
    */
-  async function takeMatching({ sessionId, shadowedSeqs, modelKey, timeoutMs = 120_000 }) {
+  async function takeMatching({ sessionId, shadowedSeqs, modelKey, modelContextWindow, batchTokens = 80_000, timeoutMs = 120_000 }) {
     const s = stateOf(sessionId)
     if (s.cooldown) return null
+    const configKey = draftConfigKey({ modelKey, modelContextWindow, batchTokens })
 
-    if (s.draft && s.draft.epoch === s.epoch && sameSeqList(s.draft.shadowedSeqs, shadowedSeqs) && (modelKey === undefined || s.draft.modelKey === modelKey)) {
+    if (s.draft && s.draft.epoch === s.epoch && sameSeqList(s.draft.shadowedSeqs, shadowedSeqs) && s.draft.configKey === configKey) {
       const d = s.draft
       s.draft = null
       return { markdown: d.markdown, provider: d.provider, model: d.model, fromDraft: true }
     }
 
-    if (s.inflight && s.inflight.epoch === s.epoch && sameSeqList(s.inflight.shadowedSeqs, shadowedSeqs) && (modelKey === undefined || s.inflight.modelKey === modelKey)) {
+    if (s.inflight && s.inflight.epoch === s.epoch && sameSeqList(s.inflight.shadowedSeqs, shadowedSeqs) && s.inflight.configKey === configKey) {
       const inflight = s.inflight
       const res = await withTimeout(inflight.promise, timeoutMs)
       if (s.cooldown || s.epoch !== inflight.epoch || controllerAborted(inflight)) return null
-      if (s.draft && s.draft.epoch === s.epoch && sameSeqList(s.draft.shadowedSeqs, shadowedSeqs) && (modelKey === undefined || s.draft.modelKey === modelKey)) {
+      if (s.draft && s.draft.epoch === s.epoch && sameSeqList(s.draft.shadowedSeqs, shadowedSeqs) && s.draft.configKey === configKey) {
         const d = s.draft
         s.draft = null
         return { markdown: d.markdown, provider: d.provider, model: d.model, fromDraft: true }

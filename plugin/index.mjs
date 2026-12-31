@@ -63,7 +63,7 @@ import { planUndoReplay } from './lib/replay.mjs'
 import { createHandoffHost } from './lib/handoff-host.mjs'
 import { composeCompactReplacement, planCompact, searchEvidence, buildManualCompactionLifecycleData } from './lib/compaction.mjs'
 import { COMPACTION_PRESERVE_FILENAME } from './lib/compaction-host.mjs'
-import { installCompactionOverride, resolveRetainBudgetTokens, resolveThresholdState } from './lib/compaction-engine.mjs'
+import { installCompactionOverride, resolveCompactionPolicy, resolveRetainBudgetTokens } from './lib/compaction-engine.mjs'
 import { createPrecompactManager, measureContextTokens, measurePressureSignals, sameSeqList } from './lib/precompact.mjs'
 import { pruneOldToolResultsWithDigest } from './lib/tool-prune.mjs'
 import { createTidyHost } from './lib/tidy-host.mjs'
@@ -351,7 +351,15 @@ export async function apply(ctx, config = {}) {
 
   // 非 tool/result 的 surface replace（回退/删除标记、压缩交接文档、撤销标记）一律作废预写草稿；
   // 只有插件回退/删除标记进入回退冷静期，压缩替换只递增 epoch 清草稿。
+  let mostRecentSessionId = ''
+  /** 记录最近产生事件的会话（多会话并存/回退分叉后，设置页用量必须跟随正在交互的会话）。 */
+  function noteActiveSession(session) {
+    try {
+      if (session?.id !== undefined && session?.id !== null && String(session.id) !== '') mostRecentSessionId = String(session.id)
+    } catch { /* noop */ }
+  }
   ctx.on('session/event', (session, event) => {
+    noteActiveSession(session)
     try {
       if (!session || !event || event.type === 'tool/result') return
       if (event.type === 'turn/end') {
@@ -403,10 +411,25 @@ export async function apply(ctx, config = {}) {
   // 自动压缩后台预写：只在接近自动压缩触发线（阈值 - 60,000 token）时尝试启动，内部再做开关与冷静期判定。
   /** @type {Map<string, number>} A 层预警节流：每会话 30s 最多一次，避免每步刷屏。 */
   const pressureWarnedAt = new Map()
-  function precompactTick(agent) {
+  function readSessionRoute(session) {
+    try {
+      const hdr = typeof session?.requestHeader === 'function' ? session.requestHeader() : undefined
+      const cfg = hdr?.config ?? hdr ?? {}
+      const provider = typeof cfg.provider === 'string' ? cfg.provider : ''
+      const model = typeof cfg.model === 'string' ? cfg.model : ''
+      const maxTokens = Number.isFinite(cfg.maxTokens) && cfg.maxTokens >= 0 ? cfg.maxTokens : undefined
+      return { provider, model, maxTokens }
+    } catch {
+      return { provider: '', model: '', maxTokens: undefined }
+    }
+  }
+
+  async function precompactTick(agent) {
     const session = agent?.session
     if (!session) return
     const live = getLive()
+    const route = readSessionRoute(session)
+    const hostBaseConfig = (() => { try { return compactionOverride.hostBaseConfig?.() } catch { return undefined } })()
     // 当前会话窗口就地写入压缩引擎配置换算入口，避免全量扫描与跨窗口失真。
     try { compactionOverride.setActiveContextWindow(String(session.id), readContextWindowTokens(ctx, session)) } catch { /* 窗口未知则降级原生 */ }
     // A 层：三路机械计量与预警（零额外模型调用，与压缩阈值共享 token 计量）。
@@ -418,10 +441,14 @@ export async function apply(ctx, config = {}) {
         warnImages: live.pressureWarnImages !== false,
         warnTokens: live.pressureWarnTokens !== false,
       })
-      const state = resolveThresholdState({
+      const state = resolveCompactionPolicy({
         thresholdTokens: live.compactThresholdTokens,
         thresholdPercent: live.compactThresholdPercent,
         contextWindow: readContextWindowTokens(ctx, session),
+        reservedCompletionTokens: route.maxTokens ?? 0,
+        baseConfig: hostBaseConfig,
+        provider: route.provider,
+        model: route.model,
       })
       if (state.thresholdTruncated) {
         signals.warnings.push(`kt-rewind: ${state.mode === 'percent' ? `compactThresholdPercent ${state.thresholdPercent}%（窗口 ${state.contextWindow} 的 ${Math.floor(state.contextWindow * state.thresholdPercent / 100)} token）` : `compactThresholdTokens ${state.thresholdTokens}`} 被 headroom 截断为 ${state.effectiveThresholdTokens} token（contextWindow=${state.contextWindow}，headroom=${state.headroomTokens}）`)
@@ -458,32 +485,44 @@ export async function apply(ctx, config = {}) {
       }
     }
     if (!Number.isFinite(contextTokens)) return
-    const state = resolveThresholdState({
+    // 输出预留 O：请求头显式 maxTokens 优先；缺失时与宿主一致回退模型默认输出上限（拿不到按 0）。
+    let reservedCompletionTokens = route.maxTokens ?? 0
+    if (route.maxTokens === undefined && (route.provider !== '' || route.model !== '')) {
+      try {
+        const llm = ctx.get('llm')
+        const info = await llm?.resolveModelInfo?.(route.provider, route.model)
+        if (Number.isFinite(info?.defaultMaxTokens) && info.defaultMaxTokens >= 0) reservedCompletionTokens = info.defaultMaxTokens
+      } catch { /* 模型信息不可读时按无预留处理，与宿主无声明上限口径一致 */ }
+    }
+    const policy = resolveCompactionPolicy({
       thresholdTokens: live.compactThresholdTokens,
       thresholdPercent: live.compactThresholdPercent,
       contextWindow,
+      reservedCompletionTokens,
+      baseConfig: hostBaseConfig,
+      provider: route.provider,
+      model: route.model,
     })
-    const triggerTokens = state.mode === 'tokens'
-      ? state.effectiveThresholdTokens
-      : (state.mode === 'percent' ? Math.floor(contextWindow * state.thresholdPercent / 100) : Math.floor(contextWindow * 0.8))
+    // 预写触发线必须等于宿主真实触发线（含 headroom 截断与输出预留）；不得再用未截断的 raw 阈值。
+    const triggerTokens = policy.effectiveThresholdTokens
+    if (!Number.isFinite(triggerTokens) || triggerTokens <= 0) return
     const shadowedSeqs = (() => {
       try {
         const plan = planCompact(sessionEvents(session), surfaceNodesOf(session), {
           keepTokens: resolveRetainBudgetTokens(contextWindow, {
             thresholdTokens: live.compactThresholdTokens,
             thresholdPercent: live.compactThresholdPercent,
+            reservedCompletionTokens,
+            baseConfig: hostBaseConfig,
+            provider: route.provider,
+            model: route.model,
           }),
         })
         return plan.ok ? plan.shadowedSeqs : null
       } catch { return null }
     })()
     if (!shadowedSeqs) return
-    let modelKey = ''
-    try {
-      const hdr = typeof session.requestHeader === 'function' ? session.requestHeader() : undefined
-      const cfg = hdr?.config ?? hdr
-      modelKey = `${cfg?.provider ?? ''}/${cfg?.model ?? ''}`
-    } catch { modelKey = '' }
+    const modelKey = `${route.provider}/${route.model}`
     precompact.maybeStart({
       sessionId: String(session.id), contextTokens, triggerTokens,
       modelContextWindow: contextWindow, batchTokens: live.compactSummaryBatchTokens,
@@ -1291,10 +1330,20 @@ export async function apply(ctx, config = {}) {
    * 读取真实的宿主 contextPressure / contextBreakdown 投影与生效阈值（provider 上报前对应字段 absent）。
    * @returns {Record<string, any>} 用量回显。
    */
-  function readContextUsage() {
+  function readContextUsage(sessionId) {
     const liveSessions = (ctx.get('agents')?.list?.() ?? []).map(a => a?.session).filter(Boolean)
-    // 多会话并存时优先取最近创建的会话（长列表末尾），不再固定取第一个会话。
-    const session = liveSessions.at(-1) ?? ctx.sessions?.list?.().at(-1)
+    // 显式 sessionId 优先；否则跟随最近产生事件的会话（多会话并存、回退分叉后不会错拿别的窗口）；
+    // 尚无任何会话事件时才回退到列表末尾的活跃会话。
+    let session
+    if (typeof sessionId === 'string' && sessionId !== '') {
+      session = liveSessions.find(s => String(s.id) === sessionId)
+      if (!session) { try { session = ctx.get('sessions')?.get?.(sessionId) } catch { /* noop */ } }
+    }
+    if (!session && mostRecentSessionId !== '') {
+      session = liveSessions.find(s => String(s.id) === mostRecentSessionId)
+      if (!session) { try { session = ctx.get('sessions')?.get?.(mostRecentSessionId) } catch { /* noop */ } }
+    }
+    if (!session) session = liveSessions.at(-1) ?? ctx.sessions?.list?.().at(-1)
     let pressure
     let breakdown
     try {
@@ -1307,10 +1356,15 @@ export async function apply(ctx, config = {}) {
     const meter = measureContextTokens(ctx.get('tokenMeter'), session)
     const merged = { ...(meter && typeof meter === 'object' ? meter : {}), ...(pressure && typeof pressure === 'object' ? pressure : {}) }
     const contextWindow = Number.isFinite(merged.contextWindow) && merged.contextWindow > 0 ? merged.contextWindow : 0
-    const state = resolveThresholdState({
+    const route = readSessionRoute(session ?? {})
+    const state = resolveCompactionPolicy({
       thresholdTokens: getLive().compactThresholdTokens,
       thresholdPercent: getLive().compactThresholdPercent,
       contextWindow,
+      reservedCompletionTokens: route.maxTokens ?? 0,
+      baseConfig: (() => { try { return compactionOverride.hostBaseConfig?.() } catch { return undefined } })(),
+      provider: route.provider,
+      model: route.model,
     })
     const out = {
       sessionId: session?.id ?? null,
@@ -1332,7 +1386,7 @@ export async function apply(ctx, config = {}) {
     if (Number.isFinite(merged.pressureTokens)) out.pressureTokens = merged.pressureTokens
     if (Number.isFinite(merged.projectedTokens)) out.projectedTokens = merged.projectedTokens
     if (contextWindow > 0) out.contextWindow = contextWindow
-    if ((state.mode === 'tokens' || state.thresholdTruncated === true) && state.effectiveThresholdTokens !== undefined) out.effectiveThresholdTokens = state.effectiveThresholdTokens
+    if (contextWindow > 0 && Number.isFinite(state.effectiveThresholdTokens)) out.effectiveThresholdTokens = state.effectiveThresholdTokens
     if (breakdown && typeof breakdown === 'object') {
       out.contextBreakdown = {
         systemTokens: Number.isFinite(breakdown.systemTokens) ? breakdown.systemTokens : 0,
@@ -1347,7 +1401,7 @@ export async function apply(ctx, config = {}) {
    * 组装压缩与交接设置载荷（设置页读取与写入后共用同一形状）。
    * @param {{replaceNative?: boolean, thresholdPercent?: number, thresholdTokens?: number, handoffEnabled?: boolean, handoffAutoOpen?: boolean, subagentModelSync?: string}} patch - 本次写入覆盖（用于 mock settings 未刷新 volatile 时回显）。
    */
-  async function compactionSettingsPayload(patch = {}) {
+  async function compactionSettingsPayload(patch = {}, sessionId) {
     const preservePath = path.join(dataDirOf(), COMPACTION_PRESERVE_FILENAME)
     let preserveExists = false
     let raw = ''
@@ -1364,7 +1418,7 @@ export async function apply(ctx, config = {}) {
       replaceNative: patch.replaceNative !== undefined ? patch.replaceNative : live.compactReplaceNative === true,
       thresholdPercent: patch.thresholdPercent !== undefined ? patch.thresholdPercent : (live.compactThresholdPercent ?? 0),
       thresholdTokens: patch.thresholdTokens !== undefined ? patch.thresholdTokens : (live.compactThresholdTokens ?? 0),
-      usage: readContextUsage(),
+      usage: readContextUsage(sessionId),
       preservePath,
       preserveExists,
       preserveContent,
@@ -1384,13 +1438,13 @@ export async function apply(ctx, config = {}) {
    * 读取压缩接管开关、阈值与保留要求文档信息（设置页用）。
    * @returns {Promise<{ok: true, json: string}>} 结果。
    */
-  async function compactionSettingsInfo() {
-    return { ok: true, json: JSON.stringify(await compactionSettingsPayload()) }
+  async function compactionSettingsInfo(sessionId) {
+    return { ok: true, json: JSON.stringify(await compactionSettingsPayload({}, sessionId)) }
   }
 
   /** 读取真实上下文用量与生效阈值（设置页用量回显）。 */
-  async function contextUsageInfo() {
-    return { ok: true, json: JSON.stringify(readContextUsage()) }
+  async function contextUsageInfo(sessionId) {
+    return { ok: true, json: JSON.stringify(readContextUsage(sessionId)) }
   }
 
   /**
@@ -1893,8 +1947,8 @@ export async function apply(ctx, config = {}) {
       try {
         const op = JSON.parse(String(opJson ?? ''))
         if (op !== null && typeof op === 'object') {
-          if (op.op === 'compactSettingsGet') return await compactionSettingsInfo()
-          if (op.op === 'contextUsageGet') return await contextUsageInfo()
+          if (op.op === 'compactSettingsGet') return await compactionSettingsInfo(typeof op.sessionId === 'string' ? op.sessionId : undefined)
+          if (op.op === 'contextUsageGet') return await contextUsageInfo(typeof op.sessionId === 'string' ? op.sessionId : undefined)
           if (op.op === 'contextGuardGet') return contextGuardGet(op)
           if (op.op === 'contextGuardAction') return await contextGuardAction(op)
           if (op.op === 'toolStatusGet') return { ok: true, json: JSON.stringify(toolStatus.getOverview(typeof op.sessionId === 'string' ? op.sessionId : '')) }

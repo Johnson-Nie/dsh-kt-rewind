@@ -87,39 +87,135 @@ export function effectiveThresholdTokens(value) {
   return Number.isInteger(n) && n >= 0 && n <= 2_000_000 ? n : 0
 }
 
+/** 宿主 BasicCompactionEngine 默认阈值比例与默认余量（与宿主 ResolvedConfig 默认值一致）。 */
+export const HOST_DEFAULT_THRESHOLD_RATIO = 0.8
+export const HOST_DEFAULT_HEADROOM_TOKENS = 65536
+export const HOST_DEFAULT_RETAIN_RATIO = 0.16
+
+function positiveNumberOr(value, fallback) {
+  return Number.isFinite(value) && value > 0 ? value : fallback
+}
+
+function nonNegativeNumberOr(value, fallback) {
+  return Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
+function matchModelPolicy(baseConfig, provider, model) {
+  const policies = Array.isArray(baseConfig?.modelPolicies) ? baseConfig.modelPolicies : []
+  if (provider === '' || model === '') return undefined
+  for (const policy of policies) {
+    if (policy && typeof policy === 'object' && policy.provider === provider && policy.model === model) return policy
+  }
+  return undefined
+}
+
 /**
- * 推导生效阈值状态与静默 headroom 截断回显。
- * @param {{thresholdTokens?: unknown, thresholdPercent?: unknown, contextWindow?: number}} input - 输入。
- * @returns {{mode: 'tokens'|'percent'|'native', thresholdTokens: number, thresholdPercent: number, effectiveThresholdTokens: number, thresholdTruncated: boolean, headroomTokens: number, contextWindow: number}} 状态。
+ * 宿主真实压缩触发线：与 BasicCompactionEngine 的 resolveCompactSpec 同口径
+ * `floor(min(W × ratio, W − O − headroom))`，W=contextWindow，O=输出预留，headroom=余量。
+ * 所有需要知道“宿主何时真的会压缩”的地方（预写 tick、阈值回显、保留预算）都只能调用这里。
+ * @param {{contextWindow?: number, thresholdRatio?: number, headroomTokens?: number, reservedCompletionTokens?: number}} [input]
+ * @returns {number} 真实触发线（token），窗口未知或已被余量压没时为 0。
  */
-export function resolveThresholdState({ thresholdTokens, thresholdPercent, contextWindow } = {}) {
+export function resolveHostTriggerTokens({ contextWindow, thresholdRatio, headroomTokens, reservedCompletionTokens = 0 } = {}) {
+  const window = Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 0
+  if (window <= 0) return 0
+  const ratio = positiveNumberOr(thresholdRatio, HOST_DEFAULT_THRESHOLD_RATIO)
+  const headroom = nonNegativeNumberOr(headroomTokens, HOST_DEFAULT_HEADROOM_TOKENS)
+  const reserve = nonNegativeNumberOr(reservedCompletionTokens, 0)
+  return Math.max(0, Math.floor(Math.min(window * ratio, window - reserve - headroom)))
+}
+
+/**
+ * 单一阈值策略入口：native / percent / tokens 三模式的真实触发线、余量、尾部保留预算全部由这里推导。
+ * - native：沿用宿主原始配置（含 modelPolicies 按 provider/model 命中）的 thresholdRatio / headroomTokens；
+ * - percent：ratio = percent/100，headroom = SAFE_COMPACTION_HEADROOM_TOKENS；
+ * - tokens：ratio = min(tokens, W − headroom) / W，之后仍由宿主公式按输出预留 O 再封顶一次；
+ * - retain：floor((W − O) × retainRatio)，override 模式取 min(原 retainRatio, ratio/2)。
+ * @param {{thresholdTokens?: unknown, thresholdPercent?: unknown, contextWindow?: number, reservedCompletionTokens?: number, baseConfig?: Record<string, any>, provider?: string, model?: string}} [input]
+ * @returns {{mode: 'tokens'|'percent'|'native', thresholdTokens: number, thresholdPercent: number, contextWindow: number, reservedCompletionTokens: number, thresholdRatio: number, headroomTokens: number, retainRatio: number, retainTokens: number, effectiveThresholdTokens: number, thresholdTruncated: boolean}} 策略快照。
+ */
+export function resolveCompactionPolicy({
+  thresholdTokens,
+  thresholdPercent,
+  contextWindow,
+  reservedCompletionTokens = 0,
+  baseConfig,
+  provider = '',
+  model = '',
+} = {}) {
   const tokens = effectiveThresholdTokens(thresholdTokens)
   const percent = effectiveThresholdPercent(thresholdPercent)
   const window = Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 0
-  const headroom = SAFE_COMPACTION_HEADROOM_TOKENS
-  if (tokens > 0) {
-    const cap = window > 0 ? Math.max(0, window - headroom) : tokens
-    return {
-      mode: 'tokens', thresholdTokens: tokens, thresholdPercent: 0,
-      effectiveThresholdTokens: Math.min(tokens, cap),
-      thresholdTruncated: window > 0 && tokens > cap,
-      headroomTokens: headroom, contextWindow: window,
-    }
+  const reserve = nonNegativeNumberOr(reservedCompletionTokens, 0)
+  const base = baseConfig && typeof baseConfig === 'object' ? baseConfig : {}
+  const matched = matchModelPolicy(base, typeof provider === 'string' ? provider : '', typeof model === 'string' ? model : '')
+  const baseRetainRatio = positiveNumberOr(matched?.retainRatio, positiveNumberOr(base.retainRatio, HOST_DEFAULT_RETAIN_RATIO))
+  const mode = tokens > 0 ? 'tokens' : (percent > 0 ? 'percent' : 'native')
+  let thresholdRatio
+  let headroomTokens
+  let retainRatio
+  let retainTokens
+  if (mode === 'native') {
+    thresholdRatio = positiveNumberOr(matched?.thresholdRatio, positiveNumberOr(base.thresholdRatio, HOST_DEFAULT_THRESHOLD_RATIO))
+    headroomTokens = nonNegativeNumberOr(matched?.headroomTokens, nonNegativeNumberOr(base.headroomTokens, HOST_DEFAULT_HEADROOM_TOKENS))
+    retainRatio = baseRetainRatio
+    const absoluteRetain = matched?.retainTokens ?? base.retainTokens
+    retainTokens = Number.isFinite(absoluteRetain) && absoluteRetain >= 0
+      ? Math.floor(absoluteRetain)
+      : (window > 0 ? Math.max(2000, Math.floor(Math.max(0, window - reserve) * retainRatio)) : 2000)
+  } else {
+    headroomTokens = SAFE_COMPACTION_HEADROOM_TOKENS
+    thresholdRatio = mode === 'percent'
+      ? percent / 100
+      : (window > 0 ? Math.min(tokens, Math.max(0, window - headroomTokens)) / window : 0)
+    retainRatio = Math.min(baseRetainRatio, thresholdRatio / 2)
+    retainTokens = window > 0 ? Math.max(2000, Math.floor(Math.max(0, window - reserve) * retainRatio)) : 2000
   }
-  if (percent > 0) {
-    const raw = window > 0 ? Math.floor(window * percent / 100) : 0
-    const cap = window > 0 ? Math.max(0, window - headroom) : raw
-    const effective = window > 0 ? Math.min(raw, cap) : 0
-    return {
-      mode: 'percent', thresholdTokens: 0, thresholdPercent: percent,
-      effectiveThresholdTokens: effective,
-      thresholdTruncated: window > 0 && raw > cap, headroomTokens: headroom, contextWindow: window,
+  let effectiveTokens = 0
+  let thresholdTruncated = false
+  if (mode === 'native') {
+    effectiveTokens = window > 0
+      ? resolveHostTriggerTokens({ contextWindow: window, thresholdRatio, headroomTokens, reservedCompletionTokens: reserve })
+      : 0
+  } else if (mode === 'tokens') {
+    if (window > 0) {
+      const cap = Math.max(0, window - headroomTokens)
+      effectiveTokens = Math.min(tokens, cap)
+      thresholdTruncated = tokens > cap
+      // 输出预留 O 由宿主公式再扣一次；显示与预写必须按扣完后的真实值。
+      if (reserve > 0) {
+        effectiveTokens = Math.max(0, Math.floor(Math.min(effectiveTokens, window - reserve - headroomTokens)))
+        thresholdTruncated = tokens > effectiveTokens
+      }
+    } else {
+      effectiveTokens = tokens
     }
+  } else {
+    const raw = window > 0 ? Math.floor(window * percent / 100) : 0
+    const cap = window > 0 ? Math.max(0, window - headroomTokens) : raw
+    effectiveTokens = window > 0
+      ? Math.max(0, Math.floor(Math.min(window * thresholdRatio, window - reserve - headroomTokens)))
+      : 0
+    thresholdTruncated = window > 0 && (raw > cap || effectiveTokens < raw)
   }
   return {
-    mode: 'native', thresholdTokens: 0, thresholdPercent: 0,
-    effectiveThresholdTokens: 0, thresholdTruncated: false,
-    headroomTokens: headroom, contextWindow: window,
+    mode, thresholdTokens: tokens, thresholdPercent: percent, contextWindow: window,
+    reservedCompletionTokens: reserve, thresholdRatio, headroomTokens, retainRatio, retainTokens,
+    effectiveThresholdTokens: effectiveTokens, thresholdTruncated,
+  }
+}
+
+/**
+ * 推导生效阈值状态与静默 headroom 截断回显（resolveCompactionPolicy 的兼容视图）。
+ * @param {{thresholdTokens?: unknown, thresholdPercent?: unknown, contextWindow?: number, reservedCompletionTokens?: number, baseConfig?: Record<string, any>, provider?: string, model?: string}} [input] - 输入。
+ * @returns {{mode: 'tokens'|'percent'|'native', thresholdTokens: number, thresholdPercent: number, effectiveThresholdTokens: number, thresholdTruncated: boolean, headroomTokens: number, contextWindow: number}} 状态。
+ */
+export function resolveThresholdState(input = {}) {
+  const p = resolveCompactionPolicy(input)
+  return {
+    mode: p.mode, thresholdTokens: p.thresholdTokens, thresholdPercent: p.thresholdPercent,
+    effectiveThresholdTokens: p.effectiveThresholdTokens, thresholdTruncated: p.thresholdTruncated,
+    headroomTokens: p.headroomTokens, contextWindow: p.contextWindow,
   }
 }
 
@@ -244,20 +340,14 @@ export function buildThresholdAdjustedConfig(config, percentOrOptions) {
 }
 
 /**
- * 预写计划与实际压缩共用的尾部保留预算（token）：与 buildThresholdAdjustedConfig 的 retainRatio 同源。
+ * 预写计划与实际压缩共用的尾部保留预算（token）：直接取 resolveCompactionPolicy 的 retainTokens，
+ * 与宿主保留口径（含输出预留 O 与 native 原始 retainRatio）同源，不再单独复算。
  * @param {number} contextWindow
- * @param {{thresholdTokens?: unknown, thresholdPercent?: unknown}} [thresholds]
+ * @param {{thresholdTokens?: unknown, thresholdPercent?: unknown, reservedCompletionTokens?: number, baseConfig?: Record<string, any>, provider?: string, model?: string}} [thresholds]
  * @returns {number}
  */
-export function resolveRetainBudgetTokens(contextWindow, { thresholdTokens, thresholdPercent } = {}) {
-  const win = Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 0
-  if (win <= 0) return 2000
-  const state = resolveThresholdState({ thresholdTokens, thresholdPercent, contextWindow: win })
-  const ratio = state.mode === 'tokens'
-    ? state.effectiveThresholdTokens / win
-    : (state.mode === 'percent' ? state.thresholdPercent / 100 : 0)
-  const retainRatio = ratio > 0 ? Math.min(0.16, ratio / 2) : 0.16
-  return Math.max(2000, Math.floor(win * retainRatio))
+export function resolveRetainBudgetTokens(contextWindow, { thresholdTokens, thresholdPercent, reservedCompletionTokens = 0, baseConfig, provider, model } = {}) {
+  return resolveCompactionPolicy({ thresholdTokens, thresholdPercent, contextWindow, reservedCompletionTokens, baseConfig, provider, model }).retainTokens
 }
 
 /**
@@ -461,7 +551,12 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
                   const cfg = hdr?.config ?? hdr
                   draftModelKey = `${cfg?.provider ?? ''}/${cfg?.model ?? ''}`
                 } catch { draftModelKey = '' }
-                const draft = await precompact.takeMatching({ sessionId, shadowedSeqs, modelKey: draftModelKey || undefined, timeoutMs: 90_000 })
+                const draft = await precompact.takeMatching({
+                  sessionId, shadowedSeqs, modelKey: draftModelKey || undefined,
+                  modelContextWindow: readContextWindow(session),
+                  batchTokens: live.compactSummaryBatchTokens,
+                  timeoutMs: 90_000,
+                })
                 if (draft && typeof draft.markdown === 'string' && draft.markdown.trim() !== '') {
                   progressMarkdown = draft.markdown
                   meta = draft
@@ -681,7 +776,10 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
       } catch (error) {
         warn(`kt-rewind: pre-step tool prune failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
       }
-      try { precompactTick?.(payload?.agent) } catch { /* 预写后台草稿绝不阻塞主对话 */ }
+      try {
+        const pending = precompactTick?.(payload?.agent)
+        if (pending && typeof pending.then === 'function') pending.catch(() => { /* 预写后台草稿绝不阻塞主对话 */ })
+      } catch { /* 预写后台草稿绝不阻塞主对话 */ }
       return typeof next === 'function' ? next() : undefined
     }, { prepend: true })
   } catch {
@@ -702,5 +800,15 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
   } catch {
     // 测试/精简上下文没有 effect：调用方仍可手动 dispose
   }
-  return { sync, restore, count: () => patched.size, dispose, getTokenMeter, setActiveContextWindow }
+  /** 当前被接管引擎的宿主原始配置（native 模式的阈值/余量/保留口径都从它读，不另复制常量）。 */
+  function hostBaseConfig() {
+    for (const entry of patched.values()) {
+      try {
+        const cfg = typeof entry.latestConfig === 'function' ? entry.latestConfig() : undefined
+        if (cfg && typeof cfg === 'object') return cfg
+      } catch { /* 该引擎不可读则看下一个 */ }
+    }
+    return undefined
+  }
+  return { sync, restore, count: () => patched.size, dispose, getTokenMeter, setActiveContextWindow, hostBaseConfig }
 }

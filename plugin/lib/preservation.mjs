@@ -9,6 +9,7 @@
 
 import { COMPACT_SOURCE_KIND } from './constants.mjs'
 import { hasExplicitKeepLine, isGeneratedContextText } from './generated-docs.mjs'
+import { stripHardRulesBlocks } from './preserve-blocks.mjs'
 
 
 const SUMMARY_MARKERS = [
@@ -67,7 +68,8 @@ function extractSections(text, headingPattern) {
     if (content !== '' && !PLACEHOLDER_CONTENT.test(content)) sections.push(content)
     current = null
   }
-  const isKnownSectionHeading = (line) => isTemplateHeading(line) || headingPattern.test(line)
+  const isKnownSectionHeading = (line) => isTemplateHeading(line) || headingPattern.test(line) || isDocumentBoundaryHeading(line)
+  const isBlockBoundary = (line) => /^<(?:user-hard-rules|active-tasks|read-files|modified-files|files-read)(?:\s|>)/u.test(line) || /^<\/(?:user-hard-rules|active-tasks|read-files|modified-files|files-read)>/u.test(line)
   for (const line of lines) {
     const trimmed = line.trim()
     const fenceMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/)
@@ -89,13 +91,14 @@ function extractSections(text, headingPattern) {
     if (heading) {
       const isKnown = isKnownSectionHeading(trimmed)
       if (current !== null) {
+        // 模板/受保护节标题与交接文档边界标题会结束本节；其余内部标题（如规则自带的 ## Build）原样留在节内。
         if (isKnown) flush()
         else { current.push(line); continue }
       }
       if (current === null && headingPattern.test(trimmed)) current = []
       continue
     }
-    if (SUMMARY_CLOSE_TAG.test(trimmed)) { flush(); continue }
+    if (SUMMARY_CLOSE_TAG.test(trimmed) || isBlockBoundary(trimmed)) { flush(); continue }
     if (HTML_COMMENT_LINE.test(trimmed)) continue
     if (current !== null) current.push(line)
   }
@@ -104,6 +107,84 @@ function extractSections(text, headingPattern) {
   const unique = []
   for (const section of sections) if (!unique.includes(section)) unique.push(section)
   return unique.join('\n\n')
+}
+
+// 交接首条消息/交接底稿里的文档级标题：受保护节遇到它们必须结束，不能把「下一步任务」或下一段正文吞进 pinned/人设节。
+const DOCUMENT_BOUNDARY_HEADINGS = [
+  /^#{1,6}\s+交接(?:\s|（|\(|$)/u,
+  /^#{1,6}\s+下一步任务\s*$/u,
+  /^#{1,6}\s+最初用户目标(?:\s*（参考）)?\s*$/u,
+  /^#{1,6}\s+此前压缩摘要(?:\s*（.*）)?\s*$/u,
+  /^#{1,6}\s+近期进度摘要参考(?:\s*（.*）)?\s*$/u,
+  /^#{1,6}\s+对话记录(?:\s*（.*）)?\s*$/u,
+  /^#{1,6}\s+最近对话节选\s*$/u,
+  /^#{1,6}\s+Deterministically preserved items(?:\s*（.*）)?\s*$/u,
+  /^#{1,6}\s+附带图片(?:\s*（.*）)?\s*$/u,
+]
+
+function isDocumentBoundaryHeading(line) {
+  return DOCUMENT_BOUNDARY_HEADINGS.some(pattern => pattern.test(line))
+}
+
+const SUMMARY_SECTION_HEADING_LIST = [
+  /^##\s+Task Overview\s*$/i,
+  /^##\s+Progress\s*$/i,
+  /^##\s+技术约束与决策\s*$/i,
+  /^##\s+Errors & Fixes\s*$/i,
+  /^##\s+Active Context\s*$/i,
+  /^##\s+Next Steps\s*$/i,
+  /^##\s+Commitments & Constraints\s*$/i,
+]
+
+function isSummarySectionHeadingLine(line) {
+  return SUMMARY_SECTION_HEADING_LIST.some(pattern => pattern.test(line))
+}
+
+/**
+ * 只保留上一轮摘要的 7 段正文：结构切割掉硬规则原话块、机械清单、元数据注释、pinned/人设保留节，
+ * 无论旧保留区被追加在正文尾部还是被拼接在正文前面，都不让它渗进上一轮摘要（避免二次压缩重复叠加）。
+ * @param {string} value - 旧摘要/上轮 markdown。
+ * @returns {string} 纯摘要正文。
+ */
+export function stripSummaryPreservedExtras(value) {
+  let text = String(value ?? '').replace(/\r\n?/gu, '\n')
+  const wrapper = text.match(/<compacted-summary>([\s\S]*?)(?:<\/compacted-summary>|$)/u)
+  if (wrapper !== null) text = wrapper[1]
+  text = stripHardRulesBlocks(text)
+  text = text.replace(/<(active-tasks|read-files|modified-files|files-read)>[\s\S]*?(?:<\/\1>|$)/gu, '')
+  text = text.replace(/<!--\s*kt-rewind-meta:[\s\S]*?-->/gu, '')
+  const lines = text.split('\n')
+  const kept = []
+  let skipping = false
+  const SECTION_START = /^#{1,6}\s+(?:User-Pinned Must-Keep Items|Agent Preset(?:\s*&\s*Working Rules)?|Standing Instructions)(?:\s*\(verbatim\))?\s*$/i
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (SECTION_START.test(trimmed)) { skipping = true; continue }
+    if (skipping) {
+      const resumeSummary = isSummarySectionHeadingLine(trimmed)
+      const resumeBoundary = isDocumentBoundaryHeading(trimmed)
+      const resumeTag = /^<(?:user-hard-rules|active-tasks|read-files|modified-files|files-read)\b/u.test(trimmed) || /^<\/?(?:compacted-summary|summary)\b/u.test(trimmed)
+      if (resumeSummary || resumeBoundary || resumeTag) skipping = false
+      if (!skipping && resumeSummary) kept.push(line)
+      continue
+    }
+    kept.push(line)
+  }
+  let body = kept.join('\n')
+  const bodyLines = body.split('\n')
+  const firstSummary = bodyLines.findIndex(line => isSummarySectionHeadingLine(line.trim()))
+  if (firstSummary > 0) bodyLines.splice(0, firstSummary)
+  const fromFirst = bodyLines.findIndex(line => isSummarySectionHeadingLine(line.trim()))
+  if (fromFirst >= 0) {
+    for (let index = fromFirst; index < bodyLines.length; index += 1) {
+      const trimmed = bodyLines[index].trim()
+      if (index > fromFirst && (isDocumentBoundaryHeading(trimmed) || /^<(?:active-tasks|read-files|modified-files|files-read)\b/u.test(trimmed))) {
+        bodyLines.length = index
+        break
+      }
+    }
+  }
+  return bodyLines.join('\n').trim()
 }
 
 const AGENT_HEADING = /^#{1,6}\s+Agent Preset(?:\s*&\s*Working Rules)?(?:\s*\(verbatim\))?\s*$/i

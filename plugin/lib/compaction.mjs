@@ -1,5 +1,6 @@
 // lib/compaction.mjs — 上下文压缩共享内核纯函数：切点规划、轮次分批、摘要序列化、提示词模板、证据检索。
 import { isGeneratedSummaryLike } from './generated-docs.mjs'
+import { stripSummaryPreservedExtras } from './preservation.mjs'
 
 import { COMPACT_SOURCE_KIND, MARKER_SOURCE_KIND } from './constants.mjs'
 import { codedError } from './errors.mjs'
@@ -173,7 +174,8 @@ export function buildCompactionPrompt({ guide, transcript, focus, mode = 'initia
     `Use these exact 7 headings in this order (with the 3 subheadings under Progress):\n${SUMMARY_SPEC_TEXT}`,
   ].filter(part => part !== '').join('\n\n')
 
-  const previousBlock = isUpdate ? `<previous-summary>\n${String(previousSummary ?? '').trim()}\n</previous-summary>\n\n` : ''
+  const cleanPreviousSummary = isUpdate ? stripSummaryPreservedExtras(previousSummary) : ''
+  const previousBlock = isUpdate ? `<previous-summary>\n${String(cleanPreviousSummary ?? '').trim()}\n</previous-summary>\n\n` : ''
   return {
     system,
     user: `${isUpdate ? 'Incrementally update the progress summary using the previous summary and the new conversation transcript below.' : 'Compress the following conversation into a progress summary.'}\n\n## Focus for this compaction\n${focusText}\n\n${previousBlock}## Conversation transcript (each block starts with 〔seq:N〕, the original event sequence number; cite useful ones)\n${transcriptText}`,

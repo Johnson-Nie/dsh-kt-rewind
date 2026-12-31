@@ -16,6 +16,7 @@ import { SAFE_SUMMARY_MAX_TOKENS } from './compaction-engine.mjs'
 import { MARKER_SOURCE_KIND } from './constants.mjs'
 import { messageOf } from './errors.mjs'
 import { currentSurfaceSeqs } from './handoff.mjs'
+import { stripSummaryPreservedExtras } from './preservation.mjs'
 import { cleanPromptText, messageContentOf, projectTrajectory, renderParentView, visibleTextFromContent } from './trajectory.mjs'
 
 const SUMMARY_TIMEOUT_MS = 180_000
@@ -523,21 +524,8 @@ async function executeSummaryKernel({
 
   const shadowedSeqs = Array.isArray(plan?.shadowedSeqs) ? plan.shadowedSeqs : []
 
-  // 只取旧摘要的 7 段正文：去掉外层追加的硬规则/机械清单/元数据块（结构切割，不用正则），避免二次压缩重复叠加。
-  const stripCompactExtras = (value) => {
-    const lines = String(value ?? '').split('\n')
-    let lastHeadingLine = -1
-    for (let i = 0; i < lines.length; i += 1) {
-      if (SUMMARY_SECTION_HEADINGS.includes(lines[i].trim())) lastHeadingLine = i
-    }
-    if (lastHeadingLine < 0) return String(value ?? '').trim()
-    const markers = ['<user-hard-rules>', '<active-tasks>', '<read-files>', '<modified-files>', '<files-read>', '<!-- kt-rewind-meta:', '## User-Pinned Must-Keep Items (verbatim)', '## Agent Preset & Working Rules (verbatim)']
-    for (let i = lastHeadingLine + 1; i < lines.length; i += 1) {
-      const trimmed = lines[i].trimStart()
-      if (markers.some(marker => trimmed.startsWith(marker))) return lines.slice(0, i).join('\n').trim()
-    }
-    return String(value ?? '').trim()
-  }
+  // 只取旧摘要的 7 段正文：结构化去掉硬规则/机械清单/元数据/保留节（无论在前还是在后），避免二次压缩渗入上一轮摘要。
+  const stripCompactExtras = (value) => stripSummaryPreservedExtras(value)
 
   // 提取上一轮摘要（显式 previousSummary 优先，否则取最后一个旧 <compacted-summary>/compact 节点）
   const bySeq = new Map()

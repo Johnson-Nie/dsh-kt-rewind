@@ -11,7 +11,7 @@
 // 状态与日志只写 ~/.dsh/kt-rewind-compat-watch/（可用 KT_WATCH_HOME 覆盖），不动工作区文件以外的配置。
 
 import { spawnSync } from 'node:child_process'
-import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -19,12 +19,14 @@ import {
   appendVerifiedVersionToCompatTest,
   buildChangelogEntry,
   bumpPatch,
+  findWeakenedTestAssertions,
   parseFeedVersion,
   preparePackageJson,
   resolveCordisVersion,
   selectCandidateVersion,
   syncLockVersion,
   updateCompatModule,
+  updateCompatRange,
   updateCompatibilityDoc,
   updateCompatTestPin,
   upsertChangelog,
@@ -41,7 +43,7 @@ const STATE_FILE = path.join(STATE_DIR, 'state.json')
 const LAST_RUN_FILE = path.join(STATE_DIR, 'last-run.json')
 const MODEL_PATCH = path.join(HERE, 'model.patch.yml')
 const MODEL_NAME = 'DeepSeek V4.1 Flash Eco 1214 · Open Design（opendesign/deepseek-v4.1-flash-eco-1214）'
-const REGISTRY = 'https://registry.npmjs.org'
+const REGISTRY = process.env.KT_WATCH_REGISTRY || 'https://registry.npmjs.org'
 const HOST_PACKAGE = '@deepseek-ai/dsh-session'
 const DESKTOP_ASAR_CANDIDATES = [
   process.env.KT_DSH_APP_ASAR,
@@ -92,6 +94,7 @@ function writeJson(file, value) {
 }
 
 function notify(title, message) {
+  if (process.env.KT_WATCH_DISABLE_NOTIFY === '1') return
   try {
     const text = String(message).replace(/\s+/gu, ' ').slice(0, 200)
     spawnSync('/usr/bin/osascript', ['-e', `display notification ${JSON.stringify(text)} with title ${JSON.stringify(title)}`], { timeout: 8000 })
@@ -243,6 +246,7 @@ function readCompatState() {
 }
 
 async function fetchUpgradeNotes(baseline) {
+  if (process.env.KT_WATCH_OFFLINE === '1') return '（离线夹具：跳过 upgrade-guide 拉取）'
   try {
     const api = `https://api.github.com/repos/deepseek-ai/deepseek-harness/contents/docs/upgrade-guide/v${encodeURIComponent(baseline)}?ref=master`
     const response = await fetch(api, {
@@ -349,6 +353,8 @@ async function runPipeline(candidate, { baseline, oldVersion, meta, args, compat
   if (!add.ok) return { summary: statusSummary('failed', { candidate, stage: 'worktree', detail: tail(add.output, 2000) }) }
   const baseSha = sh('git', ['rev-parse', 'main']).output.trim()
   saveLog('git-worktree-add.log', add.output)
+  // 自动适配代理只能新增测试或新增断言；先快照既有测试（compat 版本钉死断言由流水线机械维护，单独排除）。
+  const testSnapshot = collectExistingTests(pluginDir)
 
   // 1) 依赖与版本钉死断言准备
   const pkgPath = path.join(pluginDir, 'package.json')
@@ -370,6 +376,13 @@ async function runPipeline(candidate, { baseline, oldVersion, meta, args, compat
   const testSource = readFileSync(testPath, 'utf8')
   const pinnedTest = updateCompatTestPin(testSource, { baseline, candidate })
   if (pinnedTest !== testSource) writeFileSync(testPath, pinnedTest)
+  // 候选跨区间上界时，必须在第一次新宿主 verify 前把 compat.mjs 的支持区间扩到包含候选，
+  // 否则兼容性断言必然失败，只能被逼去改测试或改白名单。已验证清单仍留到收尾复测通过后再追加。
+  const prepareCompatPath = path.join(pluginDir, 'lib/compat.mjs')
+  const prepareCompatSource = readFileSync(prepareCompatPath, 'utf8')
+  const preparedRange = widenRangeForCandidate(compat.range, candidate)
+  const rangedCompat = updateCompatRange(prepareCompatSource, preparedRange)
+  if (rangedCompat !== prepareCompatSource) writeFileSync(prepareCompatPath, rangedCompat)
   log(prepared.changed ? `已升级 devDependencies（Cordis=${cordisVersion ?? '保持原值'}）` : 'package.json 无需升级')
 
   const install = prepared.changed
@@ -398,6 +411,33 @@ async function runPipeline(candidate, { baseline, oldVersion, meta, args, compat
     })
     saveLog(`agent-round${agentRounds}.log`, `${agent.output}\n\n===== PROMPT =====\n${prompt}\n`)
     log(`代理退出码=${agent.code}，输出末尾：${tail(agent.output.trim(), 300).replace(/\s+/gu, ' ')}`)
+    const integrityProblems = findWeakenedTestAssertions(testSnapshot, collectExistingTests(pluginDir))
+    if (integrityProblems.length > 0) {
+      saveLog(`test-integrity-round${agentRounds}.log`, `${integrityProblems.join('\n')}\n`)
+      const report = [
+        `# kt-rewind 自动适配中止：DSH ${candidate} 改动了既有测试断言`,
+        '',
+        `- 时间：${new Date().toISOString()}`,
+        `- 基线：${baseline}`,
+        `- 代理轮数：${agentRounds}（模型 ${MODEL_NAME}）`,
+        `- worktree：${workDir}`,
+        '',
+        '## 完整性校验发现的问题',
+        '',
+        ...integrityProblems.map((problem) => `- ${problem}`),
+        '',
+        '## 结论（需人工处理）',
+        '',
+        '自动适配代理删除、跳过或改弱了既有测试断言，违反「禁止为让测试变绿而删除或放宽既有测试断言」的约束，流水线已中止：',
+        '本次未执行 git commit / merge / push / tag / npm 发布。请人工审查该 worktree 与上述测试文件：',
+        '若新宿主确实改变了契约，需人工决定改写测试并补充兼容说明，或暂缓支持该宿主；处理后可用 --force 重跑。',
+      ].join('\n')
+      const reportFile = path.join(REPORT_DIR, `failed-test-integrity-${candidate}-${run.id}.md`)
+      mkdirSync(REPORT_DIR, { recursive: true })
+      writeFileSync(reportFile, `${report}\n`)
+      notify('kt-rewind 自动适配中止', `DSH ${candidate} 的自动适配改动了既有测试断言：${reportFile}`)
+      return { summary: statusSummary('failed', { candidate, stage: 'test-integrity', agentRounds, worktree: workDir, report: reportFile }) }
+    }
     // 代理可能动了依赖声明：补一次安装（失败也继续看 verify 输出）
     const reinstall = sh('npm', ['install', '--no-audit', '--no-fund', '--legacy-peer-deps'], { cwd: pluginDir, timeoutMs: NPM_TIMEOUT })
     saveLog(`agent-round${agentRounds}-reinstall.log`, reinstall.output)
@@ -413,6 +453,12 @@ async function runPipeline(candidate, { baseline, oldVersion, meta, args, compat
       `- 代理轮数：${agentRounds}（模型 ${MODEL_NAME}）`,
       `- worktree：${workDir}`,
       `- 完整 verify 日志：${lastFailureFile}`,
+      '',
+      '## 结论（需人工处理）',
+      '',
+      '- 自动适配代理在允许范围内（只改 plugin/ 源码或新增测试；禁止删除、跳过或放宽既有测试断言）未能让新宿主 verify 通过。',
+      '- 常见原因是既有测试把旧宿主行为写死，而新宿主改变了契约：请人工判断是适配插件源码、显式调整既有断言并补充兼容说明，还是暂缓支持该宿主；流水线不会自动弱化既有测试。',
+      '- 本次未执行 git commit / merge / push / tag / npm 发布；worktree 与日志已保留，处理后可用 --force 重跑。',
       '',
       '## verify 输出末尾',
       '```',
@@ -575,6 +621,32 @@ async function runPipeline(candidate, { baseline, oldVersion, meta, args, compat
 
 function fsRm(target) {
   rmSync(target, { recursive: true, force: true })
+}
+
+/**
+ * 收集插件里既有的测试文件内容（相对 plugin/ 的路径 → 文本），排除由流水线机械维护的 compat.test.mjs。
+ * @param {string} pluginDir
+ * @returns {Record<string, string>}
+ */
+function collectExistingTests(pluginDir) {
+  const snapshot = {}
+  const walk = (dir) => {
+    if (!existsSync(dir)) return
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const absolute = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        if (entry.name !== 'node_modules') walk(absolute)
+        continue
+      }
+      if (!entry.name.endsWith('.test.mjs')) continue
+      const relativePath = `plugin/${path.relative(pluginDir, absolute).split(path.sep).join('/')}`
+      if (relativePath === 'plugin/test/compat.test.mjs') continue
+      snapshot[relativePath] = readFileSync(absolute, 'utf8')
+    }
+  }
+  walk(path.join(pluginDir, 'test'))
+  walk(path.join(pluginDir, 'client'))
+  return snapshot
 }
 
 async function main() {

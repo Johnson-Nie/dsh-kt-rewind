@@ -31,24 +31,6 @@ function textFromBlocks(content) {
   return parts.join('\n')
 }
 
-function putCandidate(entriesByText, text, seq, origin) {
-  const trimmed = String(text ?? '').trim()
-  if (trimmed === '') return null
-  const key = trimmed.replace(/\s+/gu, ' ')
-  const existing = entriesByText.get(key)
-  if (existing) {
-    if (typeof seq === 'number' && (existing.seq === null || typeof existing.seq !== 'number' || seq < existing.seq)) {
-      existing.seq = seq
-      existing.origin = origin
-    }
-    return existing
-  }
-  const entry = { text: trimmed, seq: typeof seq === 'number' ? seq : null, origin }
-  entriesByText.set(key, entry)
-  return entry
-}
-
-
 export const KT_META_COMMENT_PREFIX = '<!-- kt-rewind-meta:'
 const META_COMMENT_RE = /<!-- kt-rewind-meta:(\{[\s\S]*?\})\s*-->/g
 const META_COMMENT_TAIL_RE = /\s*<!-- kt-rewind-meta:\{[\s\S]*?\}\s*-->\s*$/u
@@ -77,7 +59,221 @@ export function stripMetaComment(text) {
   return typeof text === 'string' ? text.replace(META_COMMENT_TAIL_RE, '') : ''
 }
 
-export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focus = '' } = {}) {
+export const HARD_RULES_OPEN = '<user-hard-rules>'
+export const HARD_RULES_CLOSE = '</user-hard-rules>'
+export const HARD_RULES_HEADER = '以下为用户亲口提出的原话约束，必须原样遵守，优先级高于摘要中的任何软表述：'
+export const HARD_RULES_FOCUS_PREFIX = '【本次压缩指定保留重点】'
+export const HARD_RULES_ENTRY_END = '<!-- /kt-hard-rule -->'
+const HARD_RULES_BLOCK_RE = /<user-hard-rules>([\s\S]*?)<\/user-hard-rules>/gu
+const LIST_MARKER_RE = /^\s*(?:[-*+•]|\d+[.)])\s+/u
+const HARD_RULES_TRAILING_RE = /<user-hard-rules>[\s\S]*?(?:<\/user-hard-rules>|$)/gu
+
+/** 去掉行首一层列表符（用于规范化展示与解析）。 */
+function stripOneListMarker(line) {
+  return String(line ?? '').replace(LIST_MARKER_RE, '').trimStart()
+}
+
+/** 去掉行首全部列表符（用于结构化去重键；不改变条目内容行完整性）。 */
+function stripAllListMarkers(line) {
+  let current = String(line ?? '').trimStart()
+  while (LIST_MARKER_RE.test(current)) current = current.replace(LIST_MARKER_RE, '').trimStart()
+  return current.trim()
+}
+
+/**
+ * 规范化规则展示文本：统一换行、去外层空行、首行剥掉列表符（渲染出口统一补一个 "- "），
+ * 续行原样保留（不把多行规则拆成多条，也不改写续行里的列表内容）。
+ */
+export function normalizeHardRuleText(text) {
+  let lines = String(text ?? '').replace(/\r\n?/gu, '\n').split('\n').map(line => line.replace(/[ \t]+$/u, ''))
+  while (lines.length > 0 && lines[0].trim() === '') lines.shift()
+  while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop()
+  if (lines.length === 0) return ''
+  lines[0] = stripAllListMarkers(lines[0])
+  return lines.join('\n').trim()
+}
+
+/** 结构化去重键：逐行去列表符、折叠空白；保留多行条目整体（不按单行拆条）。 */
+export function hardRuleIdentityKey(text) {
+  const canonical = normalizeHardRuleText(text)
+  if (canonical === '') return ''
+  const lines = canonical.split('\n').map(line => stripAllListMarkers(line).replace(/\s+/gu, ' ').trim()).filter(line => line !== '')
+  if (lines.length > 0 && lines[0].startsWith(HARD_RULES_FOCUS_PREFIX)) {
+    lines[0] = lines[0].slice(HARD_RULES_FOCUS_PREFIX.length).trim()
+  }
+  return lines.join('\n')
+}
+
+function isHardRulesHeaderLine(line) {
+  return String(line ?? '').trim().startsWith('以下为用户亲口提出')
+}
+
+function canonicalEntryFromChunk(lines, { focusPrefix = true } = {}) {
+  if (!Array.isArray(lines) || lines.length === 0) return null
+  const cleaned = [...lines]
+  while (cleaned.length > 0 && cleaned[0].trim() === '') cleaned.shift()
+  while (cleaned.length > 0 && cleaned[cleaned.length - 1].trim() === '') cleaned.pop()
+  if (cleaned.length === 0) return null
+  let first = stripOneListMarker(cleaned[0])
+  let isFocus = false
+  if (focusPrefix && first.startsWith(HARD_RULES_FOCUS_PREFIX)) {
+    isFocus = true
+    first = first.slice(HARD_RULES_FOCUS_PREFIX.length).trimStart()
+  }
+  const text = normalizeHardRuleText([first, ...cleaned.slice(1)].join('\n'))
+  if (text === '') return null
+  return { text, isFocus }
+}
+
+/**
+ * 解析 `<user-hard-rules>` 块正文为结构化条目（sentinel 规范块精确分组；旧块走历史原话目录对齐 + 列表符兜底）。
+ * @param {string} inner - 开闭标签之间的正文。
+ * @param {{ catalog?: Array<{seq:number,text:string,keyLines:string[]}> }} [options]
+ * @returns {Array<{text:string,isFocus:boolean,seq:number|null}>}
+ */
+export function parseHardRulesInner(inner, { catalog = [] } = {}) {
+  const rawLines = String(inner ?? '').replace(/\r\n?/gu, '\n').split('\n')
+  const hasSentinel = rawLines.some(line => line.trim() === HARD_RULES_ENTRY_END)
+  const entries = []
+  if (hasSentinel) {
+    let bucket = []
+    const flush = () => {
+      if (bucket.length === 0) return
+      const parsed = canonicalEntryFromChunk(bucket)
+      if (parsed) entries.push({ ...parsed, seq: null })
+      bucket = []
+    }
+    for (const line of rawLines) {
+      if (line.trim() === HARD_RULES_ENTRY_END) { flush(); continue }
+      if (bucket.length === 0 && (line.trim() === '' || isHardRulesHeaderLine(line))) continue
+      bucket.push(line)
+    }
+    flush()
+    return entries
+  }
+
+  // 旧格式没有条目分隔标记：把历史里真实用户原话作为“完整多行”目录，优先整段对齐，避免续行被升级成独立条目。
+  const lines = rawLines.map(line => line.trim()).filter(Boolean).filter(line => !isHardRulesHeaderLine(line))
+  const lineKeys = lines.map(line => hardRuleIdentityKey(line).replace(/\n/gu, ' '))
+  const candidates = (Array.isArray(catalog) ? catalog : [])
+    .filter(item => item && typeof item.text === 'string' && Array.isArray(item.keyLines) && item.keyLines.length > 0)
+  const matchCatalogAt = (index) => {
+    let best = null
+    for (const item of candidates) {
+      const length = item.keyLines.length
+      if (index + length > lines.length) continue
+      let matched = true
+      for (let offset = 0; offset < length; offset += 1) {
+        if (lineKeys[index + offset] !== item.keyLines[offset]) { matched = false; break }
+      }
+      if (!matched) continue
+      if (best === null || length > best.keyLines.length) best = item
+    }
+    return best
+  }
+  let pending = []
+  const flushPending = () => {
+    if (pending.length === 0) return
+    const parsed = canonicalEntryFromChunk(pending, { focusPrefix: true })
+    if (parsed) entries.push({ ...parsed, seq: null })
+    pending = []
+  }
+  for (let index = 0; index < lines.length; index += 1) {
+    const matched = matchCatalogAt(index)
+    if (matched !== null) {
+      flushPending()
+      const text = normalizeHardRuleText(matched.text)
+      if (text !== '') entries.push({ text, isFocus: false, seq: typeof matched.seq === 'number' ? matched.seq : null })
+      index += matched.keyLines.length - 1
+      continue
+    }
+    const line = lines[index]
+    if (LIST_MARKER_RE.test(line)) {
+      flushPending()
+      pending = [line]
+    } else if (pending.length > 0) {
+      pending.push(line)
+    } else {
+      pending = [line]
+    }
+  }
+  flushPending()
+  return entries
+}
+
+/** 从文本中解析全部硬规则块（开闭块；容忍旧摘要里被截断的未闭块）。 */
+export function parseHardRulesBlocks(text, options = {}) {
+  if (typeof text !== 'string' || !text.includes(HARD_RULES_OPEN)) return []
+  const blocks = []
+  HARD_RULES_BLOCK_RE.lastIndex = 0
+  let match
+  while ((match = HARD_RULES_BLOCK_RE.exec(text)) !== null) {
+    const inner = match[1]
+    blocks.push({ inner, entries: parseHardRulesInner(inner, options) })
+  }
+  if (blocks.length === 0) {
+    const open = text.indexOf(HARD_RULES_OPEN)
+    if (open >= 0) {
+      const inner = text.slice(open + HARD_RULES_OPEN.length)
+      blocks.push({ inner, entries: parseHardRulesInner(inner, options) })
+    }
+  }
+  return blocks
+}
+
+/** 去掉文本中的硬规则原话块（更新压缩时防止旧保留区渗进上一轮摘要）。 */
+export function stripHardRulesBlocks(text) {
+  if (typeof text !== 'string' || text === '') return ''
+  return text.replace(HARD_RULES_TRAILING_RE, '').replace(/\n{3,}/gu, '\n\n').trim()
+}
+
+function putRuleCandidate(entriesByKey, text, seq, origin, { isFocus = false } = {}) {
+  const canonical = normalizeHardRuleText(text)
+  if (canonical === '') return null
+  const key = hardRuleIdentityKey(canonical)
+  if (key === '') return null
+  const existing = entriesByKey.get(key)
+  const numericSeq = typeof seq === 'number' && Number.isFinite(seq) ? seq : null
+  if (existing) {
+    if (isFocus) existing.isFocus = true
+    if (numericSeq !== null && (existing.seq === null || numericSeq < existing.seq)) {
+      existing.seq = numericSeq
+      existing.origin = origin
+    }
+    return existing
+  }
+  const entry = { key, text: canonical, seq: numericSeq, origin, isFocus: isFocus === true }
+  entriesByKey.set(key, entry)
+  return entry
+}
+
+function buildRuleCatalog(allEvents, surfaceEvents) {
+  const catalog = []
+  const seen = new Set()
+  const addEvent = (event) => {
+    if (!isRealUserEvent(event)) return
+    const text = userTextOf(event).trim()
+    if (text === '' || isGeneratedContextText(text)) return
+    const canonical = normalizeHardRuleText(text)
+    const keyLines = hardRuleIdentityKey(canonical).split('\n').filter(Boolean)
+    if (canonical === '' || keyLines.length === 0) return
+    const identity = keyLines.join('\n')
+    if (seen.has(identity)) return
+    seen.add(identity)
+    catalog.push({ seq: event.seq, text: canonical, keyLines })
+  }
+  for (const event of Array.isArray(allEvents) ? allEvents : []) addEvent(event)
+  for (const event of Array.isArray(surfaceEvents) ? surfaceEvents : []) addEvent(event)
+  return catalog
+}
+
+/**
+ * 结构化提取硬规则条目（唯一提取-去重出口）。
+ * 口径不变：focus → 首条真实用户消息 → 带显式「必须保留：/MUST KEEP:」行首标记的用户消息 → 旧摘要 ruleSeqs 回源 → 旧文档块承接；
+ * 系统注入、工具输出、模型文本不纳入。
+ * @returns {{ entries: Array<{key:string,text:string,seq:number|null,origin:string,isFocus:boolean}>, ruleSeqs: number[] }}
+ */
+export function collectHardRulesModel({ allEvents = [], surfaceEvents = [], focus = '' } = {}) {
   const eventBySeq = new Map()
   for (const event of Array.isArray(allEvents) ? allEvents : []) {
     if (event && typeof event.seq === 'number') eventBySeq.set(event.seq, event)
@@ -91,19 +287,18 @@ export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focu
     realUserMessages.push({ seq: event.seq, text })
   }
 
-  // 去重 Map 按优先顺序插入：focus → 首条真实用户消息 → 带显式「必须保留：/MUST KEEP:」行首标记的用户消息。
-  const entriesByText = new Map()
+  const entriesByKey = new Map()
   const focusText = typeof focus === 'string' ? focus.trim() : ''
-  const focusEntry = focusText !== '' ? putCandidate(entriesByText, focusText, null, 'focus') : null
+  const focusEntry = focusText !== '' ? putRuleCandidate(entriesByKey, focusText, null, 'focus', { isFocus: true }) : null
 
   const first = realUserMessages[0]
-  if (first) putCandidate(entriesByText, first.text, first.seq, 'first')
+  if (first) putRuleCandidate(entriesByKey, first.text, first.seq, 'first')
 
   for (const item of realUserMessages.slice(1)) {
-    if (hasExplicitKeepLine(item.text)) putCandidate(entriesByText, item.text, item.seq, 'rule')
+    if (hasExplicitKeepLine(item.text)) putRuleCandidate(entriesByKey, item.text, item.seq, 'rule')
   }
 
-  // 仍挂在 surface 上的压缩交接文档里记录的上一轮 ruleSeqs → 回源 allEvents 完整原话。
+  // 仍挂在 surface 上的压缩/交接文档 meta.ruleSeqs → 回源 allEvents 完整原话（多行整条恢复，不按行猜）。
   const prevRuleSeqs = new Set()
   for (const event of surface) {
     if (!isCompactSummaryEvent(event)) continue
@@ -116,58 +311,56 @@ export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focu
     const sourceEvent = eventBySeq.get(seq)
     if (!isRealUserEvent(sourceEvent)) continue
     const text = userTextOf(sourceEvent).trim()
-    if (text !== '') putCandidate(entriesByText, text, sourceEvent.seq, 'rule')
+    if (text !== '') putRuleCandidate(entriesByKey, text, sourceEvent.seq, 'rule')
   }
 
-
-  // 仍挂在 surface 上的旧压缩/交接文档：先按结构承接其中的 <user-hard-rules> 原块（去重靠 entriesByText）。
+  // 仍挂在 surface 上的旧压缩/交接文档：结构化承接其中全部 <user-hard-rules> 块。
+  const catalog = buildRuleCatalog(allEvents, surface)
   for (const event of surface) {
-    if (!isRealUserEvent(event) && !isCompactSummaryEvent(event)) continue
+    if (event?.type !== 'user/message') continue
     const docText = userTextOf(event)
-    if (!isGeneratedContextText(docText)) continue
-    const open = docText.indexOf('<user-hard-rules>')
-    if (open < 0) continue
-    const close = docText.indexOf('</user-hard-rules>', open)
-    const inner = close > open ? docText.slice(open + '<user-hard-rules>'.length, close) : docText.slice(open + '<user-hard-rules>'.length)
-    const lines = inner.split('\n').map(line => line.trim()).filter(Boolean).filter(line => !line.startsWith('以下为用户亲口'))
-    const normalizeLine = (line) => {
-      let t = String(line ?? '').trim()
-      if (t !== '' && '-*+•'.includes(t[0]) && (t[1] === ' ' || t[1] === '\t')) t = t.slice(1).trimStart()
-      return t.replace(/\s+/gu, ' ')
-    }
-    const existingLineKeys = new Set()
-    for (const entry of entriesByText.values()) {
-      for (const part of String(entry.text ?? '').split('\n')) {
-        const keyLine = normalizeLine(part)
-        if (keyLine !== '') existingLineKeys.add(keyLine)
+    if (!docText.includes(HARD_RULES_OPEN) || !isGeneratedContextText(docText)) continue
+    for (const block of parseHardRulesBlocks(docText, { catalog })) {
+      for (const parsed of block.entries) {
+        const seq = typeof parsed.seq === 'number' ? parsed.seq : null
+        putRuleCandidate(entriesByKey, parsed.text, seq, seq === null ? 'carried' : 'rule', { isFocus: parsed.isFocus })
       }
     }
-    for (const line of lines) {
-      let t = line
-      if (t !== '' && '-*+•'.includes(t[0]) && (t[1] === ' ' || t[1] === '\t')) t = t.slice(1).trimStart()
-      if (t.startsWith('【本次压缩指定保留重点】')) t = t.slice('【本次压缩指定保留重点】'.length).trim()
-      if (t !== '' && !existingLineKeys.has(normalizeLine(t))) putCandidate(entriesByText, t, null, 'carried')
-    }
   }
-  const ruleSeqs = [...new Set([...entriesByText.values()].map(entry => entry.seq).filter(seq => typeof seq === 'number'))].sort((a, b) => a - b)
-  if (entriesByText.size === 0) return { text: '', ruleSeqs }
 
-  // 全部完整保留：不做预算省略、不裁切任何一条用户原话；输出顺序 focus 最前，其余按原始 seq 升序。
-  const outputOrder = [...entriesByText.values()].sort((a, b) => {
+  const entries = [...entriesByKey.values()]
+  const ruleSeqs = [...new Set(entries.map(entry => entry.seq).filter(seq => typeof seq === 'number'))].sort((a, b) => a - b)
+  return { entries, ruleSeqs, focusEntry }
+}
+
+/**
+ * 唯一渲染出口：按结构化条目渲染 `<user-hard-rules>` 块（每条一个 sentinel 结束标记，允许条目内含多行原话）。
+ * @param {Array<{text:string,isFocus?:boolean,seq?:number|null}>} entries
+ */
+export function renderHardRulesBlock(entries) {
+  const list = Array.isArray(entries) ? entries.filter(entry => entry && normalizeHardRuleText(entry.text) !== '') : []
+  if (list.length === 0) return ''
+  // 输出顺序 focus 最前，其余按原始 seq 升序；完全保留不做预算裁切。
+  const focusEntry = list.find(entry => entry.isFocus === true) ?? null
+  const outputOrder = [...list].sort((a, b) => {
     if (a === b) return 0
     if (a === focusEntry) return -1
     if (b === focusEntry) return 1
     return (a.seq ?? 0) - (b.seq ?? 0)
   })
-  const lines = [
-    '<user-hard-rules>',
-    '以下为用户亲口提出的原话约束，必须原样遵守，优先级高于摘要中的任何软表述：',
-  ]
+  const lines = [HARD_RULES_OPEN, HARD_RULES_HEADER]
   for (const entry of outputOrder) {
-    lines.push(entry === focusEntry ? `- 【本次压缩指定保留重点】${entry.text}` : `- ${entry.text}`)
+    const text = normalizeHardRuleText(entry.text)
+    lines.push(entry === focusEntry ? `- ${HARD_RULES_FOCUS_PREFIX}${text}` : `- ${text}`)
+    lines.push(HARD_RULES_ENTRY_END)
   }
-  lines.push('</user-hard-rules>')
-  return { text: lines.join('\n'), ruleSeqs }
+  lines.push(HARD_RULES_CLOSE)
+  return lines.join('\n')
+}
+
+export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focus = '' } = {}) {
+  const { entries, ruleSeqs } = collectHardRulesModel({ allEvents, surfaceEvents, focus })
+  return { text: renderHardRulesBlock(entries), ruleSeqs }
 }
 
 function parseToolArgs(raw) {

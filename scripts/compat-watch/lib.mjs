@@ -204,6 +204,20 @@ export function updateCompatModule(source, { candidate, supportedRange }) {
 }
 
 /**
+ * 准备阶段：只扩大 plugin/lib/compat.mjs 的支持区间，不提前把未验证的候选版本写进已验证清单。
+ * 候选跨区间上界时，新宿主 verify 里的 compat 断言需要这一步才能通过；已验证清单留到收尾复测通过后再追加。
+ * @param {string} source
+ * @param {string} supportedRange
+ * @returns {string}
+ */
+export function updateCompatRange(source, supportedRange) {
+  const rangeMatch = /export const SUPPORTED_DSH_RANGE = '([^']+)'/u.exec(source)
+  if (rangeMatch === null) throw new Error('找不到 SUPPORTED_DSH_RANGE 声明')
+  if (rangeMatch[1] === supportedRange) return source
+  return source.slice(0, rangeMatch.index) + `export const SUPPORTED_DSH_RANGE = '${supportedRange}'` + source.slice(rangeMatch.index + rangeMatch[0].length)
+}
+
+/**
  * 更新 plugin/docs/compatibility.md 里两处已验证宿主列表。
  * @param {string} markdown
  * @param {string[]} versions
@@ -239,6 +253,44 @@ export function appendVerifiedVersionToCompatTest(text, { baseline, candidate })
   const match = regex.exec(text)
   if (match === null || match[2].includes(`'${candidate}'`) || !match[2].includes(`'${baseline}'`)) return text
   return text.replace(regex, `$1$2, '${candidate}'$3`)
+}
+
+/**
+ * 抽取测试文件里的断言语句行（去掉首尾空白，忽略注释行）。
+ * @param {string} text
+ * @returns {string[]}
+ */
+export function extractAssertionLines(text) {
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => !line.startsWith('//') && /\bassert(?:\.\w+)?\s*\(/u.test(line))
+}
+
+/**
+ * 对比自动适配前后的既有测试文件，找出被删除或被改弱（原断言行消失）的断言。
+ * 只允许新增测试/新增断言；既有断言必须原样保留，冲突交由人工决策。
+ * @param {Record<string, string>} before 相对路径 → 原文件内容
+ * @param {Record<string, string>} after 相对路径 → 当前文件内容
+ * @returns {string[]} 问题列表；空数组表示完整性未被破坏
+ */
+export function findWeakenedTestAssertions(before, after) {
+  const problems = []
+  for (const [file, source] of Object.entries(before)) {
+    if (typeof after[file] !== 'string') {
+      problems.push(`${file}: 既有测试文件被删除`)
+      continue
+    }
+    const remaining = new Set(extractAssertionLines(after[file]))
+    for (const line of extractAssertionLines(source)) {
+      if (!remaining.has(line)) problems.push(`${file}: 既有断言被删除或改弱：${line}`)
+    }
+    const skipPattern = /\b(?:test|it|describe)\.(?:skip|todo|only)\s*\(/gu
+    if ((after[file].match(skipPattern) ?? []).length > (source.match(skipPattern) ?? []).length) {
+      problems.push(`${file}: 新增 skip/todo/only 跳过既有测试`)
+    }
+  }
+  return problems
 }
 
 /**

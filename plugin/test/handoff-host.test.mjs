@@ -959,3 +959,37 @@ describe('阶段 3：三类故障注入与统一错误分级', () => {
     })
   }
 })
+
+describe('交接成功路径与链式交接：硬规则块与 pinned 不丢不重', () => {
+  it('摘要成功路径保留 <user-hard-rules> 块；把首条交接消息作为下一轮来源时硬规则仍恰好一份、pinned 不吞下一步任务', async (t) => {
+    const h = await makeHarness(t)
+    runTurn(h.app.session, { turn: 1, includeSystem: true, userText: '必须保留：所有回答用中文\n- 不要改配置', assistantText: '明白' })
+    runTurn(h.app.session, { turn: 2, userText: '必须保留：上线前先跑回归', assistantText: '收到' })
+    const remote = h.app.root.get('ktRewind')
+    const first = await remote.handoffSession('session-under-test', '第一轮交接任务')
+    assert.equal(first.ok, true, first.error)
+    const hardBlockOf = (text) => {
+      const start = text.indexOf('<user-hard-rules>')
+      const end = text.indexOf('</user-hard-rules>', start)
+      return start >= 0 && end > start ? text.slice(start, end + '</user-hard-rules>'.length) : ''
+    }
+    const firstText = promptRequest(h.sessionController, 0).content[0].text
+    assert.equal(firstText.includes('<user-hard-rules>'), true, '成功路径首条消息带硬规则块\n' + firstText)
+    assert.equal(firstText.split('<user-hard-rules>').length - 1, 1)
+    assert.equal(firstText.split('</user-hard-rules>').length - 1, 1)
+    assert.equal(hardBlockOf(firstText).split('必须保留：所有回答用中文').length - 1, 1)
+    assert.equal(hardBlockOf(firstText).split('不要改配置').length - 1, 1)
+    assert.equal(firstText.split('## User-Pinned Must-Keep Items (verbatim)').length - 1, 1)
+
+    runTurn(h.app.session, { turn: 3, userText: firstText, assistantText: '继续' })
+    const second = await remote.handoffSession('session-under-test', '第二轮交接任务')
+    assert.equal(second.ok, true, second.error)
+    const secondText = promptRequest(h.sessionController, 1).content[0].text
+    assert.equal(secondText.split('<user-hard-rules>').length - 1, 1, '链式交接硬规则块恰好一个\n' + secondText)
+    assert.equal(hardBlockOf(secondText).split('必须保留：所有回答用中文').length - 1, 1, '规则原话不重复\n' + hardBlockOf(secondText))
+    assert.equal(hardBlockOf(secondText).split('不要改配置').length - 1, 1)
+    assert.equal(secondText.split('## User-Pinned Must-Keep Items (verbatim)').length - 1, 1)
+    assert.equal(secondText.split('上线前先跑回归').length - 1, 2, 'pinned 原话在硬规则块与 pinned 节各一次，不累积重复')
+    assert.equal(secondText.includes('第一轮交接任务'), false, 'pinned 区没有把上一轮下一步任务吞进来')
+  })
+})

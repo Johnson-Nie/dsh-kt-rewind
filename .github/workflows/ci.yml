@@ -24,6 +24,8 @@ jobs:
           npm run test:integration
           node --test client/*.test.mjs
           npm run lint
+      - name: Compat watch tests (unit + offline e2e fixture)
+        run: node --test scripts/compat-watch/lib.test.mjs scripts/compat-watch/e2e.test.mjs
       - name: Go CLI tests
         working-directory: vacuum
         run: go test ./...
