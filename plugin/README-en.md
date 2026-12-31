@@ -39,6 +39,12 @@ Compaction uses a 7-section handoff summary skeleton and an absolute threshold r
 
 Only conversation messages and the plugin's own data directory are touched — no workspace files, git, or host code. `subagentModelSync` is the sole exception.
 
+## Benchmark: proactive long-context compaction
+
+![Proactive long-context compaction benchmark](https://raw.githubusercontent.com/Johnson-Nie/dsh-kt-rewind/main/docs/assets/compaction-benchmark-subq.png)
+
+A multi-tool project workload on SubQ Savant 1.4 Free (4M context window): across 142M–184M cumulative processed tokens and multiple proactive handoff compactions, the per-request context peak stayed under 380K tokens while the initial system prompt and core working rules were preserved in full.
+
 ## Compatibility & license
 
 - Supported DSH range, verified hosts, environment requirements, and post-upgrade checks: see [compatibility](docs/compatibility.md) (single source; not duplicated here).

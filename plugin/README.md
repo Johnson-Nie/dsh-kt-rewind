@@ -44,6 +44,12 @@ dsh plugin --profile desktop add dsh-kt-rewind@latest
 
 只操作对话消息与插件数据目录，不修改工作区文件、git 或宿主代码；`subagentModelSync` 是唯一例外。
 
+## 基准测试：长上下文主动压缩
+
+![长上下文主动压缩基准测试](https://raw.githubusercontent.com/Johnson-Nie/dsh-kt-rewind/main/docs/assets/compaction-benchmark-subq.png)
+
+基于 SubQ Savant 1.4 Free（4M 上下文窗口）的多工具项目负载测试：在 142M–184M 累计处理 token 与多轮主动交接压缩下，单请求上下文峰值保持在 38 万 token 以内，初始系统提示词与核心工作规则完整保留。
+
 ## 兼容性与许可证
 
 - 支持的 DSH 版本区间、已验证宿主列表、环境要求与升级后检查：见[兼容性说明](docs/compatibility.md)（唯一维护处，本文不复制清单）。

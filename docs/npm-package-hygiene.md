@@ -1,0 +1,70 @@
+# npm 发布与包卫生记录（issues #3 / #4 / #5）
+
+本文件记录 `dsh-kt-rewind` 的 npm 包内容边界、体积预算、peerDependencies 口径、CI 与发布流程的决策与验证结果，PR 描述可直接引用。
+
+## 1. npm 包体积与文件白名单（#3）
+
+### 结果（`npm pack --dry-run --json --ignore-scripts`）
+
+| 指标 | 改动前 | 改动后 |
+|---|---:|---:|
+| 解包文件数 | 69 | 59 |
+| 解包体积 | 1,988,838 B | 1,320,536 B |
+| 打包体积（tgz） | 838,372 B | 361,664 B |
+
+解包体积下降 668,302 B（-33.6%）。打包体积 361,664 B，已低于 1 MB；**解包体积未达到 `<1 MB` 目标**，原因见下。
+
+### 未达到 `<1 MB` 解包预算的原因与保留项
+
+`plugin/package.json` 的 `files` 已收紧为精确白名单：只包含运行时必需文件和随包说明文件，不包含任何测试、benchmark 截图或 mobile extension。改动后解包内容 = 运行时必需 1,238,580 B + 随包元数据/说明 81,956 B（其中 `CHANGELOG.md` 43,437 B、`LICENSE` 11,339 B、`package.json` 11,707 B 等）。
+
+运行时必需项本身已超过 1 MB，逐项如下（合计 1,238,580 B）：
+
+| 运行时项 | 字节数 | 保留理由 |
+|---|---:|---|
+| `client/index.js` | 435,980 | 已构建的 Web 客户端运行入口，`exports["./client"]` 与 `dsh.client` 注入所需 |
+| `index.mjs` | 104,014 | 服务端插件入口（`main` / `exports["."]`） |
+| `lib/*.mjs`（41 个） | 683,524 | 插件按功能动态加载的运行模块（归档、压缩、交接、整理、上下文守护、squad、模型同步等），无测试文件混入 |
+| `docs/compaction-guide.md` | 7,389 | 运行时读取的压缩规则文档（`lib/generated-docs.mjs`） |
+| `types.d.ts` | 3,447 | `types` / `exports["."].types` 类型声明 |
+| `assets/icon-180.png` | 2,411 | 打包图标资源（客户端/宿主展示） |
+| `locale/*.json`（2 个） | 495 | 运行时本地化文案 |
+| `typert.host.mjs` | 643 | `exports["./typert"]` 宿主协议入口 |
+| `icon.svg` | 482 | `package.json#icon` |
+| `cordis.patch.yml` | 195 | `dsh.bundle.patch` profile bundle 补丁 |
+
+因此 `<1 MB` 解包目标无法在不删减运行功能、不压缩/混淆源码、不拆分为多个 npm 包的前提下达成；本次选择保留全部运行功能并如实记录预算。若后续要把解包体积压到 1 MB 以下，需要单独立项（例如 `client` 按需拆包或发布前构建压缩产物），不属于本次发布卫生改动。
+
+随包说明文件（81,956 B）：`CHANGELOG.md`、`README.md`、`README-en.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`docs/compatibility.md`、`docs/subagent-model-sync.md`、`package.json`。`ARCHITECTURE.md`、`SECURITY.md`、`PRIVACY.md` 仅在仓库保留，不再随 npm 包发布。
+
+### 移出 npm 包的内容（仓库均保留）
+
+- **benchmark 截图**：`plugin/assets/compaction-benchmark-subq.png`（440,963 B）移至 `docs/assets/compaction-benchmark-subq.png`，仓库保留原图。根 README 用相对路径显示（GitHub 正常）；`plugin/README.md` / `plugin/README-en.md` 新增「基准测试：长上下文主动压缩」小节，npm 页面读取 `plugin/README.md`，用 GitHub raw 绝对地址显示同一张图。根 README 原先指向的 `plugin/README.md#基准测试长上下文主动压缩` 锚点现已存在。
+- **client 测试**：`client/*.test.mjs`（约 76,881 B）不再进包，`client/index.js` 仍保留。
+- **mobile extension**：`plugin/extensions/mobile/`（134,935 B）仅在仓库保留，用于 AI-HUB 本地开发（`node scripts/mobile-ext-sync.mjs --once` 同步到 `~/.dsh/extension-dev/dsh-kt-rewind.mobile/`）。运行时 `index.mjs` / `lib/*.mjs` 不引用该目录，npm 包不带它；`package.json` 移除了 `dshMobileExtensions: "extensions"` 目录指针，保留 `dshMobileDataServices` 声明。定位说明见 `plugin/extensions/mobile/README.md`。
+
+### CI 包体积门禁
+
+- 脚本：`plugin/scripts/check-pack-budget.mjs`（`npm run check:pack`，已纳入 `npm run verify` 与 CI）。
+- 检查真实 `npm pack --dry-run --json --ignore-scripts` 报告：解包体积 ≤ 1,360,000 B、打包体积 ≤ 400,000 B；必需运行/说明文件齐全；禁止 `*.test.*`、`test/`、`extensions/`、`assets/compaction-benchmark-*` 进包。
+- 预算上限是回归门禁：当前实测解包 1,320,536 B、打包 361,664 B。解包预算距运行时下限 1,238,580 B 仅约 9.8% 余量；调高预算必须同步更新本节与 `PACK_BUDGET`。脚本把预算与内容规则写死在同处并导出纯函数，`plugin/test/pack-budget.test.mjs` 覆盖超限、禁止文件与缺必需文件三类失败。
+
+## 2. peerDependencies（#4）
+
+- 全部 `@deepseek-ai/dsh-*` peer 统一为与 `engines.dsh` 相同的两段大版本区间：`>=0.3.0-0 <0.5.0-0 || >=0.4.1-alpha.1 <0.5.0-0`。
+  - 第一段覆盖 `0.3.0-0` 起的 0.3/0.4 稳定版本；npm semver 的 prerelease 规则要求同 `major.minor.patch` 的 comparator 才匹配预发布版本，第二段专门放行当前验证基线 `0.4.1-alpha.1` 及其后续 prerelease。
+  - `0.4.0-rc.1` / `0.4.0-rc.2` 等旧预发布宿主由运行时 `lib/compat.mjs` 的精确区间判定放行；npm peer 只是粗粒度安装提示，不用来判定实际兼容性。
+- `@deepseek-ai/cordis`：`>=4.0.5-alpha.1 <5.0.0-0 || >=4.3.1-alpha.1 <5.0.0-0`（两段，保留 4.x 稳定版本范围与当前验证基线 `4.3.1-alpha.1`）。
+- `@deepseek-ai/schemastery`：`>=3.18.5-alpha.1 <4.0.0-0 || >=3.20.0-alpha.4 <4.0.0-0`（两段，保留 3.x 稳定版本范围与历史验证的 `3.20.0-alpha.4`）。
+- 精确兼容判断（区间 + 已验证版本列表）只在 `lib/compat.mjs`；`package.json` 的 `dshWorkshop.compatibility.dshVersions` 白名单副本已删除。不兼容时运行时告警文案同时给出当前宿主版本、支持区间、已验证版本列表与停用处理。
+- **`legacy-peer-deps` 评估结论：保留 `plugin/.npmrc`**。在独立 `node_modules` 下实测：
+  - 现有 lock + `.npmrc`：`npm ci --no-audit --no-fund` 成功（91 packages），`npm run verify` 通过。
+  - 去掉 `legacy-peer-deps` 后 `npm ci` 直接 `ERESOLVE` 失败：根 `devDependencies` 的 `@deepseek-ai/cordis-plugin-loader@1.3.0` / `include@1.3.0` 与 `cordis@4.3.1-alpha.1` 的 peerOptional `~1.3.1-alpha.1` 冲突；继续把这两个 devDependency 试升到 `1.3.1-alpha.1` 后，又因 `@deepseek-ai/schemastery@3.21.0` 与 `dsh-settings@0.4.1-alpha.1` 的 peer `~3.21.1-alpha.1` 冲突；再试升 `schemastery` 后，又因固定的 `@deepseek-ai/dsh-invariants@0.2.0-rc.2` 只接受 `cordis ~4.0.4` 而冲突。这些是开发期传递依赖的既有冲突，与发布包的 peer 区间无关；为去掉 `.npmrc` 去强改测试宿主依赖超出本次范围，故保留并在 `.npmrc` 注释写明原因。发布包仍不携带 `.npmrc`（不在 `files` 白名单内）。
+
+## 3. 发布小尾巴（#5）
+
+- **funding**：删除 `package.json#funding`（原指向 `https://github.com/sponsors/PerryLink`）。理由是 `https://github.com/sponsors/Johnson-Nie` 当前 302 到个人主页、没有可验证的赞助入口，不应继续把赞助指向非发布者账号；待发布者开通赞助页后再补回。
+- **LICENSE**：根目录新增 `LICENSE`，与 `plugin/LICENSE` 逐字节一致（Apache-2.0 原文，11,339 B），GitHub 根目录可识别。
+- **CI macOS**：`.github/workflows/ci.yml` 的 Ubuntu `test` job 与新增 `test-macos` job（`macos-latest`，Node 24）都执行 `npm ci --no-audit --no-fund && npm run verify`；`verify` 覆盖 unit、integration、client、typecheck、lint、包体积门禁。
+- **typecheck**：新增 `plugin/tsconfig.json`（`strict`、`noEmit`、`skipLibCheck: false`，仅 `include: ["types.d.ts"]`），新增 `npm run typecheck` 并纳入 `verify`。只检查 `types.d.ts` 的原因：`--allowJs --checkJs` 探测 `index.mjs` + `lib/*.mjs` + `client/index.js` 会产生 2,272 条诊断（大量 JS 隐式 any），不适合作为门禁；声明文件单独检查可实际抓住声明错误（曾故意写入非法类型使 `tsc` 失败后还原）。
+- **publish.yml**：去掉 `npm ci` 失败后 `npm install --legacy-peer-deps` 的静默回退；`npm ci --no-audit --no-fund` 失败即非零退出，并输出可操作提示（本地 `cd plugin && npm install --no-audit --no-fund` 后检查并提交 `package-lock.json`，再重新触发发布）。其余版本校验、token 检查、verify、`npm publish --provenance` 步骤保持不变。

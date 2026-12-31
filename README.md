@@ -17,7 +17,7 @@ DeepSeek Harness（DSH）的上下文窗口管理插件：围绕「模型能看�
 
 ## 长上下文基准测试
 
-![长上下文主动压缩基准测试](plugin/assets/compaction-benchmark-subq.png)
+![长上下文主动压缩基准测试](docs/assets/compaction-benchmark-subq.png)
 
 基于 SubQ Savant 1.4 Free（4M 上下文窗口）的多工具项目负载测试：在 142M–184M 累计处理 token 与多轮主动交接压缩下，单请求上下文峰值保持在 38 万 token 以内，初始系统提示词与核心工作规则完整保留（详见 [`plugin/README.md`](plugin/README.md#基准测试长上下文主动压缩)）。
 

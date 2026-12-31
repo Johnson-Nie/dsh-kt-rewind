@@ -34,24 +34,20 @@
     "index.mjs",
     "types.d.ts",
     "typert.host.mjs",
-    "lib",
-    "client",
+    "lib/*.mjs",
+    "client/index.js",
     "cordis.patch.yml",
     "README.md",
     "README-en.md",
     "docs/compatibility.md",
     "docs/compaction-guide.md",
     "docs/subagent-model-sync.md",
-    "ARCHITECTURE.md",
     "CHANGELOG.md",
-    "SECURITY.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
-    "PRIVACY.md",
-    "assets",
+    "assets/icon-180.png",
     "icon.svg",
-    "locale/*.json",
-    "extensions/**"
+    "locale/*.json"
   ],
   "dsh": {
     "manifestVersion": 1,
@@ -211,9 +207,10 @@
     "test:integration": "node --test test/integration/*.test.mjs",
     "coverage": "node --test --experimental-test-coverage \"test/**/*.test.mjs\"",
     "lint": "oxlint",
+    "check:pack": "node scripts/check-pack-budget.mjs",
     "prepack": "npm run verify",
     "test:client": "node --test client/*.test.mjs",
-    "verify": "npm test && npm run test:integration && npm run test:client && npm run lint"
+    "verify": "npm test && npm run test:integration && npm run test:client && npm run lint && npm run check:pack"
   },
   "keywords": [
     "deepseek-harness",
@@ -240,7 +237,6 @@
     "url": "https://github.com/sponsors/PerryLink"
   },
   "icon": "icon.svg",
-  "dshMobileExtensions": "extensions",
   "dshMobileDataServices": [
     {
       "service": "kt-rewind-mobile",
