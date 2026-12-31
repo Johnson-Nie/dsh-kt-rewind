@@ -16,8 +16,10 @@ const PACKAGE_ROOT = path.resolve(HERE, '..')
 
 /** 当前发布预算（单位：字节）。解包体积受运行时源码下限约束，理由见 docs/npm-package-hygiene.md。 */
 export const PACK_BUDGET = Object.freeze({
-  maxUnpackedBytes: 1_360_000,
-  maxPackedBytes: 400_000,
+  // 集成交付实测（89 文件）：解包 1,610,657 B / 打包 428,078 B；上限留约 5% 余量并阻断继续膨胀。
+  // 调高预算必须同步 docs/npm-package-hygiene.md 的记录与理由。
+  maxUnpackedBytes: 1_690_000,
+  maxPackedBytes: 450_000,
 })
 
 /** 必须随 npm 包发布的运行/说明文件。 */

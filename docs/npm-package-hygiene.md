@@ -28,7 +28,26 @@ release-notes 分支（基线 434f17b，含 0.4.9 之后的新功能；`npm pack
 | 解包体积 | 1,635,844 B | 1,592,558 B | -43,286 B |
 | 打包体积（tgz） | 442,996 B | 423,220 B | -19,776 B |
 
-移除的 `CHANGELOG.md` 本身为 43,437 B；解包净下降 43,286 B 的差额来自 `package.json` 与两份 README 的同步变化（README 外链增加少量字节）。**移除前基线已因 0.4.9 后功能增长超过当前预算（解包 1,360,000 B / 打包 400,000 B），移除后仍超出（解包 +232,558 B、打包 +23,220 B）。** 合入集成分支后复测（PR #16/#19 文档改动已包含）：89 文件 / 打包 423,540 B / 解包 1,592,977 B，`CHANGELOG.md` 不在包内，内容规则无违规、仍仅两项体积超旧阈值；预算阈值、运行时下限与最终精确数字由 lead 统一调整刷新，本次不改阈值数字。
+移除的 `CHANGELOG.md` 本身为 43,437 B；解包净下降 43,286 B 的差额来自 `package.json` 与两份 README 的同步变化（README 外链增加少量字节）。**移除前基线已因 0.4.9 后功能增长超过当前预算（解包 1,360,000 B / 打包 400,000 B），移除后仍超出（解包 +232,558 B、打包 +23,220 B）。** 合入集成分支后复测（PR #16/#19 文档改动已包含）：89 文件 / 打包 423,540 B / 解包 1,592,977 B，`CHANGELOG.md` 不在包内，内容规则无违规、仅两项体积超旧阈值。**最终集成交付（含 squad 直连 UI 等 #7–#15 全部改动）实测与预算调整见下节「集成交付实测与最终预算」。**
+
+
+### 集成交付实测与最终预算
+
+最终集成分支（当前 PR 的 tip）在全部功能（#7–#15）与文档改动合入后运行 `npm pack --dry-run --json --ignore-scripts`：
+
+| 指标 | 最终实测 |
+|---|---:|
+| 进包文件数 | 89 |
+| 解包体积 | 1,610,657 B |
+| 打包体积（tgz） | 428,078 B |
+| `client/index.js`（生成物，`client/src` 42 个分片拼接） | 537,482 B |
+| `index.mjs`（薄入口） | 11,728 B |
+| `lib/*.mjs`（72 个运行模块） | 1,008,633 B |
+| 其余随包文档 / 元数据 / 资源（README、LICENSE、package.json、运行时文档、locale、类型、图标） | 52,814 B |
+
+- 相对 #3 基线（1,318,750 / 361,974）增长来自 0.4.9 之后新功能的运行时模块与客户端 UI（压缩账目/live-state/Context 面板/取消交互、小队 board/monitor/worktree/verifier、直连与徽标），以及 #1 拆分后的薄入口与 barrel 开销；无测试、截图、mobile extension 或 CHANGELOG 混入。
+- 最终预算在 `plugin/scripts/check-pack-budget.mjs` 的 `PACK_BUDGET` 调整为 **解包 ≤ 1,690,000 B、打包 ≤ 450,000 B**（相对实测留约 5% 余量）。这是一次有记录的门禁校准而非取消门禁：重新引入测试/截图/mobile/CHANGELOG 或再新增约 80 KB 以上运行时都会失败；需要继续扩容时按本节要求同步理由与数字。
+- 最终验证：unit 711 / integration 7 / client 93 全部 pass，typecheck 通过，oxlint 0 warnings / 0 errors，`check:pack` 通过（89 文件、解包 1,610,657 B、打包 428,078 B）；`npm run verify` 整链退出 0。`<1 MB` 解包目标仍未达成，原因与逐项保留理由见下。
 
 ### 未达到 `<1 MB` 解包预算的原因与保留项
 
@@ -62,8 +81,8 @@ release-notes 分支（基线 434f17b，含 0.4.9 之后的新功能；`npm pack
 ### CI 包体积门禁
 
 - 脚本：`plugin/scripts/check-pack-budget.mjs`（`npm run check:pack`，已纳入 `npm run verify` 与 CI）。
-- 检查真实 `npm pack --dry-run --json --ignore-scripts` 报告：解包体积 ≤ 1,360,000 B、打包体积 ≤ 400,000 B；必需运行/说明文件齐全；禁止 `*.test.*`、`test/`、`extensions/`、`assets/compaction-benchmark-*` 与 `CHANGELOG.md` 进包。
-- 预算上限是回归门禁：#3 当时实测解包 1,318,750 B、打包 361,974 B，解包上限距运行时下限 1,238,580 B 仅约 9.8% 余量；#18 后当前分支实测解包 1,592,558 B、打包 423,220 B，两项仍超过尚未调整的旧阈值（见上），预算数字由 lead 统一调。调高预算必须同步更新本节与 `PACK_BUDGET`。脚本把预算与内容规则写死在同处并导出纯函数，`plugin/test/pack-budget.test.mjs` 覆盖超限、禁止文件（含 `CHANGELOG.md`）与缺必需文件三类失败。
+- 检查真实 `npm pack --dry-run --json --ignore-scripts` 报告：解包体积 ≤ 1,690,000 B、打包体积 ≤ 450,000 B（最终集成交付校准值，见上节）；必需运行/说明文件齐全；禁止 `*.test.*`、`test/`、`extensions/`、`assets/compaction-benchmark-*` 与 `CHANGELOG.md` 进包。
+- 预算上限是回归门禁：#3 当时实测解包 1,318,750 B、打包 361,974 B，上限 1,360,000 / 400,000；#18 移除 CHANGELOG 后为 1,592,558 / 423,220；最终集成交付实测 1,610,657 / 428,078，预算随功能合入校准为 1,690,000 / 450,000（理由与余量见上节「集成交付实测与最终预算」）。调高预算必须同步更新本节与 `PACK_BUDGET`。脚本把预算与内容规则写死在同处并导出纯函数，`plugin/test/pack-budget.test.mjs` 覆盖超限、禁止文件（含 `CHANGELOG.md`）与缺必需文件三类失败。
 
 ## 2. peerDependencies（#4）
 
