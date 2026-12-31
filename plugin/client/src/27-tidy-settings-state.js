@@ -12,13 +12,7 @@
       }
 
       function TidySettingsSection() {
-        var tabs = [
-          { id: 'compact', label: '智能压缩', icon: 'layers' },
-          { id: 'tidy', label: '会话整理', icon: 'sliders' },
-          { id: 'trash', label: '回收站', icon: 'trash' },
-          { id: 'context', label: '上下文守护', icon: 'shield' },
-          { id: 'squad', label: '小队', icon: 'users' },
-        ]
+        var tabs = TIDY_SETTINGS_TABS
         var tabPair = useState('compact')
         var tab = tabPair[0]
         var setTab = tabPair[1]

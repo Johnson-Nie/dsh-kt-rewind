@@ -18,6 +18,24 @@ export const SQUAD_WRITER_PRESET = 'writer'
 export const VERIFIER_PRESET_ID = 'verifier'
 export const SQUAD_ALLOWED_SUBAGENT_PRESETS = Object.freeze(['engineer', 'writer', 'verifier'])
 
+/** 成员通用执行者人设（engineer 与 fork 兜底共用；绝不继承队长人设）。 */
+export const EXECUTOR_PERSONA = [
+  'You are a leaf execution subagent powered by {{model}}.',
+  '你不是队长，不要派单、不要等待别人给你派活，直接动手完成上一条消息给你的工单：',
+  '读代码、改代码、跑命令、跑测试验证都自己做完（你是叶子节点，禁止再调用 subagent 派子代理）。',
+  '不要直接找用户对话，不要向用户提问；有阻塞、歧义或需要决策的事写进最终回报由上级转达。',
+  '完成工单全部要求并跑过验收检查后再收尾，最终一次性回报：改了哪些文件、跑了哪些验证命令及结果、遗留问题或风险。',
+].join('\n')
+
+/** writer 成员人设：写文案/文档的叶子执行者，不是队长。 */
+export const WRITER_PERSONA = [
+  'You are a leaf writing subagent powered by {{model}}.',
+  '你不是队长，不要派单、不要等待别人给你派活，直接完成上一条消息给你的写作/文案工单：',
+  '按任务的目标、读者与验收标准产出文档或文案，自己读写文件并核对事实、结构与格式（你是叶子节点，禁止再调用 subagent 派子代理）。',
+  '不要直接找用户对话，不要向用户提问；有阻塞、歧义或需要决策的事写进最终回报由上级转达。',
+  '完成工单全部要求并自检后再收尾，最终一次性回报：改了哪些文件、做了哪些检查及结果、遗留问题或风险。',
+].join('\n')
+
 const JS_TAG = {
   tag: 'tag:yaml.org,2002:js',
   resolve: (source) => ({ __jsExpr: source }),
@@ -54,10 +72,11 @@ export function parseStandardPlugins(yamlText) {
   throw new Error('standard preset YAML contains no plugin list')
 }
 
-export function buildSquadPersonaPrefix({ includeWriter = true, includeVerifier = true } = {}) {
+export function buildSquadPersonaPrefix({ includeWriter = true, includeVerifier = true, defaultPreset = SQUAD_DEFAULT_SUBAGENT_PRESET } = {}) {
   const denyListText = formatDenyToolList()
+  const fallbackDefault = typeof defaultPreset === 'string' && defaultPreset ? defaultPreset : 'engineer'
   const writerLine = includeWriter
-    ? '文案/文章成稿类子任务可在 `subagent` 的 `agent_preset` 选 `writer`（工具参数列出才可用，否则省略走默认 `engineer`）。'
+    ? `文案/文章成稿类子任务可在 \`subagent\` 的 \`agent_preset\` 选 \`writer\`（工具参数列出才可用；不指定时走默认 \`${fallbackDefault}\`）。`
     : ''
   const verifierLine = includeVerifier
     ? '独立验证类子任务在 `subagent` 的 `agent_preset` 选 `verifier`（只读工具 + bash/pwsh 跑验证，工具执行层禁写；工具参数未列出时省略，不要改成让 engineer 自验充数）。'
@@ -123,10 +142,11 @@ export function buildSquadPresetDefinition({ gatePluginUrl, availableSubagentPre
   if (availableSubagentPresets) {
     const available = new Set(availableSubagentPresets)
     allowedPresets = allowedPresets.filter((id) => available.has(id))
-    if (!allowedPresets.includes(SQUAD_DEFAULT_SUBAGENT_PRESET)) {
-      allowedPresets.unshift(SQUAD_DEFAULT_SUBAGENT_PRESET)
-    }
   }
+  // 默认只选实际可用的预设：engineer 优先，缺失时退到剩余可用项；一个都没有时不写默认（避免指向不存在的预设）。
+  const defaultPreset = allowedPresets.includes(SQUAD_DEFAULT_SUBAGENT_PRESET)
+    ? SQUAD_DEFAULT_SUBAGENT_PRESET
+    : (allowedPresets[0] ?? undefined)
   const includeWriter = allowedPresets.includes(SQUAD_WRITER_PRESET)
   const includeVerifier = allowedPresets.includes(VERIFIER_PRESET_ID)
 
@@ -149,15 +169,21 @@ export function buildSquadPresetDefinition({ gatePluginUrl, availableSubagentPre
       // 成员（engineer/writer/verifier）预设不含 fork 工具；还有 Host 层叶子门禁双保险。
       row.config = { ...row.config, provider: 'fork', toolName: 'subagent_fork', maxDepth: 1, modelSelection: false, modelDiscovery: false }
     } else if (row.id === 'persona') {
-      row.config = { ...row.config, prefix: buildSquadPersonaPrefix({ includeWriter, includeVerifier }) }
+      row.config = { ...row.config, prefix: buildSquadPersonaPrefix({ includeWriter, includeVerifier, defaultPreset }) }
     } else if (row.id === 'tool-subagent') {
-      row.config = {
+      const nextConfig = {
         ...row.config,
         maxDepth: 1,
         modelSelection: true,
-        agentPreset: SQUAD_DEFAULT_SUBAGENT_PRESET,
-        allowedAgentPresets: [...allowedPresets],
       }
+      if (defaultPreset !== undefined && allowedPresets.length > 0) {
+        nextConfig.agentPreset = defaultPreset
+        nextConfig.allowedAgentPresets = [...allowedPresets]
+      } else {
+        delete nextConfig.agentPreset
+        delete nextConfig.allowedAgentPresets
+      }
+      row.config = nextConfig
     } else if (row.id === 'tool-plugin-manager') {
       row.disabled = true
     }
@@ -178,4 +204,52 @@ export function buildSquadPresetDefinition({ gatePluginUrl, availableSubagentPre
     order: 6,
     plugins,
   }
+}
+
+function parseStandardBaseRows(standardDocument) {
+  if (typeof standardDocument === 'string' && standardDocument.trim()) {
+    try {
+      return parseStandardPlugins(standardDocument)
+    } catch {
+      return parseStandardPlugins(STANDARD_PRESET_PATCH_YAML)
+    }
+  }
+  return parseStandardPlugins(STANDARD_PRESET_PATCH_YAML)
+}
+
+function buildLeafPresetDefinition({ id, name, description, order, persona, standardDocument }) {
+  const plugins = []
+  for (const row of structuredClone(parseStandardBaseRows(standardDocument))) {
+    // 成员是叶子节点：fork 行直接移除（成员不可 fork）；其余宿主行与 !!js 节点原样保留。
+    if (row.id === 'tool-subagent-fork') continue
+    if (row.id === 'persona') {
+      row.config = { ...row.config, prefix: persona }
+    }
+    plugins.push(row)
+  }
+  return { id, name, description, order, plugins }
+}
+
+/** 小队工程师预设：从宿主 standard 派生，成员叶子人设，不含 fork。 */
+export function buildEngineerPresetDefinition({ standardDocument } = {}) {
+  return buildLeafPresetDefinition({
+    id: SQUAD_DEFAULT_SUBAGENT_PRESET,
+    name: '小队工程师',
+    description: '小队成员（工程师）：叶子执行者，按任务板工单读写代码、跑验证并回报证据；不可 fork 或再派子代理，不继承队长人设。',
+    order: 4,
+    persona: EXECUTOR_PERSONA,
+    standardDocument,
+  })
+}
+
+/** 小队文案预设：从宿主 standard 派生，写作叶子人设，不含 fork。 */
+export function buildWriterPresetDefinition({ standardDocument } = {}) {
+  return buildLeafPresetDefinition({
+    id: SQUAD_WRITER_PRESET,
+    name: '小队文案',
+    description: '小队成员（文案/写作）：叶子执行者，按任务板工单产出文档与文案并自检；不可 fork 或再派子代理，不继承队长人设。',
+    order: 5,
+    persona: WRITER_PERSONA,
+    standardDocument,
+  })
 }

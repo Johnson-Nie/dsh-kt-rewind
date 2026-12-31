@@ -13,7 +13,16 @@
 import os from 'node:os'
 import path from 'node:path'
 import { SETTINGS_NS } from './constants.mjs'
-import { SQUAD_PRESET_ID, VERIFIER_PRESET_ID, buildSquadPresetDefinition } from './squad-preset.mjs'
+import {
+  EXECUTOR_PERSONA,
+  SQUAD_DEFAULT_SUBAGENT_PRESET,
+  SQUAD_PRESET_ID,
+  SQUAD_WRITER_PRESET,
+  VERIFIER_PRESET_ID,
+  buildEngineerPresetDefinition,
+  buildSquadPresetDefinition,
+  buildWriterPresetDefinition,
+} from './squad-preset.mjs'
 import { buildVerifierPresetDefinition, verifierContractText } from './squad-verifier.mjs'
 import { buildSquadModelScenariosText, checkSquadSubagentModelArgs, readAllowedModelRoutes } from './squad-models.mjs'
 import {
@@ -28,15 +37,12 @@ const PERSONA_PREFIX_SECTION = 'deployment:persona-prefix'
 const SQUAD_MEMBER_SECTION = 'squad:member'
 const SQUAD_CONTEXT_SECTION = 'squad:context'
 const VERIFIER_CONTRACT_SECTION = 'squad:verifier'
+const TEAM_WARNING_SECTION = 'squad:team-warning'
 const DEFAULT_VERIFY_DELAY_MS = 1500
 
-const EXECUTOR_PERSONA = [
-  'You are a leaf execution subagent powered by {{model}}.',
-  '你不是队长，不要派单、不要等待别人给你派活，直接动手完成上一条消息给你的工单：',
-  '读代码、改代码、跑命令、跑测试验证都自己做完（你是叶子节点，禁止再调用 subagent 派子代理）。',
-  '不要直接找用户对话，不要向用户提问；有阻塞、歧义或需要决策的事写进最终回报由上级转达。',
-  '完成工单全部要求并跑过验收检查后再收尾，最终一次性回报：改了哪些文件、跑了哪些验证命令及结果、遗留问题或风险。',
-].join('\n')
+const TEAM_TOOL_NAMES = Object.freeze(['team_task_list', 'team_task_get', 'team_task_create', 'team_task_update'])
+const TEAM_DISPATCH_TOOLS = new Set(['subagent', 'subagent_fork'])
+const HELPER_PRESET_IDS = Object.freeze([SQUAD_DEFAULT_SUBAGENT_PRESET, SQUAD_WRITER_PRESET, VERIFIER_PRESET_ID])
 
 function leadContextText(stateDir, cliPath, modelScenariosText) {
   return [
@@ -200,6 +206,9 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
           reason: '小队叶子节点约束：小队派出的执行子代理不得再调用 subagent 往下派活。请你自己直接读码、改码、跑验证完成当前工单。',
         }
       }
+      // Team 未就绪时禁止队长用 subagent / subagent_fork 绕过（不会静默让 fork 顶替团队任务板）。
+      const teamDenial = teamDispatchDenial(exec)
+      if (teamDenial) return { kind: 'deny', reason: teamDenial }
       // 模型场景表白名单校验：仅约束小队根（队长）的 subagent 派单，白名单外明确降级为继承主对话。
       const routeDenial = subagentModelRouteDenial(exec)
       if (routeDenial) return { kind: 'deny', reason: routeDenial }
@@ -264,8 +273,91 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
     if (typeof removeSection === 'function') sectionDisposers.add(removeSection)
   }
 
-  const removeAgentCreated = ctx.on('agent/created', ({ agent }) => {
-    queueMicrotask(async () => {
+  function teamWarningText(reason) {
+    return [
+      '## ⚠ 小队 Team 模式未开启（自动开启失败）',
+      `- 原因：${reason}`,
+      '- 影响：当前会话没有 team_task_* 团队工具，无法使用共享任务板派单；已禁止队长用 subagent / subagent_fork 绕过（fork 不继承团队任务板、验证台账与叶子约束，不能冒充小队派单）。',
+      '- 请立即告知用户：在当前 profile 启用 agent-team（Agent teamwork）插件或手动开启 Team 模式后重试 / 新建会话；不要静默降级或改用 fork 派单。',
+    ].join('\n')
+  }
+
+  /** 开启 Team 模式并等待生效；失败时 logWarn + 在根会话系统提示里注入可见警告段。 */
+  async function enableTeamModeFor(agent) {
+    let failure = ''
+    let teams
+    try {
+      teams = ctx.get('agentTeams')
+    } catch (error) {
+      failure = `读取 agentTeams 服务失败：${messageOf(error)}`
+    }
+    if (!failure && (!teams || typeof teams.setEnabled !== 'function')) {
+      failure = '当前宿主没有可用的 agentTeams 服务（agent-team / Agent teamwork 插件未加载或被禁用）'
+    }
+    if (!failure) {
+      try {
+        const already = typeof teams.isEnabled === 'function' ? teams.isEnabled(agent) : false
+        if (already !== true) await teams.setEnabled(agent, true)
+        if (typeof teams.isEnabled === 'function' && teams.isEnabled(agent) !== true) {
+          failure = 'teams.setEnabled(agent, true) 返回后 isEnabled(agent) 仍不为 true（Team 模式未生效）'
+        }
+      } catch (error) {
+        failure = `调用 teams.setEnabled(agent, true) 失败：${messageOf(error)}`
+      }
+    }
+    if (!failure) return true
+    logWarn(`squad-mode: 小队 Team 模式自动开启失败：${failure}。当前会话缺少 team_task_* 工具，已禁止队长用 subagent/subagent_fork 绕过；请告知用户在当前 profile 启用 agent-team（Agent teamwork）或手动开启 Team 模式后重试。`)
+    try {
+      const baseOrder = agent.ctx?.get?.('systemPrompt')?.getSectionOrder?.('DEPLOYMENT_PERSONA_PREFIX') ?? 0
+      addSection(agent, { name: TEAM_WARNING_SECTION, order: baseOrder + 2, text: teamWarningText(failure) })
+    } catch (error) {
+      logWarn(`squad-mode: 注入 Team 警告段失败：${messageOf(error)}`)
+    }
+    return false
+  }
+
+  /** 队长派生（subagent / subagent_fork）前的 Team 就绪门禁：缺 agentTeams / 未启用 / team_task_* 不可见一律拒绝。 */
+  function teamDispatchDenial(exec) {
+    if (!exec || !TEAM_DISPATCH_TOOLS.has(exec.name)) return ''
+    const agent = exec.agent
+    const header = agent?.session?.header
+    if (!agent || !header) return ''
+    const isRoot = depthOf(agent, header) === 0 && !header.parentSession
+    if (!isRoot || currentPresetId(ctx, agent) !== SQUAD_PRESET_ID) return ''
+    let teams
+    try {
+      teams = ctx.get('agentTeams')
+    } catch {
+      teams = null
+    }
+    if (!teams || typeof teams.isEnabled !== 'function') {
+      return '小队需要 Agent teamwork 开启：当前宿主缺少可用的 agentTeams 服务，team_task_* 团队工具不可用，已禁止用 subagent/subagent_fork 派单（fork 不继承任务板/台账/叶子约束，不能冒充小队派单）。请告知用户在当前 profile 启用 agent-team（Agent teamwork）或手动开启 Team 模式后重试。'
+    }
+    let enabled = false
+    try {
+      enabled = teams.isEnabled(agent) === true
+    } catch (error) {
+      return `小队需要 Agent teamwork 开启：读取 Team 模式状态失败（${messageOf(error)}），已禁止用 subagent/subagent_fork 派单。请告知用户在当前 profile 启用 agent-team（Agent teamwork）或手动开启 Team 模式后重试。`
+    }
+    if (!enabled) {
+      return '小队需要 Agent teamwork 开启：当前队长会话的 Team 模式未启用，team_task_* 团队工具不可用，已禁止用 subagent/subagent_fork 派单（fork 不继承团队任务板、验证台账与叶子约束，不能绕过）。请告知用户在当前 profile 启用 agent-team（Agent teamwork）或手动开启 Team 模式后重试。'
+    }
+    try {
+      const tools = ctx.get('tools')
+      if (tools && typeof tools.get === 'function') {
+        const missing = TEAM_TOOL_NAMES.filter((name) => tools.get(name, agent) === undefined)
+        if (missing.length > 0) {
+          return `小队需要 Agent teamwork 工具就绪：Team 模式已开启但缺少 ${missing.join('/')}（tool-agent-team 未加载或工具尚未同步），已禁止用 subagent/subagent_fork 派单。请告知用户在当前 profile 启用 agent-team（Agent teamwork）或手动开启 Team 模式后重试。`
+        }
+      }
+    } catch {
+      // 工具可用性查询不可用时至少保留 isEnabled 检查
+    }
+    return ''
+  }
+
+  const removeAgentCreated = ctx.on('agent/created', async ({ agent }) => {
+    try {
       if (disposed || !agent || handledAgents.has(agent)) return
       const header = agent.session?.header
       if (!header) return
@@ -296,15 +388,7 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
               logWarn(`squad-mode: 注入验证员契约失败：${messageOf(error)}`)
             }
           }
-          try {
-            const teams = ctx.get('agentTeams')
-            if (teams && typeof teams.setEnabled === 'function') {
-              const already = typeof teams.isEnabled === 'function' ? teams.isEnabled(agent) : false
-              if (already !== true) await teams.setEnabled(agent, true)
-            }
-          } catch (error) {
-            logWarn(`squad-mode: 自动开启 Team 模式失败：${messageOf(error)}`)
-          }
+          await enableTeamModeFor(agent)
           return
         }
         if (presetId !== SQUAD_PRESET_ID) return
@@ -331,15 +415,7 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
             logWarn(`squad-mode: 注入小队环境段失败：${messageOf(error)}`)
           }
         }
-        try {
-          const teams = ctx.get('agentTeams')
-          if (teams && typeof teams.setEnabled === 'function') {
-            const already = typeof teams.isEnabled === 'function' ? teams.isEnabled(agent) : false
-            if (already !== true) await teams.setEnabled(agent, true)
-          }
-        } catch (error) {
-          logWarn(`squad-mode: 自动开启 Team 模式失败：${messageOf(error)}`)
-        }
+        await enableTeamModeFor(agent)
         return
       }
 
@@ -379,7 +455,9 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
       } catch (error) {
         logWarn(`squad-mode: 注入小队成员/验证员契约失败：${messageOf(error)}`)
       }
-    })
+    } catch (error) {
+      logWarn(`squad-mode: 处理 agent/created 失败：${messageOf(error)}`)
+    }
   })
 
   function scheduleVerify(mount, service) {
@@ -441,20 +519,20 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
     const mount = { seq, registrations: [], ready: null, closed: false, verifyTimer: null }
 
     mount.ready = (async () => {
-      let availableSubagentPresets
+      // 1) 读取宿主名册：已有同名非 broken 预设一律沿用，不覆盖（register 本身也会以重名拒绝）。
+      const hostRows = new Map()
       try {
         if (typeof service.list === 'function') {
           const rows = await service.list()
-          availableSubagentPresets = (rows || [])
-            .filter((r) => r && !r.broken && typeof r.id === 'string' && r.id !== SQUAD_PRESET_ID)
-            .map((r) => r.id)
-          // verifier 预设由本插件同批注册，名册里此刻还没有它，显式补入可用名单。
-          if (!availableSubagentPresets.includes(VERIFIER_PRESET_ID)) availableSubagentPresets.push(VERIFIER_PRESET_ID)
+          for (const row of rows || []) {
+            if (row && typeof row.id === 'string') hostRows.set(row.id, row)
+          }
         }
-      } catch {
-        availableSubagentPresets = undefined // 名册读取失败时退回默认白名单
+      } catch (error) {
+        logWarn(`squad-mode: 读取宿主预设名册失败，继续尝试派生注册缺失子预设：${messageOf(error)}`)
       }
 
+      // 2) 读取宿主 standard 文档（缺失/失败回退内置快照并告警），作为派生 engineer/writer/verifier/squad 的共同来源。
       let standardDocument
       try {
         if (typeof service.readDocument === 'function') {
@@ -464,32 +542,85 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
       } catch (error) {
         logWarn(`squad-mode: 读取宿主 standard 预设失败，回退内置快照：${messageOf(error)}`)
       }
-      const definitions = [
-        buildSquadPresetDefinition({ availableSubagentPresets, standardDocument }),
-        buildVerifierPresetDefinition({ standardDocument }),
-      ]
-      for (const definition of definitions) {
-        if (mount.closed || disposed || activeMount !== mount) break
+
+      const helperBuilders = new Map([
+        [SQUAD_DEFAULT_SUBAGENT_PRESET, () => buildEngineerPresetDefinition({ standardDocument })],
+        [SQUAD_WRITER_PRESET, () => buildWriterPresetDefinition({ standardDocument })],
+        [VERIFIER_PRESET_ID, () => buildVerifierPresetDefinition({ standardDocument })],
+      ])
+      const helperAvailable = new Set()
+      const pendingHelpers = []
+      for (const id of HELPER_PRESET_IDS) {
+        const existing = hostRows.get(id)
+        if (existing) {
+          if (existing.broken) {
+            logWarn(`squad-mode: 宿主已有同名预设 ${id} 但处于 broken 状态，不覆盖且不列入小队可用名单：${String(existing.broken)}`)
+          } else {
+            helperAvailable.add(id) // 沿用宿主已有预设
+          }
+          continue
+        }
+        pendingHelpers.push(id)
+      }
+
+      const registerOne = async (definition, kindLabel) => {
+        if (mount.closed || disposed || activeMount !== mount) return false
         let unregister
         try {
           unregister = await (typeof registerOverride === 'function'
             ? registerOverride(service, definition)
             : service.register(definition))
         } catch (error) {
-          logWarn(`squad-mode: 注入 ${definition.id} 预设失败（若存在同名静态 preset-${definition.id} 或其他插件的 ${definition.id} 请先移除）：${messageOf(error)}`)
-          continue
+          logWarn(`squad-mode: 注入 ${kindLabel} 预设 ${definition.id} 失败（若存在同名静态 preset-${definition.id} 或其他插件的 ${definition.id} 请先移除），不列入可用名单：${messageOf(error)}`)
+          return false
         }
         if (mount.closed || disposed || activeMount !== mount) {
           if (typeof unregister === 'function') {
             try { await unregister() } catch { /* 迟到注销尽力清理 */ }
           }
-          break
+          return false
         }
         if (typeof unregister === 'function') mount.registrations.push({ id: definition.id, unregister })
+        else mount.registrations.push({ id: definition.id, unregister: null })
+        return true
       }
+
+      // 3) 先注册缺失的辅助子预设（engineer / writer / verifier），只把注册成功的加入可用集合。
+      for (const id of pendingHelpers) {
+        if (mount.closed || disposed || activeMount !== mount) break
+        const builder = helperBuilders.get(id)
+        let definition
+        try {
+          definition = builder()
+        } catch (error) {
+          logWarn(`squad-mode: 构造辅助子预设 ${id} 失败，不列入可用名单：${messageOf(error)}`)
+          continue
+        }
+        const ok = await registerOne(definition, '辅助子预设')
+        if (ok) helperAvailable.add(id)
+      }
+      if (mount.closed || disposed || activeMount !== mount) return
+
+      // 4) 用「实际可用」的辅助子预设集合构建并最后注册 squad：白名单/默认只指向可用项。
+      const availableHelperIds = HELPER_PRESET_IDS.filter((id) => helperAvailable.has(id))
+      if (availableHelperIds.length === 0) {
+        logWarn('squad-mode: 没有任何可用的子代理预设（engineer / writer / verifier 均不可用），跳过注册 squad 预设；请检查宿主 standard 文档与 agentPresets 服务')
+        return
+      }
+      if (!helperAvailable.has(SQUAD_DEFAULT_SUBAGENT_PRESET)) {
+        logWarn(`squad-mode: engineer 子预设不可用，squad 默认子代理将回退为 ${availableHelperIds[0]}（allowedAgentPresets=${availableHelperIds.join(',')}）`)
+      }
+      let squadDefinition
+      try {
+        squadDefinition = buildSquadPresetDefinition({ availableSubagentPresets: availableHelperIds, standardDocument })
+      } catch (error) {
+        logWarn(`squad-mode: 构造 squad 预设失败：${messageOf(error)}`)
+        return
+      }
+      await registerOne(squadDefinition, '小队主')
       if (mount.registrations.length > 0) scheduleVerify(mount, service)
     })().catch((error) => {
-      if (!mount.closed && !disposed) logWarn(`squad-mode: 注入小队/验证员预设异常：${messageOf(error)}`)
+      if (!mount.closed && !disposed) logWarn(`squad-mode: 注入小队/辅助子预设异常：${messageOf(error)}`)
     })
 
     return mount

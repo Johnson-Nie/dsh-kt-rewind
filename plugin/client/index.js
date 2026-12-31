@@ -948,6 +948,25 @@
     }
   }
 
+      // ============================================================================
+      // client/src/03b-tidy-tabs-model.js — 设置页「对话整理」页签清单与页签栏列数模型（#21）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
+      var TIDY_SETTINGS_TABS = Object.freeze([
+        Object.freeze({ id: 'compact', label: '智能压缩', icon: 'layers' }),
+        Object.freeze({ id: 'tidy', label: '会话整理', icon: 'sliders' }),
+        Object.freeze({ id: 'trash', label: '回收站', icon: 'trash' }),
+        Object.freeze({ id: 'context', label: '上下文守护', icon: 'shield' }),
+        Object.freeze({ id: 'squad', label: '小队', icon: 'users' }),
+      ])
+
+      /** 按实际页签数量设置 CSS 变量，驱动 grid 列数与指示器初始宽度；异常值回退到 5 列。 */
+      function tidyTabBarStyle(tabCount) {
+        var count = typeof tabCount === 'number' && Number.isFinite(tabCount) ? Math.floor(tabCount) : 5
+        if (count < 1) count = 5
+        return { '--kt-tabs-count': String(count) }
+      }
+
   // ============================================================================
   // client/src/04-compact-threshold-view.js — 压缩阈值视图模型（tokens / 百分比 / 原生三态）
   // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
@@ -2970,6 +2989,8 @@
     normalizeHandoffImageType: normalizeHandoffImageType,
     validateHandoffImageList: validateHandoffImageList,
     mergeHandoffImages: mergeHandoffImages,
+    TIDY_SETTINGS_TABS: TIDY_SETTINGS_TABS,
+    tidyTabBarStyle: tidyTabBarStyle,
     compactNormalizeStats: compactNormalizeStats,
     compactFormatTokenCount: compactFormatTokenCount,
     compactFormatDuration: compactFormatDuration,
@@ -3193,8 +3214,8 @@
         '.kt-r-dot-good { color: var(--kt-r-success); }',
         '.kt-r-dot-accent { color: var(--kt-r-accent-text); }',
         '.kt-r-dot-warn { color: var(--kt-r-warn); }',
-        '.kt-r-tabs { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; padding: 3px; border-radius: 12px; background: var(--kt-r-bg-card); border: 1px solid var(--kt-r-border); }',
-        '.kt-r-tabs-ind { position: absolute; top: 3px; bottom: 3px; left: 0; width: calc((100% - 12px) / 4); border-radius: 9px; background: var(--kt-r-tab-ind-bg); border: 1px solid var(--kt-r-tab-ind-border); box-shadow: var(--kt-r-tab-ind-shadow); transform: translate3d(0, 0, 0); pointer-events: none; will-change: transform; }',
+        '.kt-r-tabs { position: relative; display: grid; grid-template-columns: repeat(var(--kt-tabs-count, 5), minmax(max-content, 1fr)); gap: 2px; padding: 3px; border-radius: 12px; background: var(--kt-r-bg-card); border: 1px solid var(--kt-r-border); overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; }',
+        '.kt-r-tabs-ind { position: absolute; top: 3px; bottom: 3px; left: 0; width: calc((100% - 4px - 2px * var(--kt-tabs-count, 5)) / var(--kt-tabs-count, 5)); border-radius: 9px; background: var(--kt-r-tab-ind-bg); border: 1px solid var(--kt-r-tab-ind-border); box-shadow: var(--kt-r-tab-ind-shadow); transform: translate3d(0, 0, 0); pointer-events: none; will-change: transform; }',
         '.kt-r-stage { position: relative; width: 100%; min-width: 0; }',
         '.kt-r-stage-item { width: 100%; min-width: 0; }',
         '.kt-r-stage-item[data-exiting="true"] { position: absolute; left: 0; right: 0; top: 0; pointer-events: none; }',
@@ -3243,6 +3264,9 @@
         '.kt-r-btn-danger-ghost { background: transparent; border-color: var(--kt-r-danger-border); color: var(--kt-r-danger); }',
         '.kt-r-btn-danger-solid { background: var(--kt-r-danger-solid); border-color: var(--kt-r-danger-solid); color: var(--kt-r-on-danger); font-weight: 600; }',
         '.kt-r-btn-warn-outline { background: transparent; border-color: var(--kt-r-warn-border); color: var(--kt-r-warn); }',
+        '@media (max-width: 560px) {',
+        '  .kt-r-tab { gap: 4px; padding: 0 7px; }',
+        '}',
         '@media (hover: hover) {',
         '  .kt-r-btn:hover:not(:disabled) { background: var(--kt-r-bg-hover); }',
         '  .kt-r-btn-ghost:hover:not(:disabled) { background: var(--kt-r-bg-hover); color: var(--kt-r-text); }',
@@ -7229,13 +7253,7 @@
       }
 
       function TidySettingsSection() {
-        var tabs = [
-          { id: 'compact', label: '智能压缩', icon: 'layers' },
-          { id: 'tidy', label: '会话整理', icon: 'sliders' },
-          { id: 'trash', label: '回收站', icon: 'trash' },
-          { id: 'context', label: '上下文守护', icon: 'shield' },
-          { id: 'squad', label: '小队', icon: 'users' },
-        ]
+        var tabs = TIDY_SETTINGS_TABS
         var tabPair = useState('compact')
         var tab = tabPair[0]
         var setTab = tabPair[1]
@@ -8974,6 +8992,8 @@
               createElement('span', { className: 'kt-r-dot ' + autoStatus.dot, 'aria-hidden': 'true' }), autoStatus.text)),
           createElement('div', {
             key: 'tabs', ref: tabsBarRef, className: 'kt-r-tabs', role: 'tablist', 'aria-label': '对话整理分区', onKeyDown: onTabsKeyDown,
+            style: tidyTabBarStyle(tabs.length),
+            'data-kt-tabs-count': String(tabs.length),
           },
             createElement('span', { ref: tabsIndRef, className: 'kt-r-tabs-ind', 'aria-hidden': 'true' }),
             tabs.map(function (t) {
