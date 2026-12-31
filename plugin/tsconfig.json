@@ -10,5 +10,5 @@
     "types": [],
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["types.d.ts"]
+  "include": ["types.d.ts", "test/types-contract.ts"]
 }

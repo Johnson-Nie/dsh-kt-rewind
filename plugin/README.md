@@ -1,6 +1,6 @@
 # KT Rewind · 上下文窗口管理（dsh-kt-rewind）
 
-DeepSeek Harness（DSH）的上下文窗口管理插件：原地回退与删消息、接管压缩、对话交接、整理老会话。不是文件恢复：区别于 SiriLee/dsh-rewind 式的工作区文件恢复，它只管模型可见上下文——主动压缩接管、硬规则保留、证据召回、小队协作——不碰工作区文件与 git。
+DeepSeek Harness（DSH）的上下文窗口管理插件：原地回退与删消息、接管压缩、对话交接、整理老会话。不是文件恢复：区别于 SiriLee/dsh-rewind 式的工作区文件恢复，它只管模型可见上下文——主动压缩接管、硬规则保留、证据召回、小队协作。插件自身不碰工作区文件与 git；唯一受控例外是小队模式：git 工作区的写任务用隔离 worktree 与临时分支并由队长合并或清理，仅队长可受控 `subagent_fork`（成员与普通模式仍禁止），详见「配置」中的边界说明。
 
 ## 安装与升级
 
@@ -42,7 +42,7 @@ dsh plugin --profile desktop add dsh-kt-rewind@latest
 
 `subagentModelSync` 默认 `off`（设置 →「对话整理」→「智能压缩」→「子 agent 模型授权」）：设为 `mirror` 或 `prune-only` 会放宽子 agent 可用模型，并将白名单持久化到 profile patch；关闭同步或卸载插件不会自动恢复原手工白名单。详见[子 agent 模型同步](docs/subagent-model-sync.md)。
 
-只操作对话消息与插件数据目录，不修改工作区文件、git 或宿主代码；`subagentModelSync` 是唯一例外。
+边界：插件自身只操作对话消息、界面显示与插件数据目录，不修改工作区文件、git 或宿主代码；`subagentModelSync` 仅在用户手动设为 `mirror`/`prune-only` 时改写宿主 profile 的子 agent 模型白名单（不碰工作区/git）。唯一的工作区与 git 受控例外在小队模式（根会话使用 `squad` 预设）：派发写任务（`write_scopes` 非空且工作区是 git 仓库）时，插件在 `team_task_create` 后创建临时分支 `squad/<taskId>` 与隔离 worktree，成员改动在该 worktree 提交，队长可 `git merge --no-ff` 合回主工作区、冲突时 `git merge --abort` 中止合并（成员改动仍保留在 worktree 与分支上），或丢弃任务并清理 worktree/分支（`worktree remove` / `branch -D`）；只读任务（`write_scopes` 为空）不建 worktree/分支，非 git 工作区降级为 `write_scopes` 软约束且不做 git 操作。同一受控模式下仅队长可调用 `subagent_fork`（最多一层，成员仍禁用）；普通模式不创建 worktree/分支、不改 git，也不开放受控 fork。
 
 ## 基准测试：长上下文主动压缩
 
