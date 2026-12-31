@@ -172,6 +172,12 @@ export function preparePackageJson(pkg, { baseline, candidate, cordisVersion, su
     }
     changed = true
   }
+  // 新宿主版本验证通过后同步 workshop 兼容白名单（无论区间是否扩大，去重追加候选版本）。
+  const workshopVersions = next.dshWorkshop?.compatibility?.dshVersions
+  if (Array.isArray(workshopVersions) && !workshopVersions.includes(candidate)) {
+    next.dshWorkshop = { ...next.dshWorkshop, compatibility: { ...next.dshWorkshop.compatibility, dshVersions: [...workshopVersions, candidate] } }
+    changed = true
+  }
   return { pkg: next, changed }
 }
 

@@ -531,7 +531,7 @@ async function executeSummaryKernel({
       if (SUMMARY_SECTION_HEADINGS.includes(lines[i].trim())) lastHeadingLine = i
     }
     if (lastHeadingLine < 0) return String(value ?? '').trim()
-    const markers = ['<user-hard-rules>', '<active-tasks>', '<read-files>', '<modified-files>', '<files-read>', '<!-- kt-rewind-meta:']
+    const markers = ['<user-hard-rules>', '<active-tasks>', '<read-files>', '<modified-files>', '<files-read>', '<!-- kt-rewind-meta:', '## User-Pinned Must-Keep Items (verbatim)', '## Agent Preset & Working Rules (verbatim)']
     for (let i = lastHeadingLine + 1; i < lines.length; i += 1) {
       const trimmed = lines[i].trimStart()
       if (markers.some(marker => trimmed.startsWith(marker))) return lines.slice(0, i).join('\n').trim()

@@ -520,6 +520,12 @@ async function runPipeline(candidate, { baseline, oldVersion, meta, args, compat
   }
 
   // 7) 提交并快进主分支（主分支在本次工作期间不能被别人推进）
+  // 适配 agent 允许新增测试/适配模块：范围检查已确认只有 plugin/ 变更，提交前把新增与未跟踪文件一并纳入暂存区。
+  const addAll = sh('git', ['add', '-A', '--', 'plugin'], { cwd: workDir, timeoutMs: 60_000 })
+  if (!addAll.ok) {
+    notify('kt-rewind 自动适配失败', `git add 失败：${tail(addAll.output, 120)}`)
+    return { summary: statusSummary('failed', { ...baseSummary, stage: 'git-add', worktree: workDir }) }
+  }
   const commit = sh('git', ['commit', '-m', `fix: 自动适配 DSH ${candidate}，发布 ${newVersion}`], { cwd: workDir, timeoutMs: 60_000 })
   saveLog('git-commit.log', commit.output)
   if (!commit.ok) {

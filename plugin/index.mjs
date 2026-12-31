@@ -1292,7 +1292,9 @@ export async function apply(ctx, config = {}) {
    * @returns {Record<string, any>} 用量回显。
    */
   function readContextUsage() {
-    const session = ctx.get('agents')?.list?.().find?.(a => a?.session)?.session ?? ctx.sessions?.list?.()[0]
+    const liveSessions = (ctx.get('agents')?.list?.() ?? []).map(a => a?.session).filter(Boolean)
+    // 多会话并存时优先取最近创建的会话（长列表末尾），不再固定取第一个会话。
+    const session = liveSessions.at(-1) ?? ctx.sessions?.list?.().at(-1)
     let pressure
     let breakdown
     try {
