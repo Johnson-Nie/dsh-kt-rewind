@@ -2,6 +2,6 @@ url: https://github.com/Johnson-Nie/dsh-kt-rewind/tree/main/plugin
 name: Johnson-Nie/dsh-kt-rewind#plugin
 category: session
 description:
-  en: Context window management for DeepSeek Harness — in-place rewind and deletion, compaction takeover with hard-rule preservation and evidence recall, conversation handoff, and old-session tidy.
-  zh: DeepSeek Harness 的上下文窗口管理插件：原地回退与单条/整轮删除、接管压缩（硬规则保留、原始证据可取回）、对话交接与老会话整理。
+  en: Context window management for DeepSeek Harness — in-place rewind and deletion, compaction takeover with hard-rule preservation and evidence recall, conversation handoff, and old-session tidy. Not file recovery — unlike SiriLee/dsh-rewind-style workspace file restore, it manages only model-visible context (proactive compaction takeover, hard-rule preservation, evidence recall, squad collaboration) and never touches workspace files or git.
+  zh: DeepSeek Harness 的上下文窗口管理插件：原地回退与单条/整轮删除、接管压缩（硬规则保留、原始证据可取回）、对话交接与老会话整理。不是文件恢复：区别于 SiriLee/dsh-rewind 式的工作区文件恢复，它只管模型可见上下文——主动压缩接管、硬规则保留、证据召回、小队协作——不碰工作区文件与 git。
 icon: https://raw.githubusercontent.com/Johnson-Nie/dsh-kt-rewind/main/plugin/assets/icon-180.png

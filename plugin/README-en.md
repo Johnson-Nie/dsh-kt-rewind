@@ -1,6 +1,6 @@
 # KT Rewind · Context Window Management (dsh-kt-rewind)
 
-Context window management for DeepSeek Harness (DSH): in-place rewind and deletion, compaction takeover with hard-rule preservation and evidence recall, conversation handoff, and old-session tidy. Operates only on what the model sees; never touches workspace files or git.
+Context window management for DeepSeek Harness (DSH): in-place rewind and deletion, compaction takeover, conversation handoff, and old-session tidy. Not file recovery: unlike SiriLee/dsh-rewind-style workspace file restore, it manages only model-visible context — proactive compaction takeover, hard-rule preservation, evidence recall, squad collaboration — and never touches workspace files or git.
 
 ## Install & upgrade
 
