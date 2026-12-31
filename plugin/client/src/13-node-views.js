@@ -72,6 +72,8 @@
         })
         var projection = useProjection(PROJECTION_KEY)
         var ranges = useMemo(function () { return extractHiddenRanges(projection) }, [projection])
+        var contextPanelSignal = useMemo(function () { return contextPanelCompactionSignal(ranges) }, [ranges])
+        var lastContextPanelSignalRef = useRef(null)
         var uiRanges = useMemo(function () { return computeEffectiveUiRanges(nodes, ranges) }, [nodes, ranges])
         var hiddenKeys = useMemo(function () { return computeHiddenNodeKeys(nodes, uiRanges) }, [nodes, uiRanges])
         var hiddenTurns = useMemo(
@@ -82,6 +84,14 @@
         var styleRef = useRef(null)
         var support = useDomSupport()
         var handoff = extractHandoffPrompt(projection)
+
+        // Context 面板自动刷新：隐藏区间变化（压缩追加/回退改写）时广播一次，不轮询。
+        useEffect(function () {
+          var previous = lastContextPanelSignalRef.current
+          lastContextPanelSignalRef.current = contextPanelSignal
+          if (previous === null || previous === undefined || previous === contextPanelSignal) return
+          notifyContextPanelRefresh({ sessionId: sessionId })
+        }, [contextPanelSignal, sessionId])
 
         // 交接自动打开：只处理新鲜记录（120 秒内）且每个 seq 只处理一次（sessionStorage）。
         useEffect(function () {

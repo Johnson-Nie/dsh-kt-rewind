@@ -48,6 +48,7 @@
               : createElement('span', { className: 'kt-r-badge ' + badgeToneClass(view.badgeTone) }, view.statusText)
 
           return createElement('div', { className: 'kt-r-panel', role: 'tabpanel', id: 'kt-r-panel-compact', 'aria-labelledby': 'kt-r-tab-compact', 'data-kt-r-tabpanel': 'compact' },
+            renderContextPanelCard(),
             // 卡片 1：压缩引擎
             createElement(KtCard, {
               title: '压缩引擎',

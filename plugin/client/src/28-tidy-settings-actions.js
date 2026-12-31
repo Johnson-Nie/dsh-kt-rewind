@@ -73,6 +73,18 @@
           void refreshContextGuard()
         }, [])
 
+        // Context 面板：打开「智能压缩」页签时拉取一次；不做轮询。
+        useEffect(function () {
+          if (tab === 'compact') void refreshContextPanel()
+        }, [tab])
+
+        // 压缩完成 / 区间变化时由 VisibilityHost 广播，面板自动刷新账本与摘要占用。
+        useEffect(function () {
+          return subscribeContextPanelRefresh(function () {
+            void refreshContextPanel()
+          })
+        }, [])
+
         function selectCompactMode(replaceNative) {
           if (!compactCfg || compactCfg.replaceNative === replaceNative || isPending('compact-mode')) return
           setError(null)

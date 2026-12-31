@@ -7,6 +7,7 @@ import { createPrecompactManager, measureContextTokens, measurePressureSignals }
 import { installCompactionOverride, resolveCompactionPolicy, resolveRetainBudgetTokens } from './compaction-engine.mjs'
 import { messageOf } from './errors.mjs'
 import { planCompact } from './compaction.mjs'
+import { buildContextPanel } from './context-panel.mjs'
 
 export function createHostPrecompact(deps) {
   const { ctx, dataDirOf, getLive, handoffHost, warn } = deps
@@ -284,13 +285,13 @@ export function createHostPrecompact(deps) {
   })
 
   /**
-   * 读取真实的宿主 contextPressure / contextBreakdown 投影与生效阈值（provider 上报前对应字段 absent）。
-   * @returns {Record<string, any>} 用量回显。
+   * 解析用量/面板对应的会话：显式 sessionId 优先；否则跟随最近产生事件的会话（多会话并存、回退分叉后不会错拿别的窗口）；
+   * 尚无任何会话事件时才回退到列表末尾的活跃会话。
+   * @param {string} [sessionId] - 可选显式会话 id。
+   * @returns {any} 宿主会话（可能为 undefined）。
    */
-  function readContextUsage(sessionId) {
+  function resolveContextSession(sessionId) {
     const liveSessions = (ctx.get('agents')?.list?.() ?? []).map(a => a?.session).filter(Boolean)
-    // 显式 sessionId 优先；否则跟随最近产生事件的会话（多会话并存、回退分叉后不会错拿别的窗口）；
-    // 尚无任何会话事件时才回退到列表末尾的活跃会话。
     let session
     if (typeof sessionId === 'string' && sessionId !== '') {
       session = liveSessions.find(s => String(s.id) === sessionId)
@@ -301,6 +302,15 @@ export function createHostPrecompact(deps) {
       if (!session) { try { session = ctx.get('sessions')?.get?.(activity.mostRecentSessionId) } catch { /* noop */ } }
     }
     if (!session) session = liveSessions.at(-1) ?? ctx.sessions?.list?.().at(-1)
+    return session
+  }
+
+  /**
+   * 读取真实的宿主 contextPressure / contextBreakdown 投影与生效阈值（provider 上报前对应字段 absent）。
+   * @returns {Record<string, any>} 用量回显。
+   */
+  function readContextUsage(sessionId) {
+    const session = resolveContextSession(sessionId)
     let pressure
     let breakdown
     try {
@@ -353,5 +363,25 @@ export function createHostPrecompact(deps) {
     }
     return out
   }
-  return { precompact, buildCompactDocument, readSessionRoute, precompactTick, compactionOverride, activity, readContextUsage }
+
+  /** 读取 Context 面板数据（同源用量/阈值 + 压缩账本与当前摘要占用）。 */
+  async function contextPanelInfo(sessionId) {
+    const usage = readContextUsage(sessionId)
+    const session = resolveContextSession(sessionId)
+    let projectionHidden
+    try {
+      const snapshot = session && ctx.get('sessionProjections')?.getProjections?.(session, ['kt-rewind'])
+      if (snapshot && !('error' in snapshot)) projectionHidden = snapshot.values?.['kt-rewind']?.hidden
+    } catch { /* projection 不可用时仅按原始日志折叠 */ }
+    const surfaceNodes = Array.isArray(session?.surface?.nodes) ? session.surface.nodes : undefined
+    const panel = buildContextPanel({
+      usage,
+      events: sessionEvents(session),
+      surfaceNodes,
+      projectionHidden,
+      tokenMeter: ctx.get('tokenMeter'),
+    })
+    return { ok: true, json: JSON.stringify(panel) }
+  }
+  return { precompact, buildCompactDocument, readSessionRoute, precompactTick, compactionOverride, activity, readContextUsage, contextPanelInfo }
 }

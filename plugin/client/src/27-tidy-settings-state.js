@@ -76,6 +76,10 @@
         var setThresholdTokensErr = thresholdTokensErrPair[1]
         var thresholdTokensFocusedRef = useRef(false)
         var compactRefreshSeqRef = useRef(0)
+        var contextPanelPair = useState(null)
+        var contextPanel = contextPanelPair[0]
+        var setContextPanel = contextPanelPair[1]
+        var contextPanelRequestRef = useRef(0)
         var sliderTimerRef = useRef(null)
         var thresholdFlashTimerRef = useRef(null)
 
@@ -265,6 +269,8 @@
             var t = Number(payload.thresholdTokens) > 0 ? String(payload.thresholdTokens) : ''
             setThresholdTokensDraft(t)
           }
+          // 阈值/模式变化后同步刷新 Context 面板，保证阈值线与设置页回显同源同值。
+          void refreshContextPanel()
         }
 
         function flashThresholdSaved() {
@@ -279,6 +285,16 @@
             if (seq !== compactRefreshSeqRef.current) return { ok: false }
             var out = parseTidyInner(raw)
             if (out.ok && out.data) applyCompactPayload(out.data)
+            return out
+          })
+        }
+
+        function refreshContextPanel() {
+          var seq = ++contextPanelRequestRef.current
+          return callTidy('tidyCall', [JSON.stringify({ op: 'contextPanelGet' })]).catch(function () { return null }).then(function (raw) {
+            if (seq !== contextPanelRequestRef.current) return { ok: false }
+            var out = parseTidyInner(raw)
+            if (out.ok && out.data && typeof out.data === 'object') setContextPanel(out.data)
             return out
           })
         }

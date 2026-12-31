@@ -158,7 +158,7 @@ export async function apply(ctx, config = {}) {
   const { handoffHost, tidyHost, contextGuardGet, contextGuardAction, toolStatus } = createHostServices({
     ctx, dataDirOf, getLive, getPrecompact: () => precompact, logger, warn,
   })
-  const { precompact, buildCompactDocument, compactionOverride, readContextUsage } = createHostPrecompact({
+  const { precompact, buildCompactDocument, compactionOverride, readContextUsage, contextPanelInfo } = createHostPrecompact({
     ctx, dataDirOf, getLive, handoffHost, warn,
   })
   const { getTablePromise, schedule, drain, recordsFor, projectionStatus, setUndoReplay } = createHostStore({ ctx, warn })
@@ -178,7 +178,7 @@ export async function apply(ctx, config = {}) {
   })
   await registerHostSurface({
     appendHideRangeRecord, archiveAndReplace, cancelManualCompaction, compactionSettingsInfo, contextGuardAction, contextGuardGet,
-    contextUsageInfo, ctx, drain, handleCommand, handleHandoff, handoffHost, performTruncation, performUndo, recordsFor,
+    contextPanelInfo, contextUsageInfo, ctx, drain, handleCommand, handleHandoff, handoffHost, performTruncation, performUndo, recordsFor,
     renderRecallHits, schedule, setCompactionSettings, setPreserveDocument, tidyHost, toolStatus, warn,
   })
 
