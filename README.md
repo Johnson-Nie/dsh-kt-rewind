@@ -1,10 +1,10 @@
-# KT Rewind · 对话上下文回退与整理
+# KT Rewind · 上下文窗口管理
 
-GitHub：[Johnson-Nie/dsh-kt-rewind](https://github.com/Johnson-Nie/dsh-kt-rewind) · npm：`dsh-kt-rewind@0.4.0`
+GitHub：[Johnson-Nie/dsh-kt-rewind](https://github.com/Johnson-Nie/dsh-kt-rewind) · npm：`dsh-kt-rewind`
 
-生产安装：`dsh plugin --profile desktop add dsh-kt-rewind@0.4.0`（装完重启 DSH 桌面端）；或见 [`plugin/README.md`](plugin/README.md#安装生产)。
+生产安装：`dsh plugin --profile desktop add dsh-kt-rewind@latest`（装完重启 DSH 桌面端）；或见 [`plugin/README.md`](plugin/README.md#安装生产)。
 
-DeepSeek Harness（DSH）纯插件：在同一个会话里原地回退、删除、撤回重发；用设置开关接管原生压缩、自定义触发百分比（如 40/50/67/10，用户自填）、按指南文档与自定义保留要求生成压缩交接文档并按需取回原始证据；把对话交接为新会话；整理老对话。只针对对话消息，不改工作区文件、git、宿主代码/配置，不做 fork（本插件自身开关经 DSH Settings 保存）。
+DeepSeek Harness（DSH）的上下文窗口管理插件：围绕「模型能看到什么」做四件事——原地回退/删除/撤回重发；接管原生压缩（自定义触发百分比、按指南与保留要求生成压缩交接文档、硬规则不丢失、原始证据可取回）；把对话交接为新会话；整理老对话。只针对对话上下文，不改工作区文件、git、宿主代码/配置，不做 fork（本插件自身开关经 DSH Settings 保存）。
 
 - 插件源码与使用说明：[`plugin/README.md`](plugin/README.md)
 - 规格与已定决策（Q1–Q52）：[`docs/SPEC.md`](docs/SPEC.md)
