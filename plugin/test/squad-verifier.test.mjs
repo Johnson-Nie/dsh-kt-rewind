@@ -285,12 +285,13 @@ describe('队长 persona：每 2–4 个写任务配一个 blocked_by 写任务�
     const squad = createSquadMode({ ctx, verifyDelayMs: 50 })
     await tick()
     await tick()
-    assert.deepEqual(seenDefs.map((d) => d.id), [SQUAD_PRESET_ID, VERIFIER_PRESET_ID])
-    assert.deepEqual(seenDefs[0].plugins.find((p) => p.id === 'tool-subagent').config.allowedAgentPresets, ['engineer', 'verifier'])
+    assert.deepEqual(seenDefs.map((d) => d.id), ['writer', VERIFIER_PRESET_ID, SQUAD_PRESET_ID], '宿主已有 engineer 沿用；缺失的 writer/verifier 先注册，最后 squad')
+    const squadDef = seenDefs.find((d) => d.id === SQUAD_PRESET_ID)
+    assert.deepEqual(squadDef.plugins.find((p) => p.id === 'tool-subagent').config.allowedAgentPresets, ['engineer', 'writer', 'verifier'])
     assert.equal(squad.isRegistered, true)
 
     await squad.dispose()
-    assert.deepEqual(events.sort(), ['unregistered:squad', 'unregistered:verifier'])
+    assert.deepEqual(events.sort(), ['unregistered:squad', 'unregistered:verifier', 'unregistered:writer'])
     for (const cleanup of cleanups) cleanup()
   })
 
@@ -298,13 +299,19 @@ describe('队长 persona：每 2–4 个写任务配一个 blocked_by 写任务�
     const presetMap = new Map()
     const dataDir = tmpDir('squad-verifier-state-')
     const teamCalls = []
+    const enabledTeams = new WeakSet()
     const agentsRef = []
     const events = new Map()
     const hostCtx = {
       get: (svc) => {
         if (svc === 'agentPresets') return { composedPreset: (c) => presetMap.get(c) }
         if (svc === 'agents') return { list: () => agentsRef }
-        if (svc === 'agentTeams') return { isEnabled: () => false, setEnabled: async (agent, enabled) => { teamCalls.push([agent, enabled]) } }
+        if (svc === 'agentTeams') {
+          return {
+            isEnabled: (agent) => enabledTeams.has(agent),
+            setEnabled: async (agent, enabled) => { teamCalls.push([agent, enabled]); if (enabled) enabledTeams.add(agent) },
+          }
+        }
         return undefined
       },
       on: (event, fn) => {
@@ -370,7 +377,7 @@ describe('队长 persona：每 2–4 个写任务配一个 blocked_by 写任务�
     const squad = createSquadMode({ ctx, warn: (m) => warnings.push(m), verifyDelayMs: 50 })
     await tick()
     await tick()
-    assert.deepEqual(registered, ['squad'])
+    assert.deepEqual(registered, ['writer', 'squad'], 'verifier 注册失败被排除，writer 与 squad 仍成功注册')
     assert.ok(warnings.some((m) => m.includes('verifier') && m.includes('Duplicate agent preset: verifier')))
     assert.equal(squad.isRegistered, true)
     await squad.dispose()
