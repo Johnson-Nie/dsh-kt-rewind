@@ -294,10 +294,12 @@ function toolMessageText(message) {
 export async function pruneOldToolResultsWithDigest(options = {}) {
   const { condenseToolText } = options
   if (typeof condenseToolText !== 'function') return pruneOldToolResults(options)
+  const signal = options.signal
+  const emptyResult = { pruned: 0, charsRemoved: 0, totalBefore: 0, totalAfter: 0 }
+  if (signal?.aborted) return emptyResult
   const plan = pruneOldToolResults({ ...options, planOnly: true })
   const candidates = Array.isArray(plan.pruneCandidates) ? plan.pruneCandidates : []
   const digestForSeq = new Map()
-  const signal = options.signal
   const maxCandidates = Number.isFinite(options.maxCandidates) && options.maxCandidates > 0 ? Math.min(24, Math.floor(options.maxCandidates)) : 8
   const totalTimeoutMs = Number.isFinite(options.totalTimeoutMs) && options.totalTimeoutMs > 0 ? Math.min(30_000, Math.floor(options.totalTimeoutMs)) : 30_000
   const deadline = Date.now() + totalTimeoutMs
@@ -316,5 +318,27 @@ export async function pruneOldToolResultsWithDigest(options = {}) {
       }
     } catch { /* 单条失败回退原有占位 */ }
   }
-  return pruneOldToolResults({ ...options, digestForSeq, candidateItemsOverride: plan._items })
+  if (signal?.aborted) return emptyResult
+  // 应用前重新校验：候选必须仍在当前 surface、原文未变、未被清理占位替换；不一致的整条跳过，避免对已回退/已清理 seq 二次落盘。
+  const session = options.session
+  const currentSurface = new Set(Array.isArray(session?.surface?.nodes) ? session.surface.nodes : [])
+  let currentEvents = []
+  if (typeof session?.snapshotEvents === 'function') currentEvents = session.snapshotEvents()
+  else if (Array.isArray(session?.events)) currentEvents = session.events
+  else if (typeof session?.eventAt === 'function' && Array.isArray(session?.surface?.nodes)) currentEvents = session.surface.nodes.map(seq => session.eventAt(seq)).filter(Boolean)
+  const eventBySeq = new Map()
+  for (const event of currentEvents) if (event && Number.isInteger(event.seq)) eventBySeq.set(event.seq, event)
+  const candidateBySeq = new Map(candidates.map(c => [c.seq, c]))
+  const validItems = (Array.isArray(plan._items) ? plan._items : []).filter((item) => {
+    if (!currentSurface.has(item.seq)) return false
+    const candidate = candidateBySeq.get(item.seq)
+    const event = eventBySeq.get(item.seq)
+    if (!candidate || !event) return false
+    const currentText = toolMessageText(event.data?.message)
+    if (currentText !== candidate.text) return false
+    if (currentText.startsWith('[tool output cleared to save context:')) return false
+    return true
+  })
+  if (validItems.length === 0) return emptyResult
+  return pruneOldToolResults({ ...options, digestForSeq, candidateItemsOverride: validItems })
 }

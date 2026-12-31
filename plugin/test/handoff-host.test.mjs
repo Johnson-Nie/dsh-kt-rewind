@@ -426,7 +426,8 @@ describe('交接附带图片', () => {
     assert.equal(prompt.content.length, 1)
     assert.equal(prompt.content[0].type, 'text')
     assert.match(prompt.content[0].text, /附带图片（已保存为本地文件，可用 read_image 等工具查看）：\n- /u)
-    const match = prompt.content[0].text.match(/^- (.+)$/mu)
+    const imageSection = prompt.content[0].text.split('附带图片（已保存为本地文件，可用 read_image 等工具查看）：')[1] ?? ''
+    const match = imageSection.match(/^- (.+)$/mu)
     assert.ok(match, '包含图片绝对路径')
     const filePath = match[1]
     assert.equal(path.isAbsolute(filePath), true)

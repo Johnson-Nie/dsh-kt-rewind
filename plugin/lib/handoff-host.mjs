@@ -351,6 +351,7 @@ export function createHandoffHost(deps) {
       const trajectory = projectTrajectory(events, { surfaceSeqs })
       const transcript = renderDialogueView(trajectory, {
         maxTotalChars: HANDOFF_MAX_INPUT_CHARS,
+        recallHint: false,
       })
       if (transcript.trim() === '') return { ok: false, error: '来源会话没有可交接的对话内容' }
       const material = buildHandoffSourceMaterial(events, { surfaceSeqs })
@@ -890,7 +891,7 @@ export function createHandoffHost(deps) {
       // 新硬规则模型：focus + 首条真实用户消息 + 显式必须保留标记 + 旧压缩 ruleSeqs 回源，全文进入交接附录（不省略）。
       const surfaceSeqSet = new Set(Array.isArray(surfaceSeqs) ? surfaceSeqs : [])
       const surfaceEventList = (Array.isArray(source.events) ? source.events : []).filter(event => event && surfaceSeqSet.has(event.seq))
-      const hardRules = collectHardRulesBlock({ allEvents: source.events, surfaceEvents: surfaceEventList, focus })
+      const hardRules = collectHardRulesBlock({ allEvents: source.events, surfaceEvents: surfaceEventList, focus: '' })
       const preservationAppendix = [buildPreservationAppendix(preservation), hardRules.text].filter(part => typeof part === 'string' && part.trim() !== '').join('\n\n')
       const sourceTitle = source.title
       let handoffText
@@ -909,9 +910,12 @@ export function createHandoffHost(deps) {
         warning = `自动摘要失败，已降级为最近对话节选（${reason}）`
         handoffText = buildFallbackHandoff({ title: sourceTitle, trajectory, focus, maxChars: 6_000, preservationAppendix }).trim()
       }
-      // 引擎兜底：模型漏写的确定性保留项（规则/用户点名项）补在最前面，防止被字节截断从尾部裁掉。
+      // 引擎兜底：模型漏写的确定性保留项（规则/用户点名项）与硬规则块补在最前面，成功/降级路径同样生效。
       const missingPreservation = buildPreservationAppendix(preservation, { existingText: handoffText })
-      if (missingPreservation !== '') handoffText = `${missingPreservation}\n\n${handoffText}`
+      const hardBlock = typeof hardRules?.text === 'string' ? hardRules.text.trim() : ''
+      const missingHardRules = hardBlock !== '' && !handoffText.includes(hardBlock) ? hardBlock : ''
+      const frontBlocks = [missingPreservation, missingHardRules].filter(part => part !== '')
+      if (frontBlocks.length > 0) handoffText = `${frontBlocks.join('\n\n')}\n\n${handoffText}`
       const sourceLive = liveSessionOf(sessionId)
       const focusMentioned = focus !== '' && handoffText.split(/\r?\n/u).some(line => {
         const trimmed = line.trim()

@@ -465,7 +465,7 @@ export async function condenseToolOutputForCtx(ctx, { seq, text, timeoutMs = 30_
     if (!isLlmLike(llm)) return { ok: false, error: 'LLM 服务不可用' }
     const selection = resolveSummarySelection(ctx)
     if (selection.error) return { ok: false, error: selection.error }
-    const maxInputTokens = Number.isFinite(modelContextWindow) && modelContextWindow > 0 ? Math.max(256, Math.floor(modelContextWindow * 0.5)) : undefined
+    const maxInputTokens = Number.isFinite(modelContextWindow) && modelContextWindow > 0 ? Math.max(256, Math.floor(modelContextWindow * 0.5)) : 30_000
     return await condenseToolOutputOnce({ llm, selection, seq, text, timeoutMs: Math.min(timeoutMs, 30_000), sessionId, signal, maxInputTokens })
   } catch (error) {
     return { ok: false, error: messageOf(error) }
@@ -487,7 +487,7 @@ async function executeSummaryKernel({
   let condensedToolResults = 0
   let condenseFailed = 0
   const toolResultDigests = new Map()
-  const condenseDeadline = Date.now() + 90_000
+  const condenseDeadline = Date.now() + Math.min(90_000, Math.max(10_000, Math.floor((Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 180_000) * 0.5)))
 
   const callOnce = async ({ mode, transcript, prev = '' }) => {
     if (signal?.aborted) return { ok: false, error: ABORT_TEXT }
@@ -577,7 +577,7 @@ async function executeSummaryKernel({
           if (toolResultDigests.has(entry.seq) || condenseFailed + condensedToolResults >= 24) continue
           if (Date.now() > condenseDeadline) { condenseFailed += 1; continue }
           if (signal?.aborted) return { ok: false, error: ABORT_TEXT }
-          const maxInputTokens = Number.isFinite(modelContextWindow) && modelContextWindow > 0 ? Math.max(256, Math.floor(modelContextWindow * 0.5)) : undefined
+          const maxInputTokens = Number.isFinite(modelContextWindow) && modelContextWindow > 0 ? Math.max(256, Math.floor(modelContextWindow * 0.5)) : 30_000
           const remainingCondenseMs = Math.max(1000, Math.min(30_000, condenseDeadline - Date.now()))
           const condensed = await condenseToolOutputOnce({ llm, selection, seq: entry.seq, text: entry.text, timeoutMs: remainingCondenseMs, sessionId, signal, maxInputTokens })
           if (signal?.aborted) return { ok: false, error: ABORT_TEXT }

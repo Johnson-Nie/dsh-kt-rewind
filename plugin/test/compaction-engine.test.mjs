@@ -43,7 +43,7 @@ function makeEnv({ engineConfig = {}, header = { config: { provider: 'route-p', 
   const engine = {
     config: { thresholdRatio: 0.8, maxTokens: 65536, summarizationProvider: '', summarizationModel: '', ...engineConfig },
     compactNow() {},
-    compactRegion() {},
+    compactRegion() { return { shadowedSeqs: [1], shadowedRange: { start: 1, end: 1 } } },
     async summarize(input, agent, signal) {
       native.calls += 1
       native.lastArgs = [input, agent, signal]

@@ -277,6 +277,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
   // 按会话隔离压缩阈值窗口：用 AsyncLocalStorage 把当前宿主方法调用的会话 ID 绑定到整条异步调用链，
   // config getter 只读本调用链的会话窗口，不再依赖“最近一次 pre-step”的全局值。
   const sessionALS = new AsyncLocalStorage()
+  const pruneALS = new AsyncLocalStorage()
   const setActiveContextWindow = (sessionId, window) => {
     const id = sessionId === undefined || sessionId === null ? undefined : String(sessionId)
     if (Number.isFinite(window) && window > 0 && id !== undefined) {
@@ -365,8 +366,25 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         if (Number.isFinite(win) && win > 0) activeContextWindows.set(sessionId, win)
       }
       const invoke = async () => {
-        const result = await original.apply(this, args)
-        if (!(methodName === 'compactNow' && result === null)) {
+        const nestedState = pruneALS.getStore()
+        const state = nestedState ?? { compacted: false }
+        const surfaceBefore = Array.isArray(session?.surface?.nodes) ? session.surface.nodes.join(',') : undefined
+        const runOriginal = async () => {
+          const result = await original.apply(this, args)
+          const surfaceAfter = Array.isArray(session?.surface?.nodes) ? session.surface.nodes.join(',') : undefined
+          if (surfaceBefore !== undefined && surfaceAfter !== undefined && surfaceAfter !== surfaceBefore) state.compacted = true
+          if (result !== null && typeof result === 'object') {
+            if ((Array.isArray(result.shadowedSeqs) && result.shadowedSeqs.length > 0) || result.shadowedRange || result.summary || result.compacted === true) state.compacted = true
+          }
+          return result
+        }
+        let result
+        if (nestedState) {
+          result = await runOriginal()
+        } else {
+          result = await pruneALS.run(state, runOriginal)
+        }
+        if (!nestedState && state.compacted && session !== undefined && session !== null) {
           const signal = args.find(arg => arg && typeof arg === 'object' && typeof arg.aborted === 'boolean' && typeof arg.addEventListener === 'function')
           await pruneAfterCompaction(this, session, signal)
         }
@@ -394,9 +412,13 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         // 触发压缩的会话窗口优先：config getter 无会话参数，用本次 summarize 的 agent.session 作为当前窗口提示，
         // 结束后恢复，避免主/子会话交替 pre-step 时串用另一个会话的 contextWindow。
         const triggerId = agent?.session?.id !== undefined ? String(agent.session.id) : undefined
-        const previousConfigSessionId = activeConfigSessionId
-        if (triggerId !== undefined && activeContextWindows.has(triggerId)) activeConfigSessionId = triggerId
-        try {
+        if (triggerId !== undefined && agent?.session !== undefined) {
+          const win = readContextWindow(agent.session)
+          if (Number.isFinite(win) && win > 0) activeContextWindows.set(triggerId, win)
+        }
+        // 整个摘要调用（含接管分支与回退原生）都绑定到会话 ALS 上下文，config getter 只读本调用链会话窗口。
+        const boundSessionId = triggerId ?? ''
+        return await sessionALS.run(boundSessionId, async () => {
         if (readLiveConfig().compactReplaceNative === true) {
           const session = agent?.session
           const shadowedSeqs = resolveShadowedSeqsFromInput(session, input)
@@ -471,11 +493,9 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
             warn('kt-rewind: 未能将宿主压缩输入映射到当前 surface 区间，交回原生压缩')
           }
         }
-        const boundSessionId = triggerId ?? (previousConfigSessionId ?? '')
-        return sessionALS.run(boundSessionId, () => original.call(this, input, agent, signal))
-        } finally {
-          activeConfigSessionId = previousConfigSessionId
-        }
+        const result = await original.call(this, input, agent, signal)
+        return result
+        })
       }
       // 触发阈值控制：把实例的 config 属性换成动态 getter（原配置对象冻结不动），
       // 绝对 token 阈值 > 0 优先，否则百分比 > 0 时返回调整后的副本；两者都为 0 时返回原配置。

@@ -389,7 +389,9 @@ export async function apply(ctx, config = {}) {
       }
     }
     const mech = collectMechanicalBlocks({ surfaceEvents, prevMechanical })
-    const parts = [String(progressMarkdown || '').trim(), hardRules.text, mech.text].filter(s => typeof s === 'string' && s.trim() !== '')
+    const { collectPreservationFromEvents, buildPreservationAppendix } = await import('./lib/preservation.mjs')
+    const carried = buildPreservationAppendix({ ...collectPreservationFromEvents(allEvents, session.surface?.nodes || []), agentRules: [] })
+    const parts = [String(progressMarkdown || '').trim(), carried, hardRules.text, mech.text].filter(s => typeof s === 'string' && s.trim() !== '')
     const metaText = renderMetaComment({
       ruleSeqs: Array.isArray(hardRules.ruleSeqs) ? hardRules.ruleSeqs : [],
       readFiles: mech.readFiles || [],
@@ -1489,7 +1491,9 @@ export async function apply(ctx, config = {}) {
     for (const hit of result.hits) {
       const where = hit.inContext === false ? '（已不在当前上下文，来自归档日志）' : hit.inContext === true ? '（当前上下文可见）' : ''
       const page = typeof hit.totalChars === 'number'
-        ? `\n[本页 offset=${hit.offset ?? 0} / totalChars=${hit.totalChars}${hit.nextOffset === null ? '，已到末尾' : typeof hit.nextOffset === 'number' ? `，可翻页 offset=${hit.nextOffset}` : ''}]`
+        ? (typeof hit.offset === 'number'
+          ? `\n[本页 offset=${hit.offset} / totalChars=${hit.totalChars}${hit.nextOffset === null ? '，已到末尾' : typeof hit.nextOffset === 'number' ? `，可翻页 offset=${hit.nextOffset}` : ''}]`
+          : `\n[全文已返回 totalChars=${hit.totalChars}]`)
         : ''
       lines.push(`〔seq:${hit.seq}〕 ${hit.role}${where}\n${hit.text}${page}`)
     }

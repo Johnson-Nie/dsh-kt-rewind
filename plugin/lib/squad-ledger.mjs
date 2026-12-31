@@ -156,7 +156,7 @@ export function checkReuse({ ledger, cwd = process.cwd(), command, scope } = {})
   if (!command || typeof command !== 'string') throw new Error('check requires --cmd "<command>"')
   const target = ledger || defaultLedgerPath()
   const fp = computeFingerprint(cwd, { scope })
-  const entries = readLedger(target).filter(e => e && e.command === command && Number(e.exitCode) === 0)
+  const entries = readLedger(target).filter(e => e && e.command === command && Number(e.exitCode) === 0 && (typeof e.cwd !== 'string' || e.cwd === fp.cwd))
   let hit = null
   if (fp.git) {
     for (let i = entries.length - 1; i >= 0; i--) {

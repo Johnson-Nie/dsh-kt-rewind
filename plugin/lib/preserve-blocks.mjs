@@ -60,7 +60,14 @@ export function hasExplicitKeepLine(text) {
       if (i > 0 && (t[i] === '.' || t[i] === ')' || t[i] === '）') && (t[i + 1] === ' ' || t[i + 1] === '\t')) t = t.slice(i + 1).trimStart()
     }
     const upper = t.toUpperCase()
-    if (t.startsWith('必须保留：') || t.startsWith('必须保留:') || upper.startsWith('MUST KEEP:') || upper.startsWith('MUST-KEEP:') || upper.startsWith('MUST KEEP：') || upper.startsWith('MUST-KEEP：')) return true
+    const hasColonAfter = (word) => {
+      if (!upper.startsWith(word)) return false
+      let j = word.length
+      while (j < upper.length && (upper[j] === ' ' || upper[j] === '\t')) j += 1
+      return upper[j] === ':' || upper[j] === '：'
+    }
+    if (t.startsWith('必须保留') && hasColonAfter('必须保留')) return true
+    if (hasColonAfter('MUST KEEP') || hasColonAfter('MUST-KEEP')) return true
   }
   return false
 }

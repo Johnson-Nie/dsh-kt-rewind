@@ -51,7 +51,8 @@ export function contentText(content) {
  * @returns {boolean} 是否旧压缩摘要/交接文档。
  */
 function isSummaryLike(text) {
-  return SUMMARY_MARKERS.some(marker => text.includes(marker))
+  if (SUMMARY_MARKERS.some(marker => text.includes(marker))) return true
+  return looksGeneratedDoc(text)
 }
 
 /**
@@ -269,10 +270,17 @@ export function collectPreservationFromEvents(events, seqs) {
     const explicit = hasExplicitKeepMarker(text)
     const summaryLike = isSummaryLike(text) || sourceKind === 'compact-checkpoint' || sourceKind === COMPACT_SOURCE_KIND
     if (summaryLike) {
-      // 旧摘要/交接文档即使被用户粘贴或带显式标记，也只按结构提取受保护两节，不把整份生成文档当用户原话。
+      // 旧摘要/交接文档即使被用户粘贴或带显式标记，也只按结构提取受保护节，不把整份生成文档当用户原话。
       const extracted = extractProtectedSections(text)
       if (extracted.agentRules !== undefined) pushUnique(agentRules, extracted.agentRules)
       if (extracted.pinnedItems !== undefined) pushUnique(pinnedSections, extracted.pinnedItems)
+      // 压缩文档/新交接文档的 <user-hard-rules> 块按结构原样承接（链式交接与压缩后交接不丢硬规则）。
+      const open = text.indexOf('<user-hard-rules>')
+      if (open >= 0) {
+        const end = text.indexOf('</user-hard-rules>', open)
+        const inner = end > open ? text.slice(open, end + '</user-hard-rules>'.length).trim() : text.slice(open).trim()
+        if (inner !== '') pushUnique(pinnedSections, inner)
+      }
       continue
     }
     if (sourceKind === 'user' && explicit) {
