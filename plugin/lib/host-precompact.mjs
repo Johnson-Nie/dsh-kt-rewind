@@ -1,0 +1,357 @@
+// host-precompact.mjs — 从 index.mjs apply 闭包机械下沉的宿主模块（行为不变）。
+import { readContextWindowTokens, sessionEvents, surfaceNodesOf } from './host-core.mjs'
+import { MARKER_SOURCE_KIND, COMPACT_STATS_RECORD_TYPE } from './constants.mjs'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
+import { buildCompactionStats, countSummarizedSteps, measureSummaryTokens, pickTokensBefore, pickTokensAfter } from './compaction-stats.mjs'
+import { createPrecompactManager, measureContextTokens, measurePressureSignals } from './precompact.mjs'
+import { installCompactionOverride, resolveCompactionPolicy, resolveRetainBudgetTokens } from './compaction-engine.mjs'
+import { messageOf } from './errors.mjs'
+import { planCompact } from './compaction.mjs'
+
+export function createHostPrecompact(deps) {
+  const { ctx, dataDirOf, getLive, handoffHost, warn } = deps
+  const activity = { mostRecentSessionId: '' }
+  // 后台预写草稿管理器（纯内存；不写会话事件/归档，回退与压缩时自动作废）
+  const precompact = createPrecompactManager({
+    getLive,
+    warn,
+    generate: async ({ sessionId, signal, shadowedSeqs, batchTokens, modelContextWindow }) => {
+      const session = resolveSessionForPrecompact(sessionId)
+      if (!session) return { ok: false, error: '预写时会话不可用' }
+      const { runProgressSummary } = await import('./compaction-host.mjs')
+      const r = await runProgressSummary({
+        ctx, dataDir: dataDirOf(), sessionId, session, events: sessionEvents(session),
+        plan: { shadowedSeqs },
+        focus: '', batchTokens, modelContextWindow, signal, warn,
+      })
+      if (!r || r.ok !== true || typeof r.markdown !== 'string') return { ok: false, error: r?.error || '预写摘要未产出正文' }
+      return { ok: true, markdown: r.markdown, provider: r.provider, model: r.model }
+    },
+  })
+  try { ctx.effect(() => () => precompact.dispose(), 'kt-rewind.precompact.dispose') } catch { /* noop */ }
+
+  function resolveSessionForPrecompact(sessionId) {
+    try {
+      const s = ctx.get('sessions')?.get?.(sessionId)
+      if (s) return s
+    } catch { /* noop */ }
+    try { return ctx.get('agents')?.get?.(sessionId)?.session } catch { return undefined }
+  }
+
+  // 非 tool/result 的 surface replace（回退/删除标记、压缩交接文档、撤销标记）一律作废预写草稿；
+  // 只有插件回退/删除标记进入回退冷静期，压缩替换只递增 epoch 清草稿。
+  /** 记录最近产生事件的会话（多会话并存/回退分叉后，设置页用量必须跟随正在交互的会话）。 */
+  function noteActiveSession(session) {
+    try {
+      if (session?.id !== undefined && session?.id !== null && String(session.id) !== '') activity.mostRecentSessionId = String(session.id)
+    } catch { /* noop */ }
+  }
+  ctx.on('session/event', (session, event) => {
+    noteActiveSession(session)
+    try {
+      if (!session || !event || event.type === 'tool/result') return
+      if (event.type === 'user/message' && event.surfaceOp?.op === 'replace' && String(event.data?.source?.kind || '') === 'compact-checkpoint') {
+        const pending = pendingAutoStats.get(String(session.id))
+        if (pending) {
+          pendingAutoStats.delete(String(session.id))
+          // 宿主 append 已同步完成、projection 已更新；微任务中读压缩后同源计量并写账目记录。
+          queueMicrotask(() => {
+            try {
+              const sessionId = String(session.id)
+              let tokensAfter
+              try { tokensAfter = pickTokensAfter(readContextUsage(sessionId)) } catch { /* 计量失败不阻塞 */ }
+              const stats = buildCompactionStats({
+                mode: pending.mode,
+                stepsSummarized: pending.stepsSummarized,
+                tokensBefore: pending.tokensBefore,
+                tokensAfter,
+                summaryTokens: pending.summaryTokens,
+                durationMs: Date.now() - pending.startedAt,
+              })
+              if (stats) {
+                appendPluginRecord(session, COMPACT_STATS_RECORD_TYPE, {
+                  markerSeq: event.seq, startSeq: event.surfaceOp.startSeq, endSeq: event.surfaceOp.endSeq, stats,
+                })
+              }
+            } catch (error) {
+              try { warn(`kt-rewind: 自动压缩账目写入降级: ${messageOf(error)}`) } catch { /* noop */ }
+            }
+          })
+        }
+      }
+      if (event.type === 'turn/end') {
+        handoffHost.scheduleTurnEndPrebuild?.(session)
+        return
+      }
+      if (event.surfaceOp?.op !== 'replace') return
+      const kind = String(event.data?.source?.kind || '')
+      precompact.invalidate(String(session.id), { rewind: kind === MARKER_SOURCE_KIND, reason: `surface replace ${kind}` })
+      try { handoffHost.invalidateDraft?.(String(session.id)) } catch { /* noop */ }
+    } catch { /* 绝不干扰会话事件提交 */ }
+  })
+
+  /**
+   * 统一拼接最终进度摘要正文 + 用户硬规则原话区 + 机械实时清单 + 元数据注释（不含外层 <compacted-summary> 包装）。
+   * 手动压缩再用 composeCompactReplacement 包装；引擎接管直接把返回值交给宿主 frameSummary。
+   */
+  async function buildCompactDocument({ session, progressMarkdown, focus = '', agent }) {
+    const { collectHardRulesBlock, collectMechanicalBlocks, renderMetaComment, parseMetaFromText } = await import('./preserve-blocks.mjs')
+    const allEvents = sessionEvents(session)
+    const bySeq = new Map(allEvents.map(e => [e.seq, e]))
+    const surfaceEvents = (session.surface?.nodes || []).map(seq => bySeq.get(seq)).filter(Boolean)
+    const hardRules = collectHardRulesBlock({ allEvents, surfaceEvents, focus })
+
+    let prevMechanical = { readFiles: [], modifiedFiles: [] }
+    for (let i = surfaceEvents.length - 1; i >= 0; i -= 1) {
+      const e = surfaceEvents[i]
+      if (e.type === 'user/message' && String(e.data?.source?.kind || '').includes('compact')) {
+        const text = (e.data?.content || []).map(b => b?.text || '').join('')
+        const meta = parseMetaFromText(text)
+        if (meta && (Array.isArray(meta.readFiles) || Array.isArray(meta.modifiedFiles))) {
+          prevMechanical = { readFiles: Array.isArray(meta.readFiles) ? meta.readFiles : [], modifiedFiles: Array.isArray(meta.modifiedFiles) ? meta.modifiedFiles : [] }
+        }
+        break
+      }
+    }
+    const mech = collectMechanicalBlocks({ surfaceEvents, prevMechanical })
+    const { collectPreservationFromEvents, buildPreservationAppendix } = await import('./preservation.mjs')
+    const carried = buildPreservationAppendix({ ...collectPreservationFromEvents(allEvents, session.surface?.nodes || []), agentRules: [] })
+    const { collectLiveStateSnapshot, renderLiveStateBlock, stripLiveStateBlocks } = await import('./live-state.mjs')
+    let liveStateBlock = ''
+    try {
+      const snapshot = await collectLiveStateSnapshot({ ctx, agent, session, warn })
+      liveStateBlock = renderLiveStateBlock(snapshot)
+    } catch (error) {
+      warn(`kt-rewind: live-state 快照采集降级（已跳过）: ${messageOf(error)}`)
+    }
+    // 旧 <live-state> 一律剥除，只保留本次最新采集（覆盖不累积、不残留已结束成员）。
+    const progressClean = stripLiveStateBlocks(String(progressMarkdown || '').trim())
+    const carriedClean = stripLiveStateBlocks(carried)
+    const parts = [progressClean, carriedClean, hardRules.text, liveStateBlock, mech.text].filter(s => typeof s === 'string' && s.trim() !== '')
+    const metaText = renderMetaComment({
+      ruleSeqs: Array.isArray(hardRules.ruleSeqs) ? hardRules.ruleSeqs : [],
+      readFiles: mech.readFiles || [],
+      modifiedFiles: mech.modifiedFiles || [],
+    })
+    return parts.join('\n\n') + metaText
+  }
+
+  // 自动压缩后台预写：只在接近自动压缩触发线（阈值 - 60,000 token）时尝试启动，内部再做开关与冷静期判定。
+  /** @type {Map<string, number>} A 层预警节流：每会话 30s 最多一次，避免每步刷屏。 */
+  const pressureWarnedAt = new Map()
+  function readSessionRoute(session) {
+    try {
+      const hdr = typeof session?.requestHeader === 'function' ? session.requestHeader() : undefined
+      const cfg = hdr?.config ?? hdr ?? {}
+      const provider = typeof cfg.provider === 'string' ? cfg.provider : ''
+      const model = typeof cfg.model === 'string' ? cfg.model : ''
+      const maxTokens = Number.isFinite(cfg.maxTokens) && cfg.maxTokens >= 0 ? cfg.maxTokens : undefined
+      return { provider, model, maxTokens }
+    } catch {
+      return { provider: '', model: '', maxTokens: undefined }
+    }
+  }
+
+  async function precompactTick(agent) {
+    const session = agent?.session
+    if (!session) return
+    const live = getLive()
+    const route = readSessionRoute(session)
+    const hostBaseConfig = (() => { try { return compactionOverride.hostBaseConfig?.() } catch { return undefined } })()
+    // 当前会话窗口就地写入压缩引擎配置换算入口，避免全量扫描与跨窗口失真。
+    try { compactionOverride.setActiveContextWindow(String(session.id), readContextWindowTokens(ctx, session)) } catch { /* 窗口未知则降级原生 */ }
+    // A 层：三路机械计量与预警（零额外模型调用，与压缩阈值共享 token 计量）。
+    try {
+      const signals = measurePressureSignals({
+        session,
+        tokenMeter: ctx.get('tokenMeter'),
+        warnSteps: live.pressureWarnSteps !== false,
+        warnImages: live.pressureWarnImages !== false,
+        warnTokens: live.pressureWarnTokens !== false,
+      })
+      const state = resolveCompactionPolicy({
+        thresholdTokens: live.compactThresholdTokens,
+        thresholdPercent: live.compactThresholdPercent,
+        contextWindow: readContextWindowTokens(ctx, session),
+        reservedCompletionTokens: route.maxTokens ?? 0,
+        baseConfig: hostBaseConfig,
+        provider: route.provider,
+        model: route.model,
+      })
+      if (state.thresholdTruncated) {
+        signals.warnings.push(`kt-rewind: ${state.mode === 'percent' ? `compactThresholdPercent ${state.thresholdPercent}%（窗口 ${state.contextWindow} 的 ${Math.floor(state.contextWindow * state.thresholdPercent / 100)} token）` : `compactThresholdTokens ${state.thresholdTokens}`} 被 headroom 截断为 ${state.effectiveThresholdTokens} token（contextWindow=${state.contextWindow}，headroom=${state.headroomTokens}）`)
+      }
+      const lastWarn = pressureWarnedAt.get(String(session.id))
+      const now = Date.now()
+      if (signals.warnings.length > 0 && (!lastWarn || now - lastWarn >= 30_000)) {
+        pressureWarnedAt.set(String(session.id), now)
+        for (const warning of signals.warnings) warn(warning)
+      }
+    } catch (error) {
+      warn(`kt-rewind: pressure metering failed: ${messageOf(error)}`)
+    }
+    if (live.precompactBackground === false || live.compactReplaceNative !== true) return
+    if (precompact.status(String(session.id)).cooldown) return
+    let contextTokens
+    let contextWindow
+    try {
+      const tm = ctx.get('tokenMeter')
+      const p = measureContextTokens(tm, session)
+      if (p) {
+        if (Number.isFinite(p.tokens)) contextTokens = p.tokens
+        else if (Number.isFinite(p.projectedTokens)) contextTokens = p.projectedTokens
+        if (Number.isFinite(p.contextWindow) && p.contextWindow > 0) contextWindow = p.contextWindow
+      }
+    } catch { /* fallback 到最近 usage */ }
+    if (!contextWindow) contextWindow = readContextWindowTokens(ctx, session)
+    if (!contextWindow || contextWindow <= 0) return
+    if (!Number.isFinite(contextTokens)) {
+      const tail = sessionEvents(session).slice(-120)
+      for (let i = tail.length - 1; i >= 0; i -= 1) {
+        const u = tail[i]?.type === 'assistant/message' ? tail[i].data?.usage : undefined
+        if (u) { contextTokens = (u.inputTokens || 0) + (u.cacheReadTokens || 0); break }
+      }
+    }
+    if (!Number.isFinite(contextTokens)) return
+    // 输出预留 O：请求头显式 maxTokens 优先；缺失时与宿主一致回退模型默认输出上限（拿不到按 0）。
+    let reservedCompletionTokens = route.maxTokens ?? 0
+    if (route.maxTokens === undefined && (route.provider !== '' || route.model !== '')) {
+      try {
+        const llm = ctx.get('llm')
+        const info = await llm?.resolveModelInfo?.(route.provider, route.model)
+        if (Number.isFinite(info?.defaultMaxTokens) && info.defaultMaxTokens >= 0) reservedCompletionTokens = info.defaultMaxTokens
+      } catch { /* 模型信息不可读时按无预留处理，与宿主无声明上限口径一致 */ }
+    }
+    const policy = resolveCompactionPolicy({
+      thresholdTokens: live.compactThresholdTokens,
+      thresholdPercent: live.compactThresholdPercent,
+      contextWindow,
+      reservedCompletionTokens,
+      baseConfig: hostBaseConfig,
+      provider: route.provider,
+      model: route.model,
+    })
+    // 预写触发线必须等于宿主真实触发线（含 headroom 截断与输出预留）；不得再用未截断的 raw 阈值。
+    const triggerTokens = policy.effectiveThresholdTokens
+    if (!Number.isFinite(triggerTokens) || triggerTokens <= 0) return
+    const shadowedSeqs = (() => {
+      try {
+        const plan = planCompact(sessionEvents(session), surfaceNodesOf(session), {
+          keepTokens: resolveRetainBudgetTokens(contextWindow, {
+            thresholdTokens: live.compactThresholdTokens,
+            thresholdPercent: live.compactThresholdPercent,
+            reservedCompletionTokens,
+            baseConfig: hostBaseConfig,
+            provider: route.provider,
+            model: route.model,
+          }),
+        })
+        return plan.ok ? plan.shadowedSeqs : null
+      } catch { return null }
+    })()
+    if (!shadowedSeqs) return
+    const modelKey = `${route.provider}/${route.model}`
+    precompact.maybeStart({
+      sessionId: String(session.id), contextTokens, triggerTokens,
+      modelContextWindow: contextWindow, batchTokens: live.compactSummaryBatchTokens,
+      shadowedSeqs, modelKey,
+    })
+  }
+
+  // 可选：接管宿主原生压缩（compactReplaceNative 开关打开时生效；关闭时原样走原生摘要）。
+  /** 自动接管压缩的待提交账目（宿主随后追加 compact-checkpoint replace 时落盘）。 */
+  const pendingAutoStats = new Map()
+  const compactionOverride = installCompactionOverride({
+    ctx, getLive, dataDirOf, warn, buildDocument: buildCompactDocument, precompact, precompactTick,
+    onAutoCompactionSummary: (info) => {
+      try {
+        const session = info?.session
+        if (!session || typeof session.id === 'undefined' || session.id === null) return
+        const sessionId = String(session.id)
+        let tokensBefore
+        try { tokensBefore = pickTokensBefore(readContextUsage(sessionId)) } catch { /* 计量失败不阻塞 */ }
+        pendingAutoStats.set(sessionId, {
+          mode: info.mode === 'precompact-hit' ? 'precompact-hit' : 'auto',
+          stepsSummarized: countSummarizedSteps(sessionEvents(session), info.shadowedSeqs),
+          tokensBefore,
+          summaryTokens: measureSummaryTokens(ctx.get('tokenMeter'), info.finalText),
+          startedAt: Number.isFinite(info.startedAt) ? info.startedAt : Date.now(),
+        })
+      } catch (error) {
+        warn(`kt-rewind: 自动压缩账目登记降级: ${messageOf(error)}`)
+      }
+    },
+  })
+
+  /**
+   * 读取真实的宿主 contextPressure / contextBreakdown 投影与生效阈值（provider 上报前对应字段 absent）。
+   * @returns {Record<string, any>} 用量回显。
+   */
+  function readContextUsage(sessionId) {
+    const liveSessions = (ctx.get('agents')?.list?.() ?? []).map(a => a?.session).filter(Boolean)
+    // 显式 sessionId 优先；否则跟随最近产生事件的会话（多会话并存、回退分叉后不会错拿别的窗口）；
+    // 尚无任何会话事件时才回退到列表末尾的活跃会话。
+    let session
+    if (typeof sessionId === 'string' && sessionId !== '') {
+      session = liveSessions.find(s => String(s.id) === sessionId)
+      if (!session) { try { session = ctx.get('sessions')?.get?.(sessionId) } catch { /* noop */ } }
+    }
+    if (!session && activity.mostRecentSessionId !== '') {
+      session = liveSessions.find(s => String(s.id) === activity.mostRecentSessionId)
+      if (!session) { try { session = ctx.get('sessions')?.get?.(activity.mostRecentSessionId) } catch { /* noop */ } }
+    }
+    if (!session) session = liveSessions.at(-1) ?? ctx.sessions?.list?.().at(-1)
+    let pressure
+    let breakdown
+    try {
+      const snapshot = session && ctx.get('sessionProjections')?.getProjections?.(session, ['contextPressure', 'contextBreakdown'])
+      if (snapshot && !('error' in snapshot)) {
+        pressure = snapshot.values?.contextPressure
+        breakdown = snapshot.values?.contextBreakdown
+      }
+    } catch { /* provider 未上报前投影不可用 */ }
+    const meter = measureContextTokens(ctx.get('tokenMeter'), session)
+    const merged = { ...(meter && typeof meter === 'object' ? meter : {}), ...(pressure && typeof pressure === 'object' ? pressure : {}) }
+    const contextWindow = Number.isFinite(merged.contextWindow) && merged.contextWindow > 0 ? merged.contextWindow : 0
+    const route = readSessionRoute(session ?? {})
+    const state = resolveCompactionPolicy({
+      thresholdTokens: getLive().compactThresholdTokens,
+      thresholdPercent: getLive().compactThresholdPercent,
+      contextWindow,
+      reservedCompletionTokens: route.maxTokens ?? 0,
+      baseConfig: (() => { try { return compactionOverride.hostBaseConfig?.() } catch { return undefined } })(),
+      provider: route.provider,
+      model: route.model,
+    })
+    const out = {
+      sessionId: session?.id ?? null,
+      thresholdMode: state.mode,
+      thresholdTokens: state.thresholdTokens,
+      thresholdPercent: state.thresholdPercent,
+      headroomTokens: state.headroomTokens,
+      thresholdTruncated: state.thresholdTruncated,
+      offloadedImages: (() => {
+        if (!session || typeof session.snapshotEvents !== 'function') return 0
+        try {
+          return session.snapshotEvents().reduce((total, event) => {
+            if (event?.type !== 'image/offload' || !Array.isArray(event.data?.targets)) return total
+            return total + event.data.targets.reduce((sum, target) => sum + (Array.isArray(target?.imageIndexes) ? target.imageIndexes.length : 1), 0)
+          }, 0)
+        } catch { return 0 }
+      })(),
+    }
+    if (Number.isFinite(merged.pressureTokens)) out.pressureTokens = merged.pressureTokens
+    if (Number.isFinite(merged.projectedTokens)) out.projectedTokens = merged.projectedTokens
+    if (contextWindow > 0) out.contextWindow = contextWindow
+    if (contextWindow > 0 && Number.isFinite(state.effectiveThresholdTokens)) out.effectiveThresholdTokens = state.effectiveThresholdTokens
+    if (breakdown && typeof breakdown === 'object') {
+      out.contextBreakdown = {
+        systemTokens: Number.isFinite(breakdown.systemTokens) ? breakdown.systemTokens : 0,
+        toolsTokens: Number.isFinite(breakdown.toolsTokens) ? breakdown.toolsTokens : 0,
+        messageTokens: Number.isFinite(breakdown.messageTokens) ? breakdown.messageTokens : 0,
+      }
+    }
+    return out
+  }
+  return { precompact, buildCompactDocument, readSessionRoute, precompactTick, compactionOverride, activity, readContextUsage }
+}
