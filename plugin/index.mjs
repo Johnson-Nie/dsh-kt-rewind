@@ -424,7 +424,7 @@ export async function apply(ctx, config = {}) {
         contextWindow: readContextWindowTokens(ctx, session),
       })
       if (state.thresholdTruncated) {
-        signals.warnings.push(`kt-rewind: compactThresholdTokens ${state.thresholdTokens} 被 headroom 截断为 ${state.effectiveThresholdTokens}（contextWindow=${state.contextWindow}，headroom=${state.headroomTokens}）`)
+        signals.warnings.push(`kt-rewind: ${state.mode === 'percent' ? `compactThresholdPercent ${state.thresholdPercent}%（窗口 ${state.contextWindow} 的 ${Math.floor(state.contextWindow * state.thresholdPercent / 100)} token）` : `compactThresholdTokens ${state.thresholdTokens}`} 被 headroom 截断为 ${state.effectiveThresholdTokens} token（contextWindow=${state.contextWindow}，headroom=${state.headroomTokens}）`)
       }
       const lastWarn = pressureWarnedAt.get(String(session.id))
       const now = Date.now()
@@ -1332,7 +1332,7 @@ export async function apply(ctx, config = {}) {
     if (Number.isFinite(merged.pressureTokens)) out.pressureTokens = merged.pressureTokens
     if (Number.isFinite(merged.projectedTokens)) out.projectedTokens = merged.projectedTokens
     if (contextWindow > 0) out.contextWindow = contextWindow
-    if (state.mode === 'tokens' && state.effectiveThresholdTokens !== undefined) out.effectiveThresholdTokens = state.effectiveThresholdTokens
+    if ((state.mode === 'tokens' || state.thresholdTruncated === true) && state.effectiveThresholdTokens !== undefined) out.effectiveThresholdTokens = state.effectiveThresholdTokens
     if (breakdown && typeof breakdown === 'object') {
       out.contextBreakdown = {
         systemTokens: Number.isFinite(breakdown.systemTokens) ? breakdown.systemTokens : 0,
