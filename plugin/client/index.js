@@ -851,9 +851,9 @@
   function parseCompactThreshold(raw) {
     var text = typeof raw === 'string' ? raw.trim() : (raw === undefined || raw === null ? '' : String(raw))
     if (text === '' || text === '0') return { ok: true, percent: 0 }
-    if (!/^\d+$/.test(text)) return { ok: false, error: '请输入 0–99 的整数（0 或留空 = 跟随原生）' }
+    if (!/^\d+$/.test(text)) return { ok: false, error: '请输入 0–99 的整数（0 或留空 = 跟随原生/绝对阈值）' }
     var n = Number(text)
-    if (!Number.isInteger(n) || n < 0 || n > 99) return { ok: false, error: '请输入 0–99 的整数（0 或留空 = 跟随原生）' }
+    if (!Number.isInteger(n) || n < 0 || n > 99) return { ok: false, error: '请输入 0–99 的整数（0 或留空 = 跟随原生/绝对阈值）' }
     return { ok: true, percent: n }
   }
 
@@ -6338,7 +6338,21 @@
           var replaceOn = compactCfg.replaceNative === true
           var modeBusy = isPending('compact-mode')
           var percent = compactCfg.thresholdPercent || 0
+          var tokensConfigured = Number(compactCfg.thresholdTokens) > 0 && percent === 0
           var baseMeta = compactThresholdMeta(percent)
+          if (tokensConfigured && sliderPreview === null) {
+            var tokenThreshold = Number(compactCfg.thresholdTokens)
+            baseMeta = {
+              percent: 0,
+              isNative: false,
+              isTokens: true,
+              sliderValue: 80,
+              badge: '绝对阈值',
+              tone: baseMeta.tone,
+              headline: '绝对阈值 ' + tokenThreshold + ' token',
+              detail: '上下文用量达到 ' + tokenThreshold + ' token 时自动压缩；拖动滑块或点击百分比档位会切换为百分比阈值并清除绝对阈值。',
+            }
+          }
           var shownMeta = sliderPreview !== null ? compactThresholdMeta(sliderPreview) : baseMeta
           var pctFill = ((shownMeta.sliderValue - 20) / 75) * 100
           var chips = [
@@ -6421,7 +6435,7 @@
                   ['20%', '40%', '50%', '67%', '80%', '95%'].map(function (t, i) { return createElement('span', { key: i }, t) }))),
               createElement('div', { className: 'kt-r-chip-row', role: 'group', 'aria-label': '快捷触发档位' },
                 chips.map(function (chip) {
-                  var active = shownMeta.isNative ? chip.value === 0 : shownMeta.percent === chip.value
+                  var active = (tokensConfigured && sliderPreview === null) ? false : (shownMeta.isNative ? chip.value === 0 : shownMeta.percent === chip.value)
                   return createElement('button', {
                     key: chip.value,
                     type: 'button',
