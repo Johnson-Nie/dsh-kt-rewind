@@ -5,6 +5,9 @@
   var core = Object.freeze({
     PACKAGE: PACKAGE,
     PROJECTION_KEY: PROJECTION_KEY,
+    pickSquadSession: pickSquadSession,
+    buildSquadBoardViewModel: buildSquadBoardViewModel,
+    formatSquadRelativeTime: formatSquadRelativeTime,
     MARKER_KIND: MARKER_KIND,
     REWIND_INVOCATIONS: REWIND_INVOCATIONS,
     isRewindMarkerEvent: isRewindMarkerEvent,

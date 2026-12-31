@@ -29,12 +29,14 @@ export const CLIENT_SRC_FILES = Object.freeze([
   '04-compact-threshold-view.js',
   '05-tidy-view-helpers.js',
   '06-context-guard-model.js',
+  '06b-squad-board-model.js',
   '07-action-models.js',
   '08-internals-export.js',
   '09-browser-bootstrap.js',
   '10-styles-actions.js',
   '11-styles-tidy.js',
   '12-styles-handoff-feedback.js',
+  '12b-styles-squad.js',
   '13-node-views.js',
   '14-dialog-shells.js',
   '15-message-actions.js',
@@ -56,6 +58,7 @@ export const CLIENT_SRC_FILES = Object.freeze([
   '31-tidy-settings-tidy-tab.js',
   '32-tidy-settings-trash-tab.js',
   '33-tidy-settings-modals.js',
+  '33b-squad-board.js',
   '34-plugin-apply.js',
 ])
 

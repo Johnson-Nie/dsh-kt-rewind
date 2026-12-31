@@ -1665,6 +1665,288 @@
     return removed
   }
 
+      // ============================================================================
+      // client/src/06b-squad-board-model.js — 小队 Live board 只读视图模型（纯函数，无 DOM）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
+
+      var SQUAD_EMPTY_TITLE = '当前没有小队'
+      var SQUAD_EMPTY_DESC = '启用 squad 预设后，成员、任务和台账会显示在这里。'
+
+      function squadToneOf(status) {
+        if (status === 'running' || status === 'in_progress') return 'accent'
+        if (status === 'waiting') return 'warn'
+        if (status === 'done' || status === 'completed') return 'good'
+        if (status === 'pending') return 'neutral'
+        return 'neutral'
+      }
+
+      function squadMemberStatusLabel(status) {
+        if (status === 'running') return '进行中'
+        if (status === 'waiting') return '停在中途'
+        if (status === 'done') return '已完成'
+        return '待命'
+      }
+
+      function squadTaskStatusLabel(status) {
+        if (status === 'in_progress') return '进行中'
+        if (status === 'completed') return '已完成'
+        if (status === 'pending') return '待认领'
+        return '状态未知'
+      }
+
+      function squadPad2(value) {
+        return value < 10 ? '0' + value : String(value)
+      }
+
+      function squadDateTimeText(at) {
+        if (typeof at !== 'number' || !isFinite(at) || at <= 0) return '时间未记录'
+        var date = new Date(at)
+        if (isNaN(date.getTime())) return '时间未记录'
+        return date.getFullYear() + '-' + squadPad2(date.getMonth() + 1) + '-' + squadPad2(date.getDate()) + ' ' + squadPad2(date.getHours()) + ':' + squadPad2(date.getMinutes())
+      }
+
+      function formatSquadRelativeTime(at, now) {
+        if (typeof at !== 'number' || !isFinite(at) || at <= 0) return '暂无活动'
+        var current = typeof now === 'number' && isFinite(now) ? now : Date.now()
+        var diff = Math.max(0, current - at)
+        if (diff < 10000) return '刚刚'
+        if (diff < 60000) return Math.floor(diff / 1000) + ' 秒前'
+        if (diff < 3600000) return Math.floor(diff / 60000) + ' 分钟前'
+        if (diff < 86400000) return Math.floor(diff / 3600000) + ' 小时前'
+        if (diff < 2592000000) return Math.floor(diff / 86400000) + ' 天前'
+        return squadDateTimeText(at)
+      }
+
+      function squadShortId(id) {
+        var text = String(id === undefined || id === null ? '' : id)
+        return text.length > 14 ? text.slice(0, 12) + '…' : text
+      }
+
+      function squadText(value, max) {
+        var text = String(value === undefined || value === null ? '' : value).replace(/\s+/gu, ' ').trim()
+        return text.length > max ? text.slice(0, max) + '…' : text
+      }
+
+      function squadArray(value) {
+        return Array.isArray(value) ? value : []
+      }
+
+      function squadIsEmptySnapshot(snapshot) {
+        return !snapshot || typeof snapshot !== 'object' || snapshot.version !== 1 || !Array.isArray(snapshot.members) || !snapshot.board || typeof snapshot.board !== 'object' || !Array.isArray(snapshot.board.tasks) || !Array.isArray(snapshot.ledger)
+      }
+
+      /**
+       * 从 client sessions 列表状态中选出带 squad 投影的会话。
+       * 优先当前会话（preferredSessionId 命中且有 squad），否则取最近更新的一份快照。
+       * @param {any} listState - ctx.sessions.list.getSnapshot()。
+       * @param {string} [preferredSessionId]
+       * @returns {{ sessionId: string, title: string, updatedAt: number, snapshot: any } | null}
+       */
+      function pickSquadSession(listState, preferredSessionId) {
+        if (!listState || typeof listState !== 'object') return null
+        var byId = listState.byId && typeof listState.byId === 'object' ? listState.byId : {}
+        var projections = listState.projectionsBySession && typeof listState.projectionsBySession === 'object' ? listState.projectionsBySession : {}
+        var seen = {}
+        var ids = []
+        function pushId(id) {
+          var key = String(id)
+          if (key === '' || seen[key]) return
+          seen[key] = true
+          ids.push(key)
+        }
+        squadArray(listState.ids).forEach(pushId)
+        Object.keys(byId).forEach(pushId)
+        Object.keys(projections).forEach(pushId)
+        var candidates = []
+        ids.forEach(function (id) {
+          var projection = projections[id]
+          if (!projection) return
+          var values = projection.values && typeof projection.values === 'object' ? projection.values : projection
+          var rewind = values && values[PROJECTION_KEY]
+          var snapshot = rewind && rewind.squad
+          if (squadIsEmptySnapshot(snapshot)) return
+          var summary = byId[id] || {}
+          var title = summary.title || summary.displayTitle || snapshot.rootTitle || squadShortId(id)
+          var updatedAt = typeof summary.updatedAt === 'number' ? summary.updatedAt : (typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : 0)
+          candidates.push({
+            sessionId: id,
+            title: String(title),
+            updatedAt: updatedAt,
+            snapshot: snapshot,
+            preferred: preferredSessionId !== undefined && preferredSessionId !== null && String(preferredSessionId) === id,
+          })
+        })
+        if (candidates.length === 0) return null
+        var preferred = candidates.filter(function (item) { return item.preferred })[0]
+        var chosen = preferred
+        if (!chosen) {
+          candidates.sort(function (a, b) { return b.updatedAt - a.updatedAt })
+          chosen = candidates[0]
+        }
+        return { sessionId: chosen.sessionId, title: chosen.title, updatedAt: chosen.updatedAt, snapshot: chosen.snapshot }
+      }
+
+      function squadEmptyViewModel() {
+        return {
+          hasSquad: false,
+          emptyTitle: SQUAD_EMPTY_TITLE,
+          emptyDesc: SQUAD_EMPTY_DESC,
+          header: { sessionId: '', title: '', updatedLabel: '', readOnlyLabel: '只读' },
+          summary: { members: 0, tasks: 0, ledger: 0, green: 0, red: 0 },
+          board: { total: 0, pending: 0, inProgress: 0, completed: 0, ready: 0, blocked: 0 },
+          columns: { members: [], tasks: [], ledger: [] },
+        }
+      }
+
+      /**
+       * projection.squad → 三栏只读 view-model。
+       * @param {any} snapshot
+       * @param {{ now?: number, sessionTitle?: string }} [options]
+       */
+      function buildSquadBoardViewModel(snapshot, options) {
+        if (squadIsEmptySnapshot(snapshot)) return squadEmptyViewModel()
+        var opts = options || {}
+        var now = typeof opts.now === 'number' && isFinite(opts.now) ? opts.now : Date.now()
+        var rawMembers = squadArray(snapshot.members).filter(function (member) { return member && typeof member === 'object' })
+        var rawTasks = squadArray(snapshot.board.tasks).filter(function (task) { return task && typeof task === 'object' && typeof task.id === 'string' })
+        var rawLedger = squadArray(snapshot.ledger).filter(function (entry) { return entry && typeof entry === 'object' })
+        var memberNames = {}
+        rawMembers.forEach(function (member) {
+          if (typeof member.id === 'string' && member.id !== '') memberNames[member.id] = member.name || squadShortId(member.id)
+        })
+        var members = rawMembers.map(function (member) {
+          var id = String(member.id || '')
+          var name = squadText(member.name || squadShortId(id), 48) || '成员'
+          var role = member.role === 'lead' ? 'lead' : 'member'
+          var status = member.status || 'idle'
+          var taskId = typeof member.taskId === 'string' && member.taskId !== '' ? member.taskId : ''
+          var taskSubject = typeof member.taskSubject === 'string' ? member.taskSubject : ''
+          var hasTask = taskId !== ''
+          return {
+            id: id,
+            name: name,
+            role: role,
+            roleLabel: role === 'lead' ? '队长' : '成员',
+            presetLabel: squadText(member.preset || '未记录预设', 40),
+            modelLabel: squadText(member.model || '未记录模型', 64),
+            status: status,
+            statusLabel: squadMemberStatusLabel(status),
+            statusTone: squadToneOf(status),
+            taskId: taskId,
+            taskLabel: hasTask ? taskId + (taskSubject ? ' · ' + squadText(taskSubject, 64) : '') : '未认领任务',
+            activityLabel: formatSquadRelativeTime(member.recentAt, now),
+          }
+        })
+
+        function blockerLabelOf(task) {
+          var incomplete = squadArray(task.blockers).filter(function (blocker) { return blocker && blocker.status !== 'completed' })
+          if (incomplete.length === 0) return ''
+          return incomplete.map(function (blocker) {
+            var statusLabel = blocker.status ? squadTaskStatusLabel(blocker.status) : '无记录'
+            var subject = blocker.subject ? ' · ' + squadText(blocker.subject, 48) : ''
+            return String(blocker.id) + subject + '（' + statusLabel + '）'
+          }).join('、')
+        }
+
+        var tasks = rawTasks.map(function (task) {
+          var status = task.status === 'in_progress' || task.status === 'completed' ? task.status : 'pending'
+          var ownerId = typeof task.ownerId === 'string' && task.ownerId !== '' ? task.ownerId : ''
+          var ownerLabel = task.ownerName ? squadText(task.ownerName, 48) : (ownerId ? (memberNames[ownerId] || squadShortId(ownerId)) : '未认领')
+          var blockers = squadArray(task.blockers).map(function (blocker) {
+            return {
+              id: String(blocker.id || ''),
+              subject: squadText(blocker.subject || '', 80),
+              status: blocker.status || null,
+              statusLabel: blocker.status ? squadTaskStatusLabel(blocker.status) : '无记录',
+              done: blocker.status === 'completed',
+            }
+          })
+          var incomplete = blockers.filter(function (blocker) { return !blocker.done })
+          var blocked = status !== 'completed' && incomplete.length > 0
+          var ready = status === 'pending' && !blocked
+          var blockerText = blockers.length > 0 ? blockerLabelOf(task) : ''
+          var locationLabel
+          if (status === 'completed') locationLabel = '已完成，无阻塞'
+          else if (status === 'in_progress') locationLabel = '执行中：' + ownerLabel + (blocked ? '；仍等待 ' + blockerText : '')
+          else if (blocked) locationLabel = '卡在等待 ' + blockerText
+          else locationLabel = '可认领（无阻塞）'
+          var warnings = squadArray(task.writeScopeWarnings).map(function (warning) { return squadText(warning, 120) }).filter(Boolean)
+          return {
+            id: String(task.id),
+            subject: squadText(task.subject || task.id, 120),
+            description: squadText(task.description || '', 200),
+            status: status,
+            statusLabel: squadTaskStatusLabel(status),
+            statusTone: status === 'pending' && blocked ? 'warn' : squadToneOf(status),
+            ownerId: ownerId,
+            ownerLabel: ownerLabel,
+            ready: ready,
+            blocked: blocked,
+            blockedBy: squadArray(task.blockedBy).map(String),
+            blockers: blockers,
+            locationLabel: locationLabel,
+            warnings: warnings,
+            warningLabel: warnings.length > 0 ? '写范围提醒：' + warnings.join('；') : '',
+            writeScopes: squadArray(task.writeScopes).map(String),
+          }
+        })
+
+        var ledger = rawLedger.map(function (entry, index) {
+          var exitCode = typeof entry.exitCode === 'number' && isFinite(entry.exitCode) ? entry.exitCode : 1
+          var passed = exitCode === 0 && entry.passed !== false
+          var parsedTime = typeof entry.ts === 'string' && entry.ts !== '' ? Date.parse(entry.ts) : NaN
+          var timeLabel = isFinite(parsedTime) && parsedTime > 0 ? formatSquadRelativeTime(parsedTime, now) : (entry.ts ? squadText(entry.ts, 32) : '时间未记录')
+          var fingerprint = typeof entry.fingerprint === 'string' ? entry.fingerprint : ''
+          return {
+            id: String(entry.id || ('ledger-' + (index + 1))),
+            passed: passed,
+            verdictLabel: passed ? '通过' : '失败',
+            verdictTone: passed ? 'good' : 'danger',
+            exitLabel: 'exit ' + exitCode,
+            command: squadText(entry.command || '(未记录命令)', 140),
+            taskId: typeof entry.task === 'string' ? entry.task : '',
+            taskLabel: entry.task ? squadText(entry.task, 40) : '未关联任务',
+            actorLabel: entry.actor ? squadText(entry.actor, 48) : '未记录执行者',
+            timeLabel: timeLabel,
+            cwdLabel: squadText(entry.cwd || '未记录工作目录', 96),
+            fingerprintShort: fingerprint ? fingerprint.slice(0, 12) : '无指纹',
+            fingerprintFull: fingerprint,
+            scopeLabel: squadArray(entry.scope).length > 0 ? squadArray(entry.scope).map(String).join(', ') : '全工作区',
+          }
+        })
+
+        var greenCount = ledger.filter(function (entry) { return entry.passed }).length
+        var redCount = ledger.length - greenCount
+        var board = snapshot.board || {}
+        var updatedAt = typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : 0
+        return {
+          hasSquad: true,
+          emptyTitle: '',
+          emptyDesc: '',
+          header: {
+            sessionId: String(snapshot.rootSessionId || ''),
+            title: squadText(opts.sessionTitle || snapshot.rootTitle || squadShortId(snapshot.rootSessionId || ''), 60) || '小队',
+            updatedLabel: updatedAt > 0 ? '更新于 ' + formatSquadRelativeTime(updatedAt, now) : '',
+            readOnlyLabel: '只读',
+          },
+          summary: { members: members.length, tasks: tasks.length, ledger: ledger.length, green: greenCount, red: redCount },
+          board: {
+            total: typeof board.total === 'number' ? board.total : tasks.length,
+            pending: typeof board.pending === 'number' ? board.pending : 0,
+            inProgress: typeof board.inProgress === 'number' ? board.inProgress : 0,
+            completed: typeof board.completed === 'number' ? board.completed : 0,
+            ready: typeof board.ready === 'number' ? board.ready : 0,
+            blocked: typeof board.blocked === 'number' ? board.blocked : 0,
+          },
+          columns: {
+            members: members,
+            tasks: tasks,
+            ledger: ledger,
+          },
+        }
+      }
+
   // ============================================================================
   // client/src/07-action-models.js — 交接图片校验、工具状态与批量结果的纯逻辑
   // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
@@ -1844,6 +2126,9 @@
   var core = Object.freeze({
     PACKAGE: PACKAGE,
     PROJECTION_KEY: PROJECTION_KEY,
+    pickSquadSession: pickSquadSession,
+    buildSquadBoardViewModel: buildSquadBoardViewModel,
+    formatSquadRelativeTime: formatSquadRelativeTime,
     MARKER_KIND: MARKER_KIND,
     REWIND_INVOCATIONS: REWIND_INVOCATIONS,
     isRewindMarkerEvent: isRewindMarkerEvent,
@@ -2465,7 +2750,7 @@
         if (existing) existing.remove()
         var style = document.createElement('style')
         style.setAttribute('data-kt-rewind-style', '')
-        style.textContent = STYLES + '\n' + HANDOFF_STYLES
+        style.textContent = STYLES + '\n' + HANDOFF_STYLES + '\n' + SQUAD_STYLES.join('\n')
         document.head.appendChild(style)
         return function () { if (style.parentNode) style.parentNode.removeChild(style) }
       }
@@ -2529,6 +2814,37 @@
         }
         tryOnce()
       }
+
+      // ============================================================================
+      // client/src/12b-styles-squad.js — 小队 Live board 三栏只读面板样式
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
+      var SQUAD_STYLES = [
+        '.kt-r-squad { display: flex; flex-direction: column; gap: 12px; min-width: 0; }',
+        '.kt-r-squad-head { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }',
+        '.kt-r-squad-title { font-size: 13.5px; font-weight: 600; line-height: 20px; color: var(--kt-r-text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 100%; }',
+        '.kt-r-squad-updated { font-size: 11.5px; color: var(--kt-r-text-muted); margin-left: auto; white-space: nowrap; }',
+        '.kt-r-squad-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; align-items: start; min-width: 0; }',
+        '.kt-r-squad-col { gap: 8px; padding: 12px; min-width: 0; }',
+        '.kt-r-squad-count { font-size: 11px; line-height: 18px; color: var(--kt-r-text-muted); background: var(--kt-r-bg-well); border-radius: 999px; padding: 1px 7px; font-variant-numeric: tabular-nums; flex: none; }',
+        '.kt-r-squad-summary { font-size: 11px; line-height: 16px; color: var(--kt-r-text-muted); }',
+        '.kt-r-squad-list { display: flex; flex-direction: column; gap: 8px; max-height: 420px; overflow-y: auto; overscroll-behavior: contain; min-width: 0; }',
+        '.kt-r-squad-row { display: flex; flex-direction: column; gap: 3px; padding: 8px 9px; border-radius: 10px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); min-width: 0; }',
+        '.kt-r-squad-rowtop { display: flex; align-items: center; gap: 5px; min-width: 0; flex-wrap: wrap; }',
+        '.kt-r-squad-name { font-size: 12.5px; font-weight: 600; color: var(--kt-r-text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 100%; }',
+        '.kt-r-squad-id { font-size: 11px; font-weight: 600; color: var(--kt-r-text-muted); font-variant-numeric: tabular-nums; }',
+        '.kt-r-squad-subject { font-size: 12px; line-height: 17px; color: var(--kt-r-text); overflow-wrap: anywhere; }',
+        '.kt-r-squad-location { font-size: 11.5px; line-height: 16px; color: var(--kt-r-text-muted); overflow-wrap: anywhere; }',
+        '.kt-r-squad-location.is-blocked { color: var(--kt-r-warn); }',
+        '.kt-r-squad-location.is-ready { color: var(--kt-r-success); }',
+        '.kt-r-squad-warning { font-size: 11px; line-height: 16px; color: var(--kt-r-warn); overflow-wrap: anywhere; }',
+        '.kt-r-squad-meta, .kt-r-squad-task, .kt-r-squad-activity { font-size: 11px; line-height: 16px; color: var(--kt-r-text-muted); overflow-wrap: anywhere; }',
+        '.kt-r-squad-task { color: var(--kt-r-text); }',
+        '.kt-r-squad-command { display: block; font-size: 11px; line-height: 16px; color: var(--kt-r-text); font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); background: var(--kt-r-bg-card); border-radius: 6px; padding: 4px 6px; overflow-wrap: anywhere; white-space: pre-wrap; }',
+        '.kt-r-squad-exit { font-size: 11px; line-height: 16px; color: var(--kt-r-text-muted); font-variant-numeric: tabular-nums; }',
+        '.kt-r-squad-none { font-size: 11.5px; line-height: 17px; color: var(--kt-r-text-muted); padding: 8px 2px; }',
+        '@media (max-width: 600px) { .kt-r-squad-grid { grid-template-columns: minmax(0, 1fr); } .kt-r-squad-list { max-height: none; } }',
+      ]
 
       // ============================================================================
       // client/src/13-node-views.js — 对话节点渲染器：已回退分隔条、压缩交接文档、可见性宿主
@@ -5058,6 +5374,7 @@
         trash: ['M4 7 H20', 'M9 7 V4.5 H15 V7', 'M6.5 7 L7.5 20 H16.5 L17.5 7', 'M10 11 V16', 'M14 11 V16'],
         archive: ['M3.5 4.5 H20.5 V8.5 H3.5 Z', 'M5 8.5 V19.5 H19 V8.5', 'M10 12 H14'],
         shield: ['M12 3 L20 6 V11.5 C20 16.5 16.5 19.8 12 21 C7.5 19.8 4 16.5 4 11.5 V6 Z', 'M9 12 L11.2 14.2 L15.2 10'],
+        users: ['M9 11 A3.5 3.5 0 1 1 9 4 A3.5 3.5 0 1 1 9 11 Z', 'M2.5 20 C2.5 16.4 5.2 14.2 9 14.2 C12.8 14.2 15.5 16.4 15.5 20', 'M16 5.2 A3.2 3.2 0 0 1 16 11.4', 'M17.5 14.5 C19.8 15 21.5 16.8 21.5 20'],
         clock: ['M12 21 A9 9 0 1 1 12 3 A9 9 0 1 1 12 21 Z', 'M12 7 V12 L15.2 14'],
         check: ['M5 12.5 L9.5 17 L19 7.5'],
         checkCircle: ['M12 21 A9 9 0 1 1 12 3 A9 9 0 1 1 12 21 Z', 'M8.2 12.3 L10.8 14.8 L15.8 9.6'],
@@ -5901,6 +6218,7 @@
           { id: 'tidy', label: '会话整理', icon: 'sliders' },
           { id: 'trash', label: '回收站', icon: 'trash' },
           { id: 'context', label: '上下文守护', icon: 'shield' },
+          { id: 'squad', label: '小队', icon: 'users' },
         ]
         var tabPair = useState('compact')
         var tab = tabPair[0]
@@ -7635,6 +7953,7 @@
               if (keyName === 'tidy') return renderTidyTab()
               if (keyName === 'trash') return renderTrashTab()
               if (keyName === 'context') return renderContextTab()
+              if (keyName === 'squad') return createElement(SquadBoardPanel)
               return renderCompactTab()
             },
           }),
@@ -7669,6 +7988,126 @@
       }
 
       // ============================================================================
+      // client/src/33b-squad-board.js — 设置页「小队」只读三栏面板（成员 / 任务 / 台账证据）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // 只读：不提供 steering / 认领 / 重试 / 编辑，仅订阅 sessions 列表里的 squad 投影。
+      // ============================================================================
+
+      function useSquadBoardListState() {
+        var list = runtime._sessions && runtime._sessions.list ? runtime._sessions.list : null
+        var subscribe = useMemo(function () {
+          return function (callback) {
+            return list && typeof list.subscribe === 'function' ? list.subscribe(callback) : function () {}
+          }
+        }, [list])
+        var getSnapshot = useMemo(function () {
+          return function () {
+            return list && typeof list.getSnapshot === 'function' ? list.getSnapshot() : null
+          }
+        }, [list])
+        return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+      }
+
+      function squadBadgeNode(key, label, tone) {
+        return createElement('span', { key: key, className: 'kt-r-badge kt-r-badge-' + tone }, label)
+      }
+
+      function renderSquadMembersColumn(vm) {
+        var rows = vm.columns.members.map(function (member) {
+          return createElement('div', { key: 'squad-member-' + member.id, className: 'kt-r-squad-row', 'data-squad-member': member.id },
+            createElement('div', { className: 'kt-r-squad-rowtop' },
+              createElement('span', { className: 'kt-r-squad-name', title: member.id }, member.name),
+              createElement('span', { className: 'kt-r-badge kt-r-badge-' + (member.role === 'lead' ? 'cyan' : 'neutral') }, member.roleLabel),
+              createElement('span', { className: 'kt-r-badge kt-r-badge-' + member.statusTone }, member.statusLabel)),
+            createElement('div', { className: 'kt-r-squad-meta' }, member.presetLabel + ' · ' + member.modelLabel),
+            createElement('div', { className: 'kt-r-squad-task' }, (member.taskId ? '认领：' : '') + member.taskLabel),
+            createElement('div', { className: 'kt-r-squad-activity' }, '最近活动 ' + member.activityLabel))
+        })
+        return createElement('section', { key: 'squad-col-members', className: 'kt-r-card kt-r-squad-col', 'aria-label': '成员' },
+          createElement('div', { className: 'kt-r-card-head' },
+            createElement('div', { className: 'kt-r-card-title' }, '成员'),
+            createElement('span', { className: 'kt-r-squad-count' }, String(vm.summary.members))),
+          rows.length > 0
+            ? createElement('div', { className: 'kt-r-squad-list' }, rows)
+            : createElement('div', { className: 'kt-r-squad-none' }, '暂无成员'))
+      }
+
+      function renderSquadTasksColumn(vm) {
+        var rows = vm.columns.tasks.map(function (task) {
+          return createElement('div', { key: 'squad-task-' + task.id, className: 'kt-r-squad-row', 'data-squad-task': task.id, 'data-squad-task-status': task.status },
+            createElement('div', { className: 'kt-r-squad-rowtop' },
+              createElement('span', { className: 'kt-r-squad-id' }, task.id),
+              createElement('span', { className: 'kt-r-badge kt-r-badge-' + task.statusTone }, task.statusLabel)),
+            createElement('div', { className: 'kt-r-squad-subject', title: task.description || undefined }, task.subject),
+            createElement('div', {
+              className: 'kt-r-squad-location' + (task.blocked ? ' is-blocked' : (task.ready ? ' is-ready' : '')),
+            }, task.locationLabel),
+            task.warningLabel
+              ? createElement('div', { className: 'kt-r-squad-warning' }, task.warningLabel)
+              : null)
+        })
+        var summary = '共 ' + vm.board.total + ' · 可认领 ' + vm.board.ready + ' · 受阻 ' + vm.board.blocked
+        var split = '待认领 ' + vm.board.pending + ' · 进行中 ' + vm.board.inProgress + ' · 已完成 ' + vm.board.completed
+        return createElement('section', { key: 'squad-col-tasks', className: 'kt-r-card kt-r-squad-col', 'aria-label': '任务' },
+          createElement('div', { className: 'kt-r-card-head' },
+            createElement('div', { className: 'kt-r-card-title' }, '任务'),
+            createElement('span', { className: 'kt-r-squad-count' }, String(vm.summary.tasks))),
+          createElement('div', { className: 'kt-r-squad-summary' }, summary),
+          createElement('div', { className: 'kt-r-squad-summary' }, split),
+          rows.length > 0
+            ? createElement('div', { className: 'kt-r-squad-list' }, rows)
+            : createElement('div', { className: 'kt-r-squad-none' }, '任务板还是空的'))
+      }
+
+      function renderSquadLedgerColumn(vm) {
+        var rows = vm.columns.ledger.map(function (entry) {
+          return createElement('div', { key: 'squad-ledger-' + entry.id, className: 'kt-r-squad-row', 'data-squad-ledger': entry.id, 'data-squad-ledger-passed': entry.passed ? 'true' : 'false' },
+            createElement('div', { className: 'kt-r-squad-rowtop' },
+              squadBadgeNode('verdict', entry.verdictLabel, entry.verdictTone),
+              createElement('span', { className: 'kt-r-squad-exit' }, entry.exitLabel)),
+            createElement('code', { className: 'kt-r-squad-command', title: entry.command }, entry.command),
+            createElement('div', { className: 'kt-r-squad-meta' }, entry.taskLabel + ' · ' + entry.actorLabel),
+            createElement('div', { className: 'kt-r-squad-meta' }, entry.timeLabel + ' · ' + entry.cwdLabel),
+            createElement('div', { className: 'kt-r-squad-meta', title: (entry.fingerprintFull || '无指纹') + ' · 范围 ' + entry.scopeLabel }, '指纹 ' + entry.fingerprintShort))
+        })
+        var summary = '通过 ' + vm.summary.green + ' · 失败 ' + vm.summary.red
+        return createElement('section', { key: 'squad-col-ledger', className: 'kt-r-card kt-r-squad-col', 'aria-label': '台账证据' },
+          createElement('div', { className: 'kt-r-card-head' },
+            createElement('div', { className: 'kt-r-card-title' }, '台账证据'),
+            createElement('span', { className: 'kt-r-squad-count' }, String(vm.summary.ledger))),
+          createElement('div', { className: 'kt-r-squad-summary' }, summary),
+          rows.length > 0
+            ? createElement('div', { className: 'kt-r-squad-list' }, rows)
+            : createElement('div', { className: 'kt-r-squad-none' }, '暂无验证记录'))
+      }
+
+      function SquadBoardPanel() {
+        var listState = useSquadBoardListState()
+        var picked = pickSquadSession(listState, runtime._activeSessionId)
+        var vm = buildSquadBoardViewModel(picked ? picked.snapshot : null, {
+          now: Date.now(),
+          sessionTitle: picked ? picked.title : '',
+        })
+        if (!vm.hasSquad) {
+          return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-empty': 'true' },
+            createElement('div', { className: 'kt-r-empty' },
+              createElement('div', { className: 'kt-r-empty-title' }, vm.emptyTitle),
+              createElement('div', { className: 'kt-r-empty-desc' }, vm.emptyDesc)))
+        }
+        return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-session': vm.header.sessionId },
+          createElement('div', { className: 'kt-r-squad-head' },
+            createElement('div', { className: 'kt-r-squad-title', title: vm.header.sessionId }, vm.header.title),
+            createElement('span', { className: 'kt-r-badge kt-r-badge-neutral' }, vm.header.readOnlyLabel),
+            vm.header.updatedLabel
+              ? createElement('span', { className: 'kt-r-squad-updated' }, vm.header.updatedLabel)
+              : null),
+          createElement('div', { className: 'kt-r-squad-grid' },
+            renderSquadMembersColumn(vm),
+            renderSquadTasksColumn(vm),
+            renderSquadLedgerColumn(vm)))
+      }
+
+      // ============================================================================
       // client/src/34-plugin-apply.js — 插件本体：Cordis apply、插槽注册与导出
       // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
       // ============================================================================
@@ -7691,6 +8130,8 @@
           return false
         }
         runtime._openSession = openSessionById
+        runtime._sessions = ctx.sessions || null
+        runtime._activeSessionId = runtime._activeSessionId || ''
 
         runtime._startSessionWithDraft = function (prompt) {
           try {
@@ -7746,7 +8187,7 @@
             name: 'conversation.composer.dock',
             id: 'kt-tool-status',
             order: 5,
-            inject: function (sessionId) { return { sessionId: sessionId ? String(sessionId) : '' } },
+            inject: function (sessionId) { var sid = sessionId ? String(sessionId) : ''; if (sid) runtime._activeSessionId = sid; return { sessionId: sid } },
           }, ToolStatusPill)
         })
 

@@ -7,7 +7,8 @@
 // markerSeq 为标记事件自身 seq。
 
 import { z } from 'zod'
-import { COMPACT_STATS_RECORD_TYPE, HANDOFF_RECORD_TYPE, HIDE_RANGE_RECORD_TYPE, PROJECTION_KEY } from './constants.mjs'
+import { COMPACT_STATS_RECORD_TYPE, HANDOFF_RECORD_TYPE, HIDE_RANGE_RECORD_TYPE, PROJECTION_KEY, SQUAD_RECORD_TYPE } from './constants.mjs'
+import { squadSnapshotSchema } from './squad-board.mjs'
 import { isCompactMarkerEvent, isRewindMarkerEvent } from './truncation-plan.mjs'
 import { normalizeCompactionStats } from './compaction-stats.mjs'
 
@@ -44,9 +45,10 @@ export const ktRewindProjectionSchema = z.object({
   version: z.literal(1),
   hidden: z.array(hiddenRangeSchema),
   handoff: handoffProjectionSchema.optional(),
+  squad: squadSnapshotSchema.optional(),
 })
 
-/** @typedef {{version: 1, hidden: Array<{startSeq: number, endSeq: number, markerSeq: number}>, handoff?: {to: string, title: string, seq: number, time: number, open: boolean}}} KtRewindProjectionState */
+/** @typedef {{version: 1, hidden: Array<{startSeq: number, endSeq: number, markerSeq: number}>, handoff?: {to: string, title: string, seq: number, time: number, open: boolean}, squad?: any}} KtRewindProjectionState */
 
 /**
  * 把一条 hidden 区间并入列表：同一 markerSeq 的标记区间与 hide-range 记录合并，
@@ -126,6 +128,11 @@ export function applyKtRewindProjection(state, event) {
         open: data.open !== false,
       },
     }
+  }
+  if (event?.ignorable === true && event.type === SQUAD_RECORD_TYPE) {
+    const parsed = squadSnapshotSchema.safeParse(event.data)
+    if (!parsed.success) return state
+    return { ...state, version: 1, squad: parsed.data }
   }
   if (!isRewindMarkerEvent(event) && !isCompactMarkerEvent(event)) return state
   const op = /** @type {{op: 'replace', startSeq: number, endSeq: number}} */ (/** @type {unknown} */ (event.surfaceOp))

@@ -212,6 +212,7 @@
               if (keyName === 'tidy') return renderTidyTab()
               if (keyName === 'trash') return renderTrashTab()
               if (keyName === 'context') return renderContextTab()
+              if (keyName === 'squad') return createElement(SquadBoardPanel)
               return renderCompactTab()
             },
           }),

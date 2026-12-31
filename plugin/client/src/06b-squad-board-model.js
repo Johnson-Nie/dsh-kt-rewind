@@ -1,0 +1,281 @@
+      // ============================================================================
+      // client/src/06b-squad-board-model.js — 小队 Live board 只读视图模型（纯函数，无 DOM）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
+
+      var SQUAD_EMPTY_TITLE = '当前没有小队'
+      var SQUAD_EMPTY_DESC = '启用 squad 预设后，成员、任务和台账会显示在这里。'
+
+      function squadToneOf(status) {
+        if (status === 'running' || status === 'in_progress') return 'accent'
+        if (status === 'waiting') return 'warn'
+        if (status === 'done' || status === 'completed') return 'good'
+        if (status === 'pending') return 'neutral'
+        return 'neutral'
+      }
+
+      function squadMemberStatusLabel(status) {
+        if (status === 'running') return '进行中'
+        if (status === 'waiting') return '停在中途'
+        if (status === 'done') return '已完成'
+        return '待命'
+      }
+
+      function squadTaskStatusLabel(status) {
+        if (status === 'in_progress') return '进行中'
+        if (status === 'completed') return '已完成'
+        if (status === 'pending') return '待认领'
+        return '状态未知'
+      }
+
+      function squadPad2(value) {
+        return value < 10 ? '0' + value : String(value)
+      }
+
+      function squadDateTimeText(at) {
+        if (typeof at !== 'number' || !isFinite(at) || at <= 0) return '时间未记录'
+        var date = new Date(at)
+        if (isNaN(date.getTime())) return '时间未记录'
+        return date.getFullYear() + '-' + squadPad2(date.getMonth() + 1) + '-' + squadPad2(date.getDate()) + ' ' + squadPad2(date.getHours()) + ':' + squadPad2(date.getMinutes())
+      }
+
+      function formatSquadRelativeTime(at, now) {
+        if (typeof at !== 'number' || !isFinite(at) || at <= 0) return '暂无活动'
+        var current = typeof now === 'number' && isFinite(now) ? now : Date.now()
+        var diff = Math.max(0, current - at)
+        if (diff < 10000) return '刚刚'
+        if (diff < 60000) return Math.floor(diff / 1000) + ' 秒前'
+        if (diff < 3600000) return Math.floor(diff / 60000) + ' 分钟前'
+        if (diff < 86400000) return Math.floor(diff / 3600000) + ' 小时前'
+        if (diff < 2592000000) return Math.floor(diff / 86400000) + ' 天前'
+        return squadDateTimeText(at)
+      }
+
+      function squadShortId(id) {
+        var text = String(id === undefined || id === null ? '' : id)
+        return text.length > 14 ? text.slice(0, 12) + '…' : text
+      }
+
+      function squadText(value, max) {
+        var text = String(value === undefined || value === null ? '' : value).replace(/\s+/gu, ' ').trim()
+        return text.length > max ? text.slice(0, max) + '…' : text
+      }
+
+      function squadArray(value) {
+        return Array.isArray(value) ? value : []
+      }
+
+      function squadIsEmptySnapshot(snapshot) {
+        return !snapshot || typeof snapshot !== 'object' || snapshot.version !== 1 || !Array.isArray(snapshot.members) || !snapshot.board || typeof snapshot.board !== 'object' || !Array.isArray(snapshot.board.tasks) || !Array.isArray(snapshot.ledger)
+      }
+
+      /**
+       * 从 client sessions 列表状态中选出带 squad 投影的会话。
+       * 优先当前会话（preferredSessionId 命中且有 squad），否则取最近更新的一份快照。
+       * @param {any} listState - ctx.sessions.list.getSnapshot()。
+       * @param {string} [preferredSessionId]
+       * @returns {{ sessionId: string, title: string, updatedAt: number, snapshot: any } | null}
+       */
+      function pickSquadSession(listState, preferredSessionId) {
+        if (!listState || typeof listState !== 'object') return null
+        var byId = listState.byId && typeof listState.byId === 'object' ? listState.byId : {}
+        var projections = listState.projectionsBySession && typeof listState.projectionsBySession === 'object' ? listState.projectionsBySession : {}
+        var seen = {}
+        var ids = []
+        function pushId(id) {
+          var key = String(id)
+          if (key === '' || seen[key]) return
+          seen[key] = true
+          ids.push(key)
+        }
+        squadArray(listState.ids).forEach(pushId)
+        Object.keys(byId).forEach(pushId)
+        Object.keys(projections).forEach(pushId)
+        var candidates = []
+        ids.forEach(function (id) {
+          var projection = projections[id]
+          if (!projection) return
+          var values = projection.values && typeof projection.values === 'object' ? projection.values : projection
+          var rewind = values && values[PROJECTION_KEY]
+          var snapshot = rewind && rewind.squad
+          if (squadIsEmptySnapshot(snapshot)) return
+          var summary = byId[id] || {}
+          var title = summary.title || summary.displayTitle || snapshot.rootTitle || squadShortId(id)
+          var updatedAt = typeof summary.updatedAt === 'number' ? summary.updatedAt : (typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : 0)
+          candidates.push({
+            sessionId: id,
+            title: String(title),
+            updatedAt: updatedAt,
+            snapshot: snapshot,
+            preferred: preferredSessionId !== undefined && preferredSessionId !== null && String(preferredSessionId) === id,
+          })
+        })
+        if (candidates.length === 0) return null
+        var preferred = candidates.filter(function (item) { return item.preferred })[0]
+        var chosen = preferred
+        if (!chosen) {
+          candidates.sort(function (a, b) { return b.updatedAt - a.updatedAt })
+          chosen = candidates[0]
+        }
+        return { sessionId: chosen.sessionId, title: chosen.title, updatedAt: chosen.updatedAt, snapshot: chosen.snapshot }
+      }
+
+      function squadEmptyViewModel() {
+        return {
+          hasSquad: false,
+          emptyTitle: SQUAD_EMPTY_TITLE,
+          emptyDesc: SQUAD_EMPTY_DESC,
+          header: { sessionId: '', title: '', updatedLabel: '', readOnlyLabel: '只读' },
+          summary: { members: 0, tasks: 0, ledger: 0, green: 0, red: 0 },
+          board: { total: 0, pending: 0, inProgress: 0, completed: 0, ready: 0, blocked: 0 },
+          columns: { members: [], tasks: [], ledger: [] },
+        }
+      }
+
+      /**
+       * projection.squad → 三栏只读 view-model。
+       * @param {any} snapshot
+       * @param {{ now?: number, sessionTitle?: string }} [options]
+       */
+      function buildSquadBoardViewModel(snapshot, options) {
+        if (squadIsEmptySnapshot(snapshot)) return squadEmptyViewModel()
+        var opts = options || {}
+        var now = typeof opts.now === 'number' && isFinite(opts.now) ? opts.now : Date.now()
+        var rawMembers = squadArray(snapshot.members).filter(function (member) { return member && typeof member === 'object' })
+        var rawTasks = squadArray(snapshot.board.tasks).filter(function (task) { return task && typeof task === 'object' && typeof task.id === 'string' })
+        var rawLedger = squadArray(snapshot.ledger).filter(function (entry) { return entry && typeof entry === 'object' })
+        var memberNames = {}
+        rawMembers.forEach(function (member) {
+          if (typeof member.id === 'string' && member.id !== '') memberNames[member.id] = member.name || squadShortId(member.id)
+        })
+        var members = rawMembers.map(function (member) {
+          var id = String(member.id || '')
+          var name = squadText(member.name || squadShortId(id), 48) || '成员'
+          var role = member.role === 'lead' ? 'lead' : 'member'
+          var status = member.status || 'idle'
+          var taskId = typeof member.taskId === 'string' && member.taskId !== '' ? member.taskId : ''
+          var taskSubject = typeof member.taskSubject === 'string' ? member.taskSubject : ''
+          var hasTask = taskId !== ''
+          return {
+            id: id,
+            name: name,
+            role: role,
+            roleLabel: role === 'lead' ? '队长' : '成员',
+            presetLabel: squadText(member.preset || '未记录预设', 40),
+            modelLabel: squadText(member.model || '未记录模型', 64),
+            status: status,
+            statusLabel: squadMemberStatusLabel(status),
+            statusTone: squadToneOf(status),
+            taskId: taskId,
+            taskLabel: hasTask ? taskId + (taskSubject ? ' · ' + squadText(taskSubject, 64) : '') : '未认领任务',
+            activityLabel: formatSquadRelativeTime(member.recentAt, now),
+          }
+        })
+
+        function blockerLabelOf(task) {
+          var incomplete = squadArray(task.blockers).filter(function (blocker) { return blocker && blocker.status !== 'completed' })
+          if (incomplete.length === 0) return ''
+          return incomplete.map(function (blocker) {
+            var statusLabel = blocker.status ? squadTaskStatusLabel(blocker.status) : '无记录'
+            var subject = blocker.subject ? ' · ' + squadText(blocker.subject, 48) : ''
+            return String(blocker.id) + subject + '（' + statusLabel + '）'
+          }).join('、')
+        }
+
+        var tasks = rawTasks.map(function (task) {
+          var status = task.status === 'in_progress' || task.status === 'completed' ? task.status : 'pending'
+          var ownerId = typeof task.ownerId === 'string' && task.ownerId !== '' ? task.ownerId : ''
+          var ownerLabel = task.ownerName ? squadText(task.ownerName, 48) : (ownerId ? (memberNames[ownerId] || squadShortId(ownerId)) : '未认领')
+          var blockers = squadArray(task.blockers).map(function (blocker) {
+            return {
+              id: String(blocker.id || ''),
+              subject: squadText(blocker.subject || '', 80),
+              status: blocker.status || null,
+              statusLabel: blocker.status ? squadTaskStatusLabel(blocker.status) : '无记录',
+              done: blocker.status === 'completed',
+            }
+          })
+          var incomplete = blockers.filter(function (blocker) { return !blocker.done })
+          var blocked = status !== 'completed' && incomplete.length > 0
+          var ready = status === 'pending' && !blocked
+          var blockerText = blockers.length > 0 ? blockerLabelOf(task) : ''
+          var locationLabel
+          if (status === 'completed') locationLabel = '已完成，无阻塞'
+          else if (status === 'in_progress') locationLabel = '执行中：' + ownerLabel + (blocked ? '；仍等待 ' + blockerText : '')
+          else if (blocked) locationLabel = '卡在等待 ' + blockerText
+          else locationLabel = '可认领（无阻塞）'
+          var warnings = squadArray(task.writeScopeWarnings).map(function (warning) { return squadText(warning, 120) }).filter(Boolean)
+          return {
+            id: String(task.id),
+            subject: squadText(task.subject || task.id, 120),
+            description: squadText(task.description || '', 200),
+            status: status,
+            statusLabel: squadTaskStatusLabel(status),
+            statusTone: status === 'pending' && blocked ? 'warn' : squadToneOf(status),
+            ownerId: ownerId,
+            ownerLabel: ownerLabel,
+            ready: ready,
+            blocked: blocked,
+            blockedBy: squadArray(task.blockedBy).map(String),
+            blockers: blockers,
+            locationLabel: locationLabel,
+            warnings: warnings,
+            warningLabel: warnings.length > 0 ? '写范围提醒：' + warnings.join('；') : '',
+            writeScopes: squadArray(task.writeScopes).map(String),
+          }
+        })
+
+        var ledger = rawLedger.map(function (entry, index) {
+          var exitCode = typeof entry.exitCode === 'number' && isFinite(entry.exitCode) ? entry.exitCode : 1
+          var passed = exitCode === 0 && entry.passed !== false
+          var parsedTime = typeof entry.ts === 'string' && entry.ts !== '' ? Date.parse(entry.ts) : NaN
+          var timeLabel = isFinite(parsedTime) && parsedTime > 0 ? formatSquadRelativeTime(parsedTime, now) : (entry.ts ? squadText(entry.ts, 32) : '时间未记录')
+          var fingerprint = typeof entry.fingerprint === 'string' ? entry.fingerprint : ''
+          return {
+            id: String(entry.id || ('ledger-' + (index + 1))),
+            passed: passed,
+            verdictLabel: passed ? '通过' : '失败',
+            verdictTone: passed ? 'good' : 'danger',
+            exitLabel: 'exit ' + exitCode,
+            command: squadText(entry.command || '(未记录命令)', 140),
+            taskId: typeof entry.task === 'string' ? entry.task : '',
+            taskLabel: entry.task ? squadText(entry.task, 40) : '未关联任务',
+            actorLabel: entry.actor ? squadText(entry.actor, 48) : '未记录执行者',
+            timeLabel: timeLabel,
+            cwdLabel: squadText(entry.cwd || '未记录工作目录', 96),
+            fingerprintShort: fingerprint ? fingerprint.slice(0, 12) : '无指纹',
+            fingerprintFull: fingerprint,
+            scopeLabel: squadArray(entry.scope).length > 0 ? squadArray(entry.scope).map(String).join(', ') : '全工作区',
+          }
+        })
+
+        var greenCount = ledger.filter(function (entry) { return entry.passed }).length
+        var redCount = ledger.length - greenCount
+        var board = snapshot.board || {}
+        var updatedAt = typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : 0
+        return {
+          hasSquad: true,
+          emptyTitle: '',
+          emptyDesc: '',
+          header: {
+            sessionId: String(snapshot.rootSessionId || ''),
+            title: squadText(opts.sessionTitle || snapshot.rootTitle || squadShortId(snapshot.rootSessionId || ''), 60) || '小队',
+            updatedLabel: updatedAt > 0 ? '更新于 ' + formatSquadRelativeTime(updatedAt, now) : '',
+            readOnlyLabel: '只读',
+          },
+          summary: { members: members.length, tasks: tasks.length, ledger: ledger.length, green: greenCount, red: redCount },
+          board: {
+            total: typeof board.total === 'number' ? board.total : tasks.length,
+            pending: typeof board.pending === 'number' ? board.pending : 0,
+            inProgress: typeof board.inProgress === 'number' ? board.inProgress : 0,
+            completed: typeof board.completed === 'number' ? board.completed : 0,
+            ready: typeof board.ready === 'number' ? board.ready : 0,
+            blocked: typeof board.blocked === 'number' ? board.blocked : 0,
+          },
+          columns: {
+            members: members,
+            tasks: tasks,
+            ledger: ledger,
+          },
+        }
+      }

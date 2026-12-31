@@ -62,7 +62,7 @@
         if (existing) existing.remove()
         var style = document.createElement('style')
         style.setAttribute('data-kt-rewind-style', '')
-        style.textContent = STYLES + '\n' + HANDOFF_STYLES
+        style.textContent = STYLES + '\n' + HANDOFF_STYLES + '\n' + SQUAD_STYLES.join('\n')
         document.head.appendChild(style)
         return function () { if (style.parentNode) style.parentNode.removeChild(style) }
       }

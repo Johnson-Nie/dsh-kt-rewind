@@ -2,6 +2,7 @@
 import { createContextGuard } from './context-guard.mjs'
 import { createHandoffHost } from './handoff-host.mjs'
 import { createSquadMode } from './squad-mode.mjs'
+import { createSquadBoardHost } from './squad-board-host.mjs'
 import { createSquadMonitor } from './squad-monitor.mjs'
 import { createSubagentModelSync } from './subagent-model-sync.mjs'
 import { createTidyHost } from './tidy-host.mjs'
@@ -32,6 +33,14 @@ export function createHostServices(deps) {
     ctx.effect(() => () => squadMode?.dispose(), 'kt-rewind.squad-mode.dispose')
   } catch (error) {
     warn(`squad-mode init failed: ${messageOf(error)}`)
+  }
+  // 小队 Live board（#7）：采集成员/任务板/台账快照为 ignorable 记录，projection.squad 折叠可重启恢复。
+  let squadBoardHost = null
+  try {
+    squadBoardHost = createSquadBoardHost({ ctx, dataDirOf, warn })
+    ctx.effect(() => () => squadBoardHost?.dispose(), 'kt-rewind.squad-board.dispose')
+  } catch (error) {
+    warn(`squad-board init failed: ${messageOf(error)}`)
   }
   // 小队写任务 Worktree 隔离（issue #9）：派单建 worktree、派单 cwd 门禁、diffstat/merge/返工/丢弃工具。
   let squadWorktrees = null

@@ -21,6 +21,8 @@
           return false
         }
         runtime._openSession = openSessionById
+        runtime._sessions = ctx.sessions || null
+        runtime._activeSessionId = runtime._activeSessionId || ''
 
         runtime._startSessionWithDraft = function (prompt) {
           try {
@@ -76,7 +78,7 @@
             name: 'conversation.composer.dock',
             id: 'kt-tool-status',
             order: 5,
-            inject: function (sessionId) { return { sessionId: sessionId ? String(sessionId) : '' } },
+            inject: function (sessionId) { var sid = sessionId ? String(sessionId) : ''; if (sid) runtime._activeSessionId = sid; return { sessionId: sid } },
           }, ToolStatusPill)
         })
 

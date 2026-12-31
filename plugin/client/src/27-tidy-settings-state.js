@@ -17,6 +17,7 @@
           { id: 'tidy', label: '会话整理', icon: 'sliders' },
           { id: 'trash', label: '回收站', icon: 'trash' },
           { id: 'context', label: '上下文守护', icon: 'shield' },
+          { id: 'squad', label: '小队', icon: 'users' },
         ]
         var tabPair = useState('compact')
         var tab = tabPair[0]

@@ -21,6 +21,8 @@ export const SETTINGS_NS = 'kt-rewind'
 
 /** 回退标记事件的 source.kind（生产者自有格式，DSH format v4 接受）。 */
 export const MARKER_SOURCE_KIND = 'plugin:kt-rewind'
+/** 小队 Live board 快照记录：仅日志 ignorable 插件记录，供 projection.squad 重启折叠。 */
+export const SQUAD_RECORD_TYPE = 'plugin:kt-rewind/squad'
 /** 压缩交接文档替换事件的 source.kind（与回退标记区分：客户端按普通用户消息渲染文档）。 */
 export const COMPACT_SOURCE_KIND = 'plugin:kt-rewind-compact'
 /** 压缩交接工具名。 */
