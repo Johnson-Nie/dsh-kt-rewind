@@ -70,6 +70,7 @@ import { createTidyHost } from './lib/tidy-host.mjs'
 import { createContextGuard, mountScopedPlugin } from './lib/context-guard.mjs'
 import { createToolStatusController } from './lib/tool-status.mjs'
 import { createSquadMode } from './lib/squad-mode.mjs'
+import { installSquadWorktrees } from './lib/squad-worktree.mjs'
 import { installDirectorRecovery } from './lib/director-recovery.mjs'
 import { createSubagentModelSync } from './lib/subagent-model-sync.mjs'
 import { checkHostCompatibility, readHostDshVersion } from './lib/compat.mjs'
@@ -271,6 +272,14 @@ export async function apply(ctx, config = {}) {
     ctx.effect(() => () => squadMode?.dispose(), 'kt-rewind.squad-mode.dispose')
   } catch (error) {
     warn(`squad-mode init failed: ${messageOf(error)}`)
+  }
+  // 小队写任务 Worktree 隔离（issue #9）：派单建 worktree、派单 cwd 门禁、diffstat/merge/返工/丢弃工具。
+  let squadWorktrees = null
+  try {
+    squadWorktrees = installSquadWorktrees({ ctx, getLive, warn, dataDirOf })
+    ctx.effect(() => () => squadWorktrees?.dispose(), 'kt-rewind.squad-worktree.dispose')
+  } catch (error) {
+    warn(`squad-worktree init failed: ${messageOf(error)}`)
   }
   // 导演模式现场恢复（director-v2）：回退/压缩后从项目磁盘重建现场卡；
   // 只对当前活跃的导演项目生效，未绑定项目的会话完全不注入。

@@ -57,8 +57,11 @@ export function ensureSquadStateDir(dataDir, rootSessionId) {
   return dir
 }
 
-/** 清理旧的小队状态目录：保留最近 keep 个且不超过 maxAgeMs。返回删除的目录名列表。 */
-export function pruneSquadStateDirs(dataDir, { keep = DEFAULT_KEEP, maxAgeMs = DEFAULT_MAX_AGE_MS, now = Date.now(), exclude = [] } = {}) {
+/**
+ * 清理旧的小队状态目录：保留最近 keep 个且不超过 maxAgeMs。返回删除的目录名列表。
+ * onRemove 可选：删除根目录前先清理其中登记的 worktree/分支（由 squad-worktree 提供）。
+ */
+export function pruneSquadStateDirs(dataDir, { keep = DEFAULT_KEEP, maxAgeMs = DEFAULT_MAX_AGE_MS, now = Date.now(), exclude = [], onRemove } = {}) {
   const root = squadRootDir(dataDir)
   let rows = []
   try { rows = fs.readdirSync(root, { withFileTypes: true }) } catch { return [] }
@@ -76,6 +79,9 @@ export function pruneSquadStateDirs(dataDir, { keep = DEFAULT_KEEP, maxAgeMs = D
     if (excluded.has(d.name) || excluded.has(d.full)) return
     if (idx >= keep || now - d.mtimeMs > maxAgeMs) {
       try {
+        if (typeof onRemove === 'function') {
+          try { onRemove({ name: d.name, full: d.full }) } catch { /* 清理钩子失败不挡状态目录删除 */ }
+        }
         fs.rmSync(d.full, { recursive: true, force: true })
         removed.push(d.name)
       } catch { /* 单个目录删除失败不影响其余 */ }

@@ -36,6 +36,41 @@ function isGitWorkTree(cwd) {
   }
 }
 
+/**
+ * 判断目录是否位于 git 链接 worktree（而非主工作区）。
+ * 链接 worktree 的 --git-dir 指向 <common>/worktrees/<name>，与 --git-common-dir 不同；
+ * 主工作区两者相同（返回 null）。台账指纹与记录都带上这个标记，主工作区不会误复用 worktree 里的绿记录。
+ * @param {string} cwd
+ * @returns {{linked: true, path: string, branch: string|null}|null}
+ */
+export function worktreeMarker(cwd = process.cwd()) {
+  const abs = path.resolve(cwd)
+  if (!isGitWorkTree(abs)) return null
+  try {
+    const gitDir = path.resolve(abs, git(abs, ['rev-parse', '--git-dir'], { buffer: false }).trim())
+    const commonDir = path.resolve(abs, git(abs, ['rev-parse', '--git-common-dir'], { buffer: false }).trim())
+    if (gitDir === commonDir) return null
+    let top = abs
+    try { top = path.resolve(git(abs, ['rev-parse', '--show-toplevel'], { buffer: false }).trim()) } catch { /* 保留 abs */ }
+    let branch = null
+    try {
+      const name = git(abs, ['rev-parse', '--abbrev-ref', 'HEAD'], { buffer: false }).trim()
+      branch = name && name !== 'HEAD' ? name : null
+    } catch { branch = null }
+    return { linked: true, path: top, branch }
+  } catch {
+    return null
+  }
+}
+
+function worktreeKey(marker) {
+  return marker && marker.linked === true ? `${marker.path}\u0000${marker.branch || ''}` : ''
+}
+
+function sameWorktree(a, b) {
+  return worktreeKey(a) === worktreeKey(b)
+}
+
 function hashFileOrStat(absPath, relPath) {
   try {
     const st = fs.statSync(absPath)
@@ -68,12 +103,13 @@ function inScope(relPath, scope) {
  * 计算工作区当前代码指纹。
  * @param {string} [cwd] - 工作区目录。
  * @param {{scope?: string[]|string}} [options] - 非 git 回退时的路径前缀过滤。
- * @returns {{fingerprint: string, git: boolean, cwd: string}}
+ * @returns {{fingerprint: string, git: boolean, cwd: string, worktree: {linked: true, path: string, branch: string|null}|null}}
  */
 export function computeFingerprint(cwd = process.cwd(), { scope } = {}) {
   const abs = path.resolve(cwd)
   const scopes = normalizeScope(scope)
   if (isGitWorkTree(abs)) {
+    const wt = worktreeMarker(abs)
     let head = 'unborn'
     try {
       head = git(abs, ['rev-parse', 'HEAD'], { buffer: false }).trim()
@@ -95,8 +131,17 @@ export function computeFingerprint(cwd = process.cwd(), { scope } = {}) {
       untracked = out.split('\0').filter(Boolean).sort().map((rel) => hashFileOrStat(path.join(abs, rel), rel))
     } catch { untracked = [] }
     // 有 scope 时只按 scope 内跟踪树/改动/未跟踪文件算指纹；无 scope 保持整仓 HEAD 指纹。
-    const fingerprint = sha256Hex(JSON.stringify({ v: 1, git: true, head: (scopes.length > 0 || head === 'unborn') ? undefined : head, tree: scopes.length > 0 ? trackedTree : undefined, diff: sha256Hex(diff), untracked }))
-    return { fingerprint, git: true, cwd: abs }
+    // 链接 worktree 额外带 worktree 标记进哈希；主工作区（wt=null）保持与旧记录一致的 payload。
+    const fingerprint = sha256Hex(JSON.stringify({
+      v: 1,
+      git: true,
+      head: (scopes.length > 0 || head === 'unborn') ? undefined : head,
+      tree: scopes.length > 0 ? trackedTree : undefined,
+      diff: sha256Hex(diff),
+      untracked,
+      ...(wt ? { worktree: wt } : {}),
+    }))
+    return { fingerprint, git: true, cwd: abs, worktree: wt }
   }
 
   const files = []
@@ -116,7 +161,7 @@ export function computeFingerprint(cwd = process.cwd(), { scope } = {}) {
   walk(abs, '')
   files.sort()
   const fingerprint = sha256Hex(JSON.stringify({ v: 1, git: false, files }))
-  return { fingerprint, git: false, cwd: abs }
+  return { fingerprint, git: false, cwd: abs, worktree: null }
 }
 
 /** 读取台账条目（文件不存在或坏行容错）。 */
@@ -152,6 +197,7 @@ export function recordEntry({ ledger, cwd = process.cwd(), task = null, command,
     fingerprint: fp.fingerprint,
     scope: normalizeScope(scope),
     actor: actor || null,
+    worktree: fp.worktree || null,
   }
   const target = ledger || defaultLedgerPath()
   fs.mkdirSync(path.dirname(target), { recursive: true })
@@ -164,7 +210,11 @@ export function checkReuse({ ledger, cwd = process.cwd(), command, scope } = {})
   if (!command || typeof command !== 'string') throw new Error('check requires --cmd "<command>"')
   const target = ledger || defaultLedgerPath()
   const fp = computeFingerprint(cwd, { scope })
-  const entries = readLedger(target).filter(e => e && e.command === command && Number(e.exitCode) === 0 && (typeof e.cwd !== 'string' || e.cwd === fp.cwd))
+  // 台账隔离：只认同一 worktree 标记的记录。主工作区（null）不会命中有 worktree 标记的绿记录；
+  // 某个 worktree 也不会复用主工作区或其他 worktree 的绿记录。
+  const entries = readLedger(target).filter(e => e && e.command === command && Number(e.exitCode) === 0
+    && (typeof e.cwd !== 'string' || e.cwd === fp.cwd)
+    && sameWorktree(e.worktree, fp.worktree))
   let hit = null
   if (fp.git) {
     if (normalizeScope(scope).length > 0) {
@@ -204,6 +254,7 @@ export function checkReuse({ ledger, cwd = process.cwd(), command, scope } = {})
     entry: hit,
     currentFingerprint: hit ? hit.fingerprint : fp.fingerprint,
     git: fp.git,
+    worktree: fp.worktree || null,
     ledger: target,
   }
 }

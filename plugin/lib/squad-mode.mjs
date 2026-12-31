@@ -17,10 +17,10 @@ import { SQUAD_PRESET_ID, VERIFIER_PRESET_ID, buildSquadPresetDefinition } from 
 import { buildVerifierPresetDefinition, verifierContractText } from './squad-verifier.mjs'
 import {
   ensureSquadStateDir,
-  pruneSquadStateDirs,
   squadLedgerCliPath,
   squadStateDir,
 } from './squad-state.mjs'
+import { pruneSquadWorktrees } from './squad-worktree.mjs'
 
 const LEAF_TOOLS = new Set(['subagent', 'subagent_fork'])
 const PERSONA_PREFIX_SECTION = 'deployment:persona-prefix'
@@ -43,6 +43,9 @@ function leadContextText(stateDir, cliPath) {
     `- 状态目录：${stateDir}`,
     `- 共享验证台账：${squadLedgerPathFromDir(stateDir)}（你只读；子代理用 CLI 读写）`,
     `- 台账 CLI：${cliPath}`,
+    '- Worktree 隔离：写任务（write_scopes 非空）在 team_task_create 时自动建独立 worktree，返回结果里附 worktree 路径与分支；派单给 subagent 时必须传 `cwd: "<该任务的 worktree 路径>"`，否则插件会拒绝提到任务号的派单（主工作区不被成员改动污染）。只读任务（write_scopes 为空）不建 worktree，共享工作区只读。',
+    '- 写任务完成流程：成员回报后调用 `squad_worktree` 工具（action="diffstat"）看相对派单 base 的完整 diffstat → action="merge" 合并，或 action="rework" 退回同一 worktree/成员会话返工，或 action="discard" 丢弃。合并冲突时主工作区保留冲突现场（MERGE_HEAD），worktree 与分支保留：可让人在 main 解决并 git add 后再 action="merge" 继续，或 action="abort" 中止合并（保留成员改动），或 rework / discard。合并或丢弃后插件自动清理 worktree 与分支。',
+    '- 非 git 工作区：team_task_create 返回里会明示降级为 write_scopes 软约束（没有隔离 worktree），派单时按互不重叠的写范围分工。',
   ].join('\n')
 }
 
@@ -58,6 +61,7 @@ function memberContractText(stateDir, cliPath) {
     '- 任务描述的「目标 / 验收标准 / write_scopes / blocked_by」是唯一契约；只在 write_scopes 范围内改动，越界先消息队长。',
     '- 板上其他任务与证据都可读；接口/事实问题可直接 `send_message` 给 `list_agents` 里的同伴。发现拆分遗漏可在板上 `team_task_create` 建跟进任务（带 blocked_by）并消息队长，派单权在队长。',
     '- 共享事实、进度、证据写回任务板（`team_task_update` action="edit" 追加到任务描述），不要只留在最终回报里。',
+    '- 若你的派单 cwd 是独立 worktree：只在当前 worktree 内改动与提交，不要切回主工作区写；台账核对以当前 worktree 目录为 --cwd 运行，记录带 worktree 标记，主工作区不会复用这里的绿记录。若队长明示非 git 降级，则按 write_scopes 软约束在共享工作区互不重叠地写。',
     `- 验证复用：跑验证前先查台账 \`${cliPath} check --cmd "<验证命令>" --cwd <工作区> --ledger ${ledger}\`；reusable=true 直接引用绿记录，不重跑。真正跑了就 \`${cliPath} record --task <id> --cmd "<命令>" --exit <退出码> --cwd <工作区> --scope <范围> --ledger ${ledger}\` 记账。指纹变了只重跑与改动文件相交的命令；最终交付前跑一次全量。`,
     '- 完成前：把「证据」块（改动文件、验证命令+退出码+指纹/台账记录、遗留风险）追加进任务描述，再 `team_task_update` action="complete"（带当前 revision），最后 `send_message` 通知队长（一行：task id + 结论 + 证据位置）。',
     '- 阻塞或需要决策：在任务描述写明阻塞原因并 `send_message` 队长，不要向用户提问。',
@@ -270,7 +274,7 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
           stateDir = ensureSquadStateDir(resolveDataDir(), header.id)
           activeSquadDirs.add(path.basename(stateDir))
           while (activeSquadDirs.size > 30) activeSquadDirs.delete(activeSquadDirs.values().next().value)
-          if (hasExplicitDataDir) pruneSquadStateDirs(resolveDataDir(), { exclude: [...activeSquadDirs] })
+          if (hasExplicitDataDir) pruneSquadWorktrees({ dataDir: resolveDataDir(), exclude: [...activeSquadDirs] })
         } catch (error) {
           logWarn(`squad-mode: 创建小队状态目录失败：${messageOf(error)}`)
         }
