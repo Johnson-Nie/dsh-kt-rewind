@@ -39,6 +39,7 @@ describe('scripts/check-pack-budget.mjs', () => {
       { path: 'test/compat.test.mjs', size: 1 },
       { path: 'assets/compaction-benchmark-subq.png', size: 1 },
       { path: 'extensions/mobile/index.html', size: 1 },
+      { path: 'CHANGELOG.md', size: 1 },
     )
     report.entryCount = report.files.length
     const result = evaluatePackReport(report)
@@ -49,5 +50,6 @@ describe('scripts/check-pack-budget.mjs', () => {
     assert.match(text, /禁止进包：test\/compat\.test\.mjs/u)
     assert.match(text, /禁止进包：assets\/compaction-benchmark-subq\.png/u)
     assert.match(text, /禁止进包：extensions\/mobile\/index\.html/u)
+    assert.match(text, /禁止进包：CHANGELOG\.md（内部详细变更记录/u)
   })
 })

@@ -1,24 +1,40 @@
-# npm 发布与包卫生记录（issues #3 / #4 / #5）
+# npm 发布与包卫生记录（issues #3 / #4 / #5 / #18）
 
-本文件记录 `dsh-kt-rewind` 的 npm 包内容边界、体积预算、peerDependencies 口径、CI 与发布流程的决策与验证结果，PR 描述可直接引用。
+本文件记录 `dsh-kt-rewind` 的 npm 包内容边界、体积预算、peerDependencies 口径、CI 与发布流程的决策与验证结果，PR 描述可直接引用。issue #18 的 CHANGELOG 边界与 Release 自动化见第 1 节末尾「#18 更新」与第 5 节。
 
 ## 1. npm 包体积与文件白名单（#3）
 
 ### 结果（`npm pack --dry-run --json --ignore-scripts`）
 
-| 指标 | 改动前 | 改动后 |
+#3 分支当时的实测（59 文件版本，随包仍包含 `CHANGELOG.md`）：
+
+| 指标 | #3 改动前 | #3 改动后 |
 |---|---:|---:|
 | 解包文件数 | 69 | 59 |
 | 解包体积 | 1,988,838 B | 1,318,750 B |
 | 打包体积（tgz） | 838,372 B | 361,974 B |
 
-解包体积下降 670,088 B（-33.7%）。打包体积 361,974 B，已低于 1 MB；**解包体积未达到 `<1 MB` 目标**，原因见下。
+#3 解包体积下降 670,088 B（-33.7%）。打包体积 361,974 B，已低于 1 MB；**解包体积未达到 `<1 MB` 目标**，原因见下。
+
+### #18 更新：从 npm 包移除 `CHANGELOG.md`（分支实测）
+
+根 `CHANGELOG.md` 是用户向更新日志，仅在仓库保留、不进 npm 包；`plugin/CHANGELOG.md` 作为内部详细记录也只在仓库保留。`plugin/package.json#files` 移除 `CHANGELOG.md`，`check-pack-budget.mjs` 的 `REQUIRED_FILES` 同步删除它并新增禁止进包规则，`plugin/README.md` / `plugin/README-en.md` 改为 GitHub 绝对地址外链根 CHANGELOG。
+
+release-notes 分支（基线 434f17b，含 0.4.9 之后的新功能；`npm pack --dry-run --json --ignore-scripts`）：
+
+| 指标 | #18 移除前 | #18 移除后 | 变化 |
+|---|---:|---:|---:|
+| 解包文件数 | 90 | 89 | -1 |
+| 解包体积 | 1,635,844 B | 1,592,558 B | -43,286 B |
+| 打包体积（tgz） | 442,996 B | 423,220 B | -19,776 B |
+
+移除的 `CHANGELOG.md` 本身为 43,437 B；解包净下降 43,286 B 的差额来自 `package.json` 与两份 README 的同步变化（README 外链增加少量字节）。**移除前基线已因 0.4.9 后功能增长超过当前预算（解包 1,360,000 B / 打包 400,000 B），移除后仍超出（解包 +232,558 B、打包 +23,220 B）。** 合入集成分支后复测（PR #16/#19 文档改动已包含）：89 文件 / 打包 423,540 B / 解包 1,592,977 B，`CHANGELOG.md` 不在包内，内容规则无违规、仍仅两项体积超旧阈值；预算阈值、运行时下限与最终精确数字由 lead 统一调整刷新，本次不改阈值数字。
 
 ### 未达到 `<1 MB` 解包预算的原因与保留项
 
-`plugin/package.json` 的 `files` 已收紧为精确白名单：只包含运行时必需文件和随包说明文件，不包含任何测试、benchmark 截图或 mobile extension。改动后解包内容 = 运行时必需 1,238,580 B + 随包元数据/说明 80,170 B（其中 `CHANGELOG.md` 43,437 B、`LICENSE` 11,339 B、`package.json` 8,813 B、`docs/compatibility.md` 2,233 B 等）。
+`plugin/package.json` 的 `files` 已收紧为精确白名单：只包含运行时必需文件和随包说明文件，不包含任何测试、benchmark 截图或 mobile extension。#3 当时解包内容 = 运行时必需 1,238,580 B + 随包元数据/说明 80,170 B（其中 `CHANGELOG.md` 43,437 B、`LICENSE` 11,339 B、`package.json` 8,813 B、`docs/compatibility.md` 2,233 B 等）。**#18 已把 `CHANGELOG.md` 移出 npm 包**；0.4.9 之后的功能新增也使运行时代码体积增长，分支实测见上文「#18 更新」表（含集成分支复测数字）。
 
-运行时必需项本身已超过 1 MB，逐项如下（合计 1,238,580 B）：
+运行时必需项本身已超过 1 MB，逐项如下（#3 当时合计 1,238,580 B）：
 
 | 运行时项 | 字节数 | 保留理由 |
 |---|---:|---|
@@ -35,7 +51,7 @@
 
 因此 `<1 MB` 解包目标无法在不删减运行功能、不压缩/混淆源码、不拆分为多个 npm 包的前提下达成；本次选择保留全部运行功能并如实记录预算。若后续要把解包体积压到 1 MB 以下，需要单独立项（例如 `client` 按需拆包或发布前构建压缩产物），不属于本次发布卫生改动。
 
-随包说明文件（81,956 B）：`CHANGELOG.md`、`README.md`、`README-en.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`docs/compatibility.md`、`docs/subagent-model-sync.md`、`package.json`。`ARCHITECTURE.md`、`SECURITY.md`、`PRIVACY.md` 仅在仓库保留，不再随 npm 包发布。
+随包说明文件（#18 后）：`README.md`、`README-en.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`docs/compatibility.md`、`docs/subagent-model-sync.md`、`package.json`；`CHANGELOG.md` 已移出（仅在仓库保留，见上）。`ARCHITECTURE.md`、`SECURITY.md`、`PRIVACY.md` 仅在仓库保留，不再随 npm 包发布。
 
 ### 移出 npm 包的内容（仓库均保留）
 
@@ -46,8 +62,8 @@
 ### CI 包体积门禁
 
 - 脚本：`plugin/scripts/check-pack-budget.mjs`（`npm run check:pack`，已纳入 `npm run verify` 与 CI）。
-- 检查真实 `npm pack --dry-run --json --ignore-scripts` 报告：解包体积 ≤ 1,360,000 B、打包体积 ≤ 400,000 B；必需运行/说明文件齐全；禁止 `*.test.*`、`test/`、`extensions/`、`assets/compaction-benchmark-*` 进包。
-- 预算上限是回归门禁：当前实测解包 1,318,750 B、打包 361,974 B；解包上限距运行时下限 1,238,580 B 仅约 9.8% 余量（当前实测距上限 41,250 B）。调高预算必须同步更新本节与 `PACK_BUDGET`。脚本把预算与内容规则写死在同处并导出纯函数，`plugin/test/pack-budget.test.mjs` 覆盖超限、禁止文件与缺必需文件三类失败。
+- 检查真实 `npm pack --dry-run --json --ignore-scripts` 报告：解包体积 ≤ 1,360,000 B、打包体积 ≤ 400,000 B；必需运行/说明文件齐全；禁止 `*.test.*`、`test/`、`extensions/`、`assets/compaction-benchmark-*` 与 `CHANGELOG.md` 进包。
+- 预算上限是回归门禁：#3 当时实测解包 1,318,750 B、打包 361,974 B，解包上限距运行时下限 1,238,580 B 仅约 9.8% 余量；#18 后当前分支实测解包 1,592,558 B、打包 423,220 B，两项仍超过尚未调整的旧阈值（见上），预算数字由 lead 统一调。调高预算必须同步更新本节与 `PACK_BUDGET`。脚本把预算与内容规则写死在同处并导出纯函数，`plugin/test/pack-budget.test.mjs` 覆盖超限、禁止文件（含 `CHANGELOG.md`）与缺必需文件三类失败。
 
 ## 2. peerDependencies（#4）
 
@@ -69,7 +85,7 @@
 - **typecheck**：新增 `plugin/tsconfig.json`（`strict`、`noEmit`、`skipLibCheck: false`，仅 `include: ["types.d.ts"]`），新增 `npm run typecheck` 并纳入 `verify`。只检查 `types.d.ts` 的原因：`--allowJs --checkJs` 探测 `index.mjs` + `lib/*.mjs` + `client/index.js` 会产生 2,272 条诊断（大量 JS 隐式 any），不适合作为门禁；声明文件单独检查可实际抓住声明错误（曾故意写入非法类型使 `tsc` 失败后还原）。
 - **publish.yml**：去掉 `npm ci` 失败后 `npm install --legacy-peer-deps` 的静默回退；`npm ci --no-audit --no-fund` 失败即非零退出，并输出可操作提示（本地 `cd plugin && npm install --no-audit --no-fund` 后检查并提交 `package-lock.json`，再重新触发发布）。其余版本校验、token 检查、verify、`npm publish --provenance` 步骤保持不变。
 
-## 4. 验证记录（本分支实跑）
+## 4. 验证记录（#3 / #4 / #5 分支实跑）
 
 - 独立 `node_modules`（先移除 worktree 初始的软链）下 `npm ci --no-audit --no-fund`：成功，`added 91 packages`；lock 仅根包元数据随 `peerDependencies` 与 `funding` 变更同步，无依赖树漂移。
 - `npm run verify`：unit `592 pass / 0 fail`（基线 588 + 新增 4：compat 文案 1、pack 预算自检 3）、integration `7 pass / 0 fail`、client `62 pass / 0 fail`、`tsc -p tsconfig.json` 通过、oxlint `Found 0 warnings and 0 errors`、包体积门禁通过（59 文件 / 打包 361,974 B / 解包 1,318,750 B）。
@@ -79,3 +95,13 @@
 - YAML 语法：用 `yaml` 解析 `ci.yml` / `publish.yml` 成功；jobs 为 `test`（ubuntu-latest、Node 24、`npm run verify`）、`test-macos`（macos-latest、Node 24、`npm run verify`）与 `publish`。
 - publish 安装步骤抽取实跑：有效 lock 下退出 0（`added 91 packages`）；在临时目录把 `package.json` 加入不存在的依赖制造 stale lock 后退出 1，并打印 `::error::npm ci 失败…请在本地执行：cd plugin && npm install --no-audit --no-fund…提交 package-lock.json…`，不再回退安装。
 - 文档引用：根 `README.md` 的 `docs/assets/compaction-benchmark-subq.png` 与 `plugin/README*.md` 的 raw 地址对应同一张移至 `docs/assets/` 的原图（440,963 B）；`plugin/README.md#基准测试长上下文主动压缩` 锚点对应的三级标题已存在。
+
+## 5. #18 验证记录（release-notes 分支）
+
+- 根 `CHANGELOG.md`：覆盖 `0.1.0`–`0.4.9` 共 16 个版本（每版至少一条用户向条目）与 `Unreleased` 当前改动；用发布说明脚本逐版提取 16/16 命中，`v0.4.0`–`v0.4.9` 实际 tag 全部命中；「0.4.9 起每版必填」写入文件头与 `CONTRIBUTING.md`。
+- 发布说明脚本：`plugin/scripts/release-notes.mjs`；`node --test plugin/test/release-notes.test.mjs` 7 pass / 0 fail（fixture 覆盖版本节命中、0.4.1 不误命中 0.4.10、链接式 / v 前缀标题、空版本节视为缺失、缺失时回退提交列表且 notes 非空 + 告警、无提交列表仍非空 + 告警、CLI 命中 / 回退 / 写文件模式）。
+- 本地 dry-run：`--tag v0.4.9 --version 0.4.9 --dry-run --changelog CHANGELOG.md` 退出 0，来源 `changelog`，输出 0.4.9 版本正文；缺失版本（`--version 9.9.9`）回退 `v0.4.8..v0.4.9` 提交列表，stderr 告警且退出 0，notes 非空。
+- workflow：`publish.yml` 新增 `Create GitHub Release`（`if: ${{ success() && github.ref_type == 'tag' }}`，`gh release create "$TAG" --title "$TAG" --notes-file <file> --verify-tag`，已存在 Release 时跳过并输出 `::warning::`）；checkout 设为 `fetch-depth: 0`；permissions 为 `contents: write` + `id-token: write`；`npm publish --provenance --access public` 步骤保持不变。用 `yaml` 解析通过，共 8 个 step。
+- 包内容：`plugin/package.json#files` 移除 `CHANGELOG.md`；`REQUIRED_FILES` 同步移除，并把 `^CHANGELOG\.md$` 加入 `FORBIDDEN_PATTERNS`；`plugin/test/pack-budget.test.mjs` 增加禁止进包断言。`npm pack --dry-run --json --ignore-scripts` 在 release-notes 分支实测 89 文件 / 打包 423,220 B / 解包 1,592,558 B（移除前 90 / 442,996 / 1,635,844），合入集成分支后复测 89 文件 / 423,540 B / 1,592,977 B，`CHANGELOG.md` 均不在包内。`evaluatePackReport` 在临时放宽预算至 2,000,000 / 500,000 时 `ok: true, violations: []`；当前旧阈值下 `npm run check:pack` 仅报两条体积超限（退出 1），内容规则自洽，阈值由 lead 统一调整。
+- 测试：`npm test` 706 pass / 0 fail（基线 699 + 新增 release-notes 7）；`npm run test:integration` 7 pass / 0 fail；`npm run test:client` 87 pass / 0 fail；`npm run typecheck` 通过；`npm run lint` 0 warnings / 0 errors（148 files）；`compat-watch` 17 pass / 0 fail。
+- `npm run verify` 的 `check:pack` 阶段因当前旧阈值超限（见第 1 节 #18 更新与实际输出）返回非零，其余阶段全绿。

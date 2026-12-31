@@ -57,4 +57,4 @@ dsh plugin --profile desktop add dsh-kt-rewind@latest
 
 ## 仓库与反馈
 
-[GitHub 仓库](https://github.com/Johnson-Nie/dsh-kt-rewind) · [提 issue / 功能建议](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new/choose)（请附 DSH 版本、插件版本与复现步骤）
+[GitHub 仓库](https://github.com/Johnson-Nie/dsh-kt-rewind) · [更新日志](https://github.com/Johnson-Nie/dsh-kt-rewind/blob/main/CHANGELOG.md) · [提 issue / 功能建议](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new/choose)（请附 DSH 版本、插件版本与复现步骤）

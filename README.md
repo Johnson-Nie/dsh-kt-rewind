@@ -9,6 +9,7 @@ GitHub：[Johnson-Nie/dsh-kt-rewind](https://github.com/Johnson-Nie/dsh-kt-rewin
 DeepSeek Harness（DSH）的上下文窗口管理插件：围绕「模型能看到什么」做四件事——原地回退/删除/撤回重发；接管原生压缩（自定义触发百分比、按指南与保留要求生成压缩交接文档、硬规则不丢失、原始证据可取回）；把对话交接为新会话；整理老对话。只针对对话上下文，不改工作区文件、git、宿主代码/配置，不做 fork（本插件自身开关经 DSH Settings 保存）。
 
 - 插件源码与使用说明：[`plugin/README.md`](plugin/README.md)
+- 用户向更新日志（新增 / 修复 / 行为变化，自 0.4.9 起每版必填）：[`CHANGELOG.md`](CHANGELOG.md)
 - 规格与已定决策（Q1–Q52）：[`docs/SPEC.md`](docs/SPEC.md)
 - 宿主/客户端契约：[`docs/CONTRACT-host-client.md`](docs/CONTRACT-host-client.md)
 - 测试环境与真实验收记录：[`docs/TEST-PROFILE.md`](docs/TEST-PROFILE.md)

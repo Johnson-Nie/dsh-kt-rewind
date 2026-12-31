@@ -38,7 +38,6 @@ export const REQUIRED_FILES = Object.freeze([
   'README-en.md',
   'LICENSE',
   'THIRD_PARTY_NOTICES.md',
-  'CHANGELOG.md',
 ])
 
 /** 不得进入 npm 包的内容。 */
@@ -47,6 +46,7 @@ export const FORBIDDEN_PATTERNS = Object.freeze([
   { pattern: /^test\//u, reason: '测试目录' },
   { pattern: /^extensions\//u, reason: 'mobile extension（仅仓库保留）' },
   { pattern: /^assets\/compaction-benchmark-/u, reason: 'benchmark 截图（仅仓库文档使用）' },
+  { pattern: /^CHANGELOG\.md$/u, reason: '内部详细变更记录（仅仓库保留，用户向根 CHANGELOG 不随包发布）' },
 ])
 
 /**

@@ -52,4 +52,4 @@ A multi-tool project workload on SubQ Savant 1.4 Free (4M context window): acros
 
 ## Repository & feedback
 
-[GitHub repository](https://github.com/Johnson-Nie/dsh-kt-rewind) · [Report an issue](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new)
+[GitHub repository](https://github.com/Johnson-Nie/dsh-kt-rewind) · [Changelog](https://github.com/Johnson-Nie/dsh-kt-rewind/blob/main/CHANGELOG.md) · [Report an issue](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new)
