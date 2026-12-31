@@ -942,4 +942,23 @@ describe('工具输出自动裁剪与 compactReplaceNative 解耦（token 保护
     const bashRemaining = pre.toolResults.filter(r => r.toolName === 'bash' && pre.session.surface.nodes.includes(r.seq))
     assert.equal(bashRemaining.length, 2)
   })
+  it('切模型 compactPressure：按新 header 的模型窗口解析并传 signal，config 阈值用新窗口换算', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-switch-window-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const env = makeEnv({ engineConfig: { thresholdRatio: 0.8, headroomTokens: 16384, maxTokens: 65536 } })
+    env.engine.compactPressure = async function (agent, header, signal) { agent.__cfg = { thresholdRatio: this.config.thresholdRatio, signal } }
+    const seen = []
+    const fakeLlm = env.ctx.get('llm')
+    fakeLlm.resolveModelInfo = async (provider, model, signal) => { seen.push({ provider, model, signal }); return { context: { contextWindow: 200000 } } }
+    const live = { compactReplaceNative: false, compactThresholdTokens: 50000, compactThresholdPercent: 0 }
+    const handle = installCompactionOverride({ ctx: env.ctx, getLive: () => live, dataDirOf: () => dataDir, warn: () => {} })
+    t.after(() => handle.dispose())
+    const controller = new AbortController()
+    const agent = { ...env.agent, session: { ...env.agent.session, id: 's-switch', snapshotEvents: () => [] } }
+    await env.engine.compactPressure(agent, { provider: 'new-p', model: 'new-m' }, controller.signal)
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].signal, controller.signal, 'resolveModelInfo 必须收到取消 signal')
+    assert.equal(agent.__cfg.thresholdRatio, 50000 / 200000, '按新模型 200k 窗口换算')
+  })
+
 })

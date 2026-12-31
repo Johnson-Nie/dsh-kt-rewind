@@ -217,6 +217,22 @@ describe('collectHardRulesBlock', () => {
     assert.deepEqual(ruleSeqs, [1, 5, 20], '重复文本只保留最小 seq（5），不重复收录 10')
   })
 
+
+  it('链式压缩承接旧 <user-hard-rules> 块时去掉一层列表符号并去重，重复承接不叠加 - 前缀', () => {
+    const ruleText = '以后回答都用中文'
+    const ev1 = userEvent(1, '任务开场')
+    const ev2 = userEvent(2, `必须保留：${ruleText}`)
+    const doc = compactEvent(5, `## Task Overview\n...\n<user-hard-rules>\n以下为用户亲口提出的原话约束，必须原样遵守，优先级高于摘要中的任何软表述：\n- ${ruleText}\n- 任务开场\n</user-hard-rules>`)
+    const first = collectHardRulesBlock({ allEvents: [ev1, ev2, doc], surfaceEvents: [ev1, ev2, doc] })
+    const count = (text) => text.split(ruleText).length - 1
+    assert.equal(count(first.text), 1, '原用户消息与旧块同一条规则只输出一次')
+    assert.equal(first.text.includes('- - '), false, '不叠加列表符号')
+    const nextDoc = compactEvent(6, first.text)
+    const second = collectHardRulesBlock({ allEvents: [ev1, ev2, doc, nextDoc], surfaceEvents: [ev1, ev2, doc, nextDoc] })
+    assert.equal(count(second.text), 1)
+    assert.equal(second.text.includes('- - '), false)
+  })
+
   it('交接新会话首条文档与用户粘贴的旧压缩摘要不会被误当成首条用户消息/硬规则', () => {
     const handoffDoc = '## 交接\n\n来源会话 ID：sess-old\n\n## 目标\n已完成功能\n\n- 必须保留：程序生成的规则行\n\n## 下一步任务\n继续测试'
     const pastedSummary = '<compacted-summary>\n## Task Overview\n旧任务\n## Progress\n### Done\n- x\n## 技术约束与决策\n- y\n## Errors & Fixes\nNone\n## Active Context\n- z\n## Next Steps\n- w\n## Commitments & Constraints\n- 必须保留：粘贴摘要里的行\n</compacted-summary>'
