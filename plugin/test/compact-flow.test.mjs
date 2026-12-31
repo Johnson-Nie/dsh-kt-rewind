@@ -7,8 +7,16 @@ import path from 'node:path'
 import fs from 'node:fs/promises'
 import { appendUserMessage, derivedTexts, executeCommand, mountPlugin, runTurn } from './helpers/ctx-harness.mjs'
 import {
+  COMPACT_ALREADY_RUNNING_TEXT,
+  COMPACT_CANCELLED_TEXT,
+  COMPACT_COMMITTED_TEXT,
+  COMPACT_NOT_RUNNING_TEXT,
+  buildCompactStatusViewModel,
+  compactProgressText,
+  createManualCompactionRegistry,
   formatCompactFollowUpFailure,
   formatCompactThenSent,
+  normalizeCompactCancelFeedback,
   parseCompactArgs,
   withThenRetryEcho,
 } from '../lib/compact-flow.mjs'
@@ -127,13 +135,33 @@ function snapshot(session) {
   }
 }
 
-describe('compact-flow 纯函数（解析 / 文案）', () => {
-  it('parseCompactArgs：选定 --then 语法，focus 与多行接续消息分开', () => {
+async function readArchiveEntries(dataDir) {
+  try {
+    const index = JSON.parse(await fs.readFile(path.join(dataDir, 'archive', 'index.json'), 'utf8'))
+    return Array.isArray(index.entries) ? index.entries : []
+  } catch (error) {
+    if (error?.code === 'ENOENT') return []
+    throw error
+  }
+}
+
+function makeGate() {
+  let markStarted
+  let unblock
+  const started = new Promise(resolve => { markStarted = resolve })
+  const release = new Promise(resolve => { unblock = resolve })
+  return { active: false, started, release, markStarted: () => markStarted(), unblock: () => unblock() }
+}
+
+describe('compact-flow 纯函数（解析 / in-flight 登记 / 客户端状态 view-model）', () => {
+  it('parseCompactArgs：选定 --then 语法，focus 与多行接续消息分开，cancel 精确命中', () => {
     assert.deepEqual(parseCompactArgs(''), { ok: true, kind: 'compact', focus: '', followUp: null })
     assert.deepEqual(parseCompactArgs('  保留所有约束与文件路径 '), { ok: true, kind: 'compact', focus: '保留所有约束与文件路径', followUp: null })
     assert.deepEqual(parseCompactArgs(' 保留约束 --then 继续把测试补齐'), { ok: true, kind: 'compact', focus: '保留约束', followUp: '继续把测试补齐' })
     assert.deepEqual(parseCompactArgs('--then 直接接着说'), { ok: true, kind: 'compact', focus: '', followUp: '直接接着说' })
     assert.deepEqual(parseCompactArgs('重点说明\n--then 第一行\n第二行 保留  空格'), { ok: true, kind: 'compact', focus: '重点说明', followUp: '第一行\n第二行 保留  空格' })
+    assert.deepEqual(parseCompactArgs('  cancel '), { ok: true, kind: 'cancel' })
+    assert.deepEqual(parseCompactArgs('cancel 其他重点'), { ok: true, kind: 'compact', focus: 'cancel 其他重点', followUp: null })
     // 单词内部的 --thenx 不是旗标；第一条旗标之后的内容原样属于接续消息
     assert.deepEqual(parseCompactArgs('说明 --thenx 保留'), { ok: true, kind: 'compact', focus: '说明 --thenx 保留', followUp: null })
     assert.deepEqual(parseCompactArgs('说明 --then 消息里的 --then 字样'), { ok: true, kind: 'compact', focus: '说明', followUp: '消息里的 --then 字样' })
@@ -144,6 +172,77 @@ describe('compact-flow 纯函数（解析 / 文案）', () => {
     assert.match(missing.error, /未开始压缩/u)
   })
 
+  it('createManualCompactionRegistry：提交前取消 abort、提交阶段拒绝且不 abort、取消后清场', () => {
+    let clock = 1000
+    const registry = createManualCompactionRegistry({ now: () => clock })
+    assert.equal(registry.size(), 0)
+    // 自动接管压缩不经由这里登记：没有手动 in-flight 时明确提示不提供取消
+    const idle = registry.cancel('session-a')
+    assert.deepEqual(idle, { ok: false, code: 'not-running', message: COMPACT_NOT_RUNNING_TEXT })
+    assert.match(idle.message, /自动接管压缩不提供取消/u)
+
+    const record = registry.begin('session-a')
+    assert.ok(record)
+    assert.equal(record.startedAt, 1000)
+    assert.equal(record.phase, 'summarizing')
+    assert.equal(record.controller.signal.aborted, false)
+    assert.equal(registry.begin('session-a'), null, '同一会话不允许并发第二次手动压缩')
+    assert.equal(registry.get('session-a'), record)
+
+    clock = 3500
+    const cancelled = registry.cancel('session-a')
+    assert.equal(cancelled.ok, true)
+    assert.equal(cancelled.code, 'cancelled')
+    assert.equal(cancelled.message, COMPACT_CANCELLED_TEXT)
+    assert.equal(record.controller.signal.aborted, true)
+    // 取消幂等（直到宿主清理登记）
+    assert.equal(registry.cancel('session-a').ok, true)
+    registry.finish('session-a', record)
+    assert.equal(registry.size(), 0)
+    assert.equal(registry.cancel('session-a').code, 'not-running')
+
+    // 提交阶段：markCommitting 之后拒绝取消，且不 abort 提交信号
+    const committing = registry.begin('session-b')
+    assert.equal(registry.markCommitting('session-b', committing), true)
+    assert.equal(committing.phase, 'committing')
+    const refused = registry.cancel('session-b')
+    assert.deepEqual(refused, { ok: false, code: 'committed', message: COMPACT_COMMITTED_TEXT })
+    assert.equal(committing.controller.signal.aborted, false, '提交阶段不得被取消打断')
+    assert.equal(registry.markCommitting('session-b', record), false, '别的 record 不能改阶段')
+    registry.finish('session-b', committing)
+    assert.equal(registry.size(), 0)
+  })
+
+  it('状态行 view-model：手动压缩带取消按钮、自动压缩不提供取消、取消回显文案', () => {
+    assert.equal(compactProgressText({ source: 'manual', startedAt: 1000, nowMs: 4400 }), '压缩中… 3s')
+    assert.equal(compactProgressText({ source: 'manual', startedAt: 1000, nowMs: 900 }), '压缩中… 0s')
+    assert.equal(compactProgressText({ source: 'auto', startedAt: 1000, nowMs: 12800 }), '自动压缩中… 11s')
+
+    const runningManual = buildCompactStatusViewModel({ running: { source: 'manual', startedAt: 10_000 }, nowMs: 14_000 })
+    assert.deepEqual(runningManual, {
+      visible: true, state: 'running', tone: 'progress', text: '压缩中… 4s',
+      action: { id: 'compactCancel', label: '取消', enabled: true },
+    })
+
+    const runningAuto = buildCompactStatusViewModel({ running: { source: 'auto', startedAt: 10_000 }, nowMs: 14_000 })
+    assert.deepEqual(runningAuto, {
+      visible: true, state: 'running', tone: 'progress', text: '自动压缩中… 4s', action: null,
+    })
+
+    assert.deepEqual(buildCompactStatusViewModel({ running: null, nowMs: 100 }), { visible: false, state: 'idle', tone: 'neutral', text: '', action: null })
+
+    const cancelledView = buildCompactStatusViewModel({ running: null, nowMs: 100, cancelFeedback: { ok: true, text: COMPACT_CANCELLED_TEXT } })
+    assert.deepEqual(cancelledView, { visible: true, state: 'feedback', tone: 'success', text: '已取消，上下文未变', action: null })
+    const committedView = buildCompactStatusViewModel({ running: null, nowMs: 100, cancelFeedback: { ok: false, error: COMPACT_COMMITTED_TEXT } })
+    assert.deepEqual(committedView, { visible: true, state: 'feedback', tone: 'error', text: '压缩已提交，不可取消', action: null })
+    const idleView = buildCompactStatusViewModel({ running: null, nowMs: 100, cancelFeedback: { ok: false, error: COMPACT_NOT_RUNNING_TEXT } })
+    assert.equal(idleView.text, COMPACT_NOT_RUNNING_TEXT)
+
+    assert.deepEqual(normalizeCompactCancelFeedback({ ok: true }), { ok: true, text: COMPACT_CANCELLED_TEXT })
+    assert.deepEqual(normalizeCompactCancelFeedback({ ok: false, error: COMPACT_COMMITTED_TEXT }), { ok: false, text: COMPACT_COMMITTED_TEXT })
+    assert.deepEqual(normalizeCompactCancelFeedback(null), { ok: false, text: COMPACT_NOT_RUNNING_TEXT })
+  })
+
   it('文案助手：失败回显原文、无 then 原样、触发失败区分是否已写入会话', () => {
     assert.equal(withThenRetryEcho('压缩失败（未修改会话）', null), '压缩失败（未修改会话）')
     assert.equal(withThenRetryEcho('压缩失败（未修改会话）', '   '), '压缩失败（未修改会话）')
@@ -152,6 +251,7 @@ describe('compact-flow 纯函数（解析 / 文案）', () => {
     assert.match(formatCompactThenSent('已压缩', '继续'), /接续消息已作为用户消息发送并开启新一轮：继续/u)
     assert.match(formatCompactFollowUpFailure('已压缩', '继续', 'boom', true), /已写入会话（真实用户消息）.*可直接重试.*继续/u)
     assert.match(formatCompactFollowUpFailure('已压缩', '继续', 'boom', false), /未能发送到会话.*原文可重试：继续/u)
+    assert.match(COMPACT_ALREADY_RUNNING_TEXT, /compact cancel/u)
   })
 })
 
@@ -274,7 +374,7 @@ describe('compact --then 接续消息（issue #12）', () => {
     }
   })
 
-  it('无 --then 回归：不触发 prompt、不追加用户消息、成功文案保持原有格式；帮助列出 --then', async (t) => {
+  it('无 --then 回归：不触发 prompt、不追加用户消息、成功文案保持原有格式；帮助列出 --then 与 cancel', async (t) => {
     const { app, controller } = await makeApp(t)
     runFourTurns(app)
     const eventsBefore = eventsOf(app.session).length
@@ -287,12 +387,12 @@ describe('compact --then 接续消息（issue #12）', () => {
     const appended = eventsOf(app.session).slice(eventsBefore)
     assert.equal(appended.some(event => event.type === 'user/message' && !String(event.data?.source?.kind || '').includes('compact')), false, '只追加压缩标记消息，不追加用户接续消息')
 
-    // 命令帮助写明 --then 语法
+    // 命令帮助写明 --then 语法与 compact cancel
     const usage = await executeCommand(app.root, app.agent, '/kt-rewind selfcheck')
     assert.equal(usage.kind, 'success')
     const hint = await executeCommand(app.root, app.agent, '/kt-rewind nope')
     assert.equal(hint.kind, 'error')
-    assert.match(hint.text, /compact \[重点\] \[--then <接续消息>\]/u)
+    assert.match(hint.text, /compact \[重点\] \[--then <接续消息>\] \| compact cancel/u)
   })
 
   it('压缩成功但触发新一轮失败：接续消息已在会话中（真实用户消息），用户可直接重试', async (t) => {
@@ -330,5 +430,150 @@ describe('compact --then 接续消息（issue #12）', () => {
     assert.equal(retry.ok, true)
     assert.equal(controller.calls.length, 2)
     assert.ok(derivedTexts(app.session).join('\n').includes('接着做第二步'))
+  })
+})
+
+describe('手动压缩取消（issue #13）', () => {
+  it('命令 compact cancel：摘要中途取消零副作用、旧摘要完好、取消后立即再压缩成功', async (t) => {
+    const gate = makeGate()
+    const control = { onStream: async () => { if (!gate.active) return; gate.markStarted(); await gate.release } }
+    const { app, controller, dataDir } = await makeApp(t, { control })
+    runFourTurns(app)
+    // 先完成一次压缩，形成旧摘要
+    const first = await executeCommand(app.root, app.agent, '/kt-rewind compact')
+    assert.equal(first.kind, 'success', first.text)
+    const entriesAfterFirst = await readArchiveEntries(dataDir)
+    assert.equal(entriesAfterFirst.length, 1)
+    runTurn(app.session, { turn: 5, userText: '第五轮暗号 theta\n' + '壬'.repeat(6000), assistantText: '第五轮回答\n' + '癸'.repeat(3000) })
+    runTurn(app.session, { turn: 6, userText: '第六轮最新暗号 omega\n' + '子'.repeat(6000), assistantText: '第六轮回答\n' + '丑'.repeat(3000) })
+    const beforeCancel = snapshot(app.session)
+
+    gate.active = true
+    const pending = executeCommand(app.root, app.agent, '/kt-rewind compact 取消测试重点 --then 不应发送的接续')
+    await gate.started
+    const cancel = await executeCommand(app.root, app.agent, '/kt-rewind compact cancel')
+    assert.equal(cancel.kind, 'success', cancel.text)
+    assert.match(cancel.text, /已取消，上下文未变/u)
+    gate.active = false
+    gate.unblock()
+    const cancelled = await pending
+    assert.equal(cancelled.kind, 'error')
+    assert.match(cancelled.text, /已取消，上下文未变/u)
+    assert.match(cancelled.text, /未修改会话/u)
+    assert.match(cancelled.text, /接续消息未发送，原文可重试：不应发送的接续/u)
+    assert.equal(controller.calls.length, 0, '取消的压缩不发送接续消息')
+
+    // 提交前取消：无标记事件、surface 不变、旧摘要完好、归档不增
+    assert.deepEqual(snapshot(app.session), beforeCancel, '取消是零副作用：事件数/surface/可见文本/生命周期事件全部不变')
+    assert.equal((await readArchiveEntries(dataDir)).length, entriesAfterFirst.length)
+    const textsAfterCancel = derivedTexts(app.session)
+    const oldCompact = textsAfterCancel.find(text => text.includes('<compacted-summary>'))
+    assert.ok(oldCompact, '旧摘要仍完好')
+    assert.ok(oldCompact.includes('## Task Overview'), '旧摘要正文未被破坏')
+    assert.equal(textsAfterCancel.some(text => text.includes('不应发送的接续')), false)
+
+    // 取消后再查：没有进行中的手动压缩；自动压缩不提供取消
+    const idleCancel = await executeCommand(app.root, app.agent, '/kt-rewind compact cancel')
+    assert.equal(idleCancel.kind, 'error')
+    assert.match(idleCancel.text, /当前没有进行中的手动压缩；自动接管压缩不提供取消/u)
+
+    // 取消后立即再压缩可正常完成（同一个会话，in-flight 已清理）
+    const again = await executeCommand(app.root, app.agent, '/kt-rewind compact 取消后重压 --then 现在继续')
+    assert.equal(again.kind, 'success', again.text)
+    assert.match(again.text, /已压缩 \d+ 个节点/u)
+    assert.match(again.text, /接续消息已作为用户消息发送并开启新一轮：现在继续/u)
+    assert.equal(controller.calls.length, 1)
+    assert.equal((await readArchiveEntries(dataDir)).length, entriesAfterFirst.length + 1)
+    const finalTexts = derivedTexts(app.session).join('\n')
+    assert.ok(finalTexts.includes('<compacted-summary>'))
+    assert.ok(finalTexts.includes('现在继续'))
+  })
+
+  it('Remote compactCancel：摘要中途取消成功并清场，空闲/未知会话给出明确错误', async (t) => {
+    const gate = makeGate()
+    const control = { onStream: async () => { if (!gate.active) return; gate.markStarted(); await gate.release } }
+    const { app, controller } = await makeApp(t, { control })
+    runFourTurns(app)
+    const before = snapshot(app.session)
+    gate.active = true
+    const pending = executeCommand(app.root, app.agent, '/kt-rewind compact --then 远程取消失败不应发送')
+    await gate.started
+    const remote = app.root.get('ktRewind')
+    const cancelResult = await remote.compactCancel(String(app.session.id))
+    assert.deepEqual(cancelResult, { ok: true, text: COMPACT_CANCELLED_TEXT })
+    gate.active = false
+    gate.unblock()
+    const cancelled = await pending
+    assert.equal(cancelled.kind, 'error')
+    assert.match(cancelled.text, /已取消，上下文未变/u)
+    assert.match(cancelled.text, /接续消息未发送，原文可重试：远程取消失败不应发送/u)
+    assert.equal(controller.calls.length, 0)
+    assert.deepEqual(snapshot(app.session), before)
+
+    const idle = await remote.compactCancel(String(app.session.id))
+    assert.deepEqual(idle, { ok: false, error: COMPACT_NOT_RUNNING_TEXT })
+    const missing = await remote.compactCancel('no-such-session')
+    assert.equal(missing.ok, false)
+    assert.match(missing.error, /找不到会话/u)
+    // 现有 tidyCall 通道同样可路由取消（client 可经此接线，无需新增 wire 描述符）
+    const viaTidy = await remote.tidyCall(JSON.stringify({ op: 'compactCancel', sessionId: String(app.session.id) }))
+    assert.equal(viaTidy.ok, false)
+    assert.equal(viaTidy.error, COMPACT_NOT_RUNNING_TEXT)
+  })
+
+  it('提交阶段取消被拒绝并提示「已提交，不可取消」，压缩完整提交无半提交', async (t) => {
+    const { app, controller, dataDir } = await makeApp(t)
+    runFourTurns(app)
+    const originalAppend = app.session.append
+    let cancelPromise = null
+    let hookFired = 0
+    app.session.append = (type, ...rest) => {
+      const out = originalAppend.call(app.session, type, ...rest)
+      if (type === 'compaction/start' && hookFired === 0) {
+        hookFired += 1
+        cancelPromise = app.root.get('ktRewind').compactCancel(String(app.session.id))
+      }
+      return out
+    }
+    let result
+    try {
+      result = await executeCommand(app.root, app.agent, '/kt-rewind compact 提交阶段测试 --then 提交后继续')
+    } finally {
+      app.session.append = originalAppend
+    }
+    assert.equal(hookFired, 1)
+    assert.ok(cancelPromise, '提交已开始后收到取消请求')
+    const cancelResult = await cancelPromise
+    assert.deepEqual(cancelResult, { ok: false, error: COMPACT_COMMITTED_TEXT })
+
+    assert.equal(result.kind, 'success', result.text)
+    assert.match(result.text, /已压缩 \d+ 个节点/u)
+    assert.match(result.text, /接续消息已作为用户消息发送并开启新一轮：提交后继续/u)
+    assert.equal(controller.calls.length, 1, '提交未被取消打断，随后正常开启接续轮')
+
+    const events = eventsOf(app.session)
+    const startEvents = events.filter(event => event.type === 'compaction/start')
+    const summaryEvents = events.filter(event => event.type === 'compaction/summary')
+    const endEvents = events.filter(event => event.type === 'compaction/end')
+    assert.equal(startEvents.length, 1)
+    assert.equal(summaryEvents.length, 1)
+    assert.equal(endEvents.length, 1)
+    assert.equal(endEvents[0].data?.error, undefined, 'compaction/end 无错误，完整闭合')
+    const markerEvent = events.find(event => event.type === 'user/message' && String(event.data?.source?.kind || '').includes('compact'))
+    assert.ok(markerEvent, 'replace 标记完整写入')
+    assert.ok(app.session.surface.nodes.includes(markerEvent.seq))
+    const compactText = derivedTexts(app.session).find(text => text.includes('<compacted-summary>'))
+    assert.ok(compactText && compactText.includes('</compacted-summary>'))
+    const entries = await readArchiveEntries(dataDir)
+    assert.equal(entries.length, 1, '归档完整写入一次')
+    // 接续消息也已在提交结束后作为真实用户消息写入
+    const endSeq = endEvents[0].seq
+    const follow = events.filter(event => event.seq > endSeq && event.type === 'user/message')
+    assert.equal(follow.length, 1)
+    assert.equal(follow[0].data?.source?.kind, 'user')
+    assert.equal(eventText(follow[0]), '提交后继续')
+    // 提交完成后 in-flight 已清理，再取消提示空闲
+    const after = await app.root.get('ktRewind').compactCancel(String(app.session.id))
+    assert.deepEqual(after, { ok: false, error: COMPACT_NOT_RUNNING_TEXT })
   })
 })

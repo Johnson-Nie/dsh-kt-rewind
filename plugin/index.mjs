@@ -67,7 +67,10 @@ import { COMPACTION_PRESERVE_FILENAME } from './lib/compaction-host.mjs'
 import { installCompactionOverride, resolveCompactionPolicy, resolveRetainBudgetTokens } from './lib/compaction-engine.mjs'
 import { createPrecompactManager, measureContextTokens, measurePressureSignals, sameSeqList } from './lib/precompact.mjs'
 import {
+  COMPACT_ALREADY_RUNNING_TEXT,
+  COMPACT_CANCELLED_TEXT,
   COMPACT_HINT,
+  createManualCompactionRegistry,
   formatCompactFollowUpFailure,
   formatCompactThenSent,
   normalizeThenText,
@@ -1668,6 +1671,19 @@ export async function apply(ctx, config = {}) {
     return lines.join('\n\n')
   }
 
+  const manualCompactions = createManualCompactionRegistry()
+
+  /** 取消当前会话进行中的手动压缩（提交前 abort，提交阶段拒绝）。 */
+  function cancelManualCompaction(session) {
+    return manualCompactions.cancel(String(session?.id ?? ''))
+  }
+
+  /** /kt-rewind compact cancel：与 Remote compactCancel 共用同一登记表。 */
+  function handleCompactCancel(session) {
+    const result = cancelManualCompaction(session)
+    return { kind: result.ok ? 'success' : 'error', text: `kt-rewind compact: ${result.message}` }
+  }
+
   /**
    * 压缩提交成功后，经宿主正常 prompt 路径把接续消息作为真实用户消息写入会话并触发一轮；
    * 不直接 append、不伪造 source（source.kind='user' 由宿主 prompt 路径写入）。
@@ -1706,7 +1722,8 @@ export async function apply(ctx, config = {}) {
 
   /**
    * /kt-rewind compact [重点] [--then <接续消息>]：按指南文档生成结构化压缩交接文档，替换较早历史（保留最近 2 轮原文），归档旧消息可 undo。
-   * 带 --then 时仅在提交成功后经宿主正常 prompt 路径发送接续消息（不进摘要）；压缩失败不发送并回显原文。
+   * 带 --then 时仅在提交成功后经宿主正常 prompt 路径发送接续消息（不进摘要）；压缩失败/取消不发送并回显原文。
+   * 运行期间登记 in-flight：提交前可用 /kt-rewind compact cancel 或 Remote compactCancel 取消（零副作用），提交阶段拒绝取消。
    * @param {any} session - 会话。
    * @param {any} agent - agent。
    * @param {string} focus - 用户指定的压缩重点。
@@ -1715,7 +1732,7 @@ export async function apply(ctx, config = {}) {
    */
   async function handleCompact(session, agent, focus, options = {}) {
     const thenText = normalizeThenText(options.followUp)
-    const outcome = await compactWithoutFollowUp(session, agent, focus)
+    const outcome = await runManualCompact(session, agent, focus)
     if (outcome.kind !== 'success' || thenText === '') {
       return { kind: outcome.kind, text: withThenRetryEcho(outcome.text, thenText) }
     }
@@ -1724,73 +1741,91 @@ export async function apply(ctx, config = {}) {
     return { kind: 'error', text: formatCompactFollowUpFailure(outcome.text, thenText, follow.error, follow.persisted) }
   }
   /**
-   * /kt-rewind compact [重点]：按指南文档生成结构化压缩交接文档，替换较早历史（保留最近 2 轮原文），归档旧消息可 undo。
+   * 手动压缩主体：摘要模型调用可被 in-flight AbortController 取消；提交前取消零副作用。
+   * 运行期间登记 in-flight：提交前可用 /kt-rewind compact cancel 或 Remote compactCancel 取消（零副作用），提交阶段拒绝取消。
    * @param {any} session - 会话。
    * @param {any} agent - agent。
    * @param {string} focus - 用户指定的压缩重点。
    * @returns {Promise<{kind: string, text: string}>} 命令结果。
    */
-  async function compactWithoutFollowUp(session, agent, focus) {
+  async function runManualCompact(session, agent, focus) {
+    const sessionId = String(session.id)
     const compactStartedAt = Date.now()
     await drain()
     const busy = busyReason(sessionEvents(session))
     if (busy !== null) return { kind: 'error', text: `kt-rewind compact: 会话正忙（${busy}），无法压缩；请等待当前生成/工具调用结束后再试` }
-    precompact.noteCompactionStarted(String(session.id))
     const events = sessionEvents(session)
     const surface = surfaceNodesOf(session)
     const plan = planCompact(events, surface, { keepTokens: getLive().compactKeepTokens })
     if (!plan.ok) return { kind: 'error', text: `kt-rewind compact: ${plan.error.message}（${plan.error.code}）` }
     if (plan.warning) warn(`kt-rewind: ${plan.warning}`)
-    const { runProgressSummary } = await import('./lib/compaction-host.mjs')
-    const summary = await runProgressSummary({
-      ctx, dataDir: dataDirOf(), sessionId: String(session.id), session, events, plan,
-      focus, timeoutMs: 180_000, batchTokens: getLive().compactSummaryBatchTokens,
-      modelContextWindow: readContextWindowTokens(ctx, session), warn,
-    })
-    if (!summary.ok) return { kind: 'error', text: `kt-rewind compact: ${summary.error}（未修改会话）` }
-    const docBody = await buildCompactDocument({ session, progressMarkdown: summary.markdown, focus, agent })
-    const replacementText = composeCompactReplacement(docBody)
-    const commitWork = async () => {
-      const busyAgain = busyReason(sessionEvents(session))
-      if (busyAgain !== null) return { kind: 'error', text: `kt-rewind compact: 会话正忙（${busyAgain}），未执行压缩` }
-      const fresh = planCompact(sessionEvents(session), surfaceNodesOf(session), { keepTokens: getLive().compactKeepTokens })
-      if (!fresh.ok) return { kind: 'error', text: `kt-rewind compact: ${fresh.error.message}（${fresh.error.code}）` }
-      if (fresh.startSeq !== plan.startSeq || fresh.endSeq !== plan.endSeq || !sameSeqList(fresh.shadowedSeqs, plan.shadowedSeqs)) {
-        return { kind: 'error', text: 'kt-rewind compact: 生成交接文档期间会话可见区间有变化，未修改会话；请重新执行 /kt-rewind compact' }
+    const record = manualCompactions.begin(sessionId)
+    if (record === null) return { kind: 'error', text: `kt-rewind compact: ${COMPACT_ALREADY_RUNNING_TEXT}` }
+    const signal = record.controller.signal
+    const cancelled = () => ({ kind: 'error', text: `kt-rewind compact: ${COMPACT_CANCELLED_TEXT}（未修改会话）` })
+    try {
+      const { runProgressSummary } = await import('./lib/compaction-host.mjs')
+      const summary = await runProgressSummary({
+        ctx, dataDir: dataDirOf(), sessionId, session, events, plan,
+        focus, timeoutMs: 180_000, batchTokens: getLive().compactSummaryBatchTokens,
+        modelContextWindow: readContextWindowTokens(ctx, session), warn, signal,
+      })
+      if (!summary.ok) {
+        if (signal.aborted) return cancelled()
+        return { kind: 'error', text: `kt-rewind compact: ${summary.error}（未修改会话）` }
       }
-      const replaced = await runManualCompactionWithLifecycle(session, fresh, { replacementText, sourceKind: COMPACT_SOURCE_KIND, archiveKind: 'compact', stats: { mode: 'manual', startedAt: compactStartedAt } }, { provider: summary.provider, model: summary.model })
-      if (!replaced.ok) return { kind: 'error', text: `kt-rewind compact: ${replaced.error}` }
-      precompact.noteCompactionSucceeded(String(session.id))
-      try {
-        const live = getLive()
-        const prune = await pruneOldToolResultsWithDigest({
-          session, tokenMeter: compactionOverride.getTokenMeter(), warn,
-          keepRecent: live.toolPruneKeepRecent, keepTokens: live.toolPruneKeepTokens,
-          minPruneTokens: live.toolPruneMinPruneTokens, modelContextWindow: readContextWindowTokens(ctx, session),
-          condenseToolText: async ({ seq, text, signal, timeoutMs }) => (await import('./lib/compaction-host.mjs')).condenseToolOutputForCtx(ctx, { seq, text, sessionId: String(session.id ?? ''), signal, timeoutMs: timeoutMs ?? 30_000, modelContextWindow: readContextWindowTokens(ctx, session) }),
-          totalTimeoutMs: 30_000,
-          maxCandidates: 8,
-        })
-        if (prune.pruned > 0) warn(`kt-rewind: cleared ${prune.pruned} old tool outputs (${prune.charsRemoved} chars) after manual compact`)
-      } catch (error) {
-        warn(`kt-rewind: manual compact tool prune failed: ${messageOf(error)}`)
-      }
-      const docLength = Array.from(replacementText).length
-      const keptNote = `含最近 ${fresh.keptTurns} 轮用户对话`
-      return {
-        kind: 'success',
-        text: `kt-rewind compact: 已压缩 ${replaced.affected} 个节点（seq ${replaced.startSeq}..${replaced.endSeq}），保留尾部约 ${fresh.keptTokens ?? getLive().compactKeepTokens} token 原文（${keptNote}）；交接文档 ${docLength} 字已写入上下文。可用 /kt-rewind undo 撤销；文档中的〔seq:N〕可用 kt_recall 或 /kt-rewind recall <seq|关键词> 取回原始证据。${fresh.warning ? `${fresh.warning}。` : ''}${replaced.warning}`,
-      }
-    }
-    return schedule(async () => {
-      if (agent && typeof agent.runMaintenance === 'function') {
-        try { return await agent.runMaintenance(commitWork) } catch (error) {
-          if (/already has active work/.test(messageOf(error))) return { kind: 'error', text: 'kt-rewind compact: 会话正忙，未执行压缩' }
-          return { kind: 'error', text: `kt-rewind compact: 维护锁内压缩未执行（未修改会话）：${messageOf(error)}` }
+      if (signal.aborted) return cancelled()
+      const docBody = await buildCompactDocument({ session, progressMarkdown: summary.markdown, focus, agent })
+      if (signal.aborted) return cancelled()
+      const replacementText = composeCompactReplacement(docBody)
+      const commitWork = async () => {
+        const busyAgain = busyReason(sessionEvents(session))
+        if (busyAgain !== null) return { kind: 'error', text: `kt-rewind compact: 会话正忙（${busyAgain}），未执行压缩` }
+        const fresh = planCompact(sessionEvents(session), surfaceNodesOf(session), { keepTokens: getLive().compactKeepTokens })
+        if (!fresh.ok) return { kind: 'error', text: `kt-rewind compact: ${fresh.error.message}（${fresh.error.code}）` }
+        if (fresh.startSeq !== plan.startSeq || fresh.endSeq !== plan.endSeq || !sameSeqList(fresh.shadowedSeqs, plan.shadowedSeqs)) {
+          return { kind: 'error', text: 'kt-rewind compact: 生成交接文档期间会话可见区间有变化，未修改会话；请重新执行 /kt-rewind compact' }
+        }
+        if (signal.aborted) return cancelled()
+        // 提交临界区（同步）：置 committing 后才写第一条会话事件；此后取消一律拒绝「已提交，不可取消」，避免半提交。
+        if (!manualCompactions.markCommitting(sessionId, record)) return cancelled()
+        precompact.noteCompactionStarted(sessionId)
+        const replaced = await runManualCompactionWithLifecycle(session, fresh, { replacementText, sourceKind: COMPACT_SOURCE_KIND, archiveKind: 'compact', stats: { mode: 'manual', startedAt: compactStartedAt } }, { provider: summary.provider, model: summary.model })
+        if (!replaced.ok) return { kind: 'error', text: `kt-rewind compact: ${replaced.error}` }
+        precompact.noteCompactionSucceeded(sessionId)
+        try {
+          const live = getLive()
+          const prune = await pruneOldToolResultsWithDigest({
+            session, tokenMeter: compactionOverride.getTokenMeter(), warn,
+            keepRecent: live.toolPruneKeepRecent, keepTokens: live.toolPruneKeepTokens,
+            minPruneTokens: live.toolPruneMinPruneTokens, modelContextWindow: readContextWindowTokens(ctx, session),
+            condenseToolText: async ({ seq, text, signal, timeoutMs }) => (await import('./lib/compaction-host.mjs')).condenseToolOutputForCtx(ctx, { seq, text, sessionId: String(session.id ?? ''), signal, timeoutMs: timeoutMs ?? 30_000, modelContextWindow: readContextWindowTokens(ctx, session) }),
+            totalTimeoutMs: 30_000,
+            maxCandidates: 8,
+          })
+          if (prune.pruned > 0) warn(`kt-rewind: cleared ${prune.pruned} old tool outputs (${prune.charsRemoved} chars) after manual compact`)
+        } catch (error) {
+          warn(`kt-rewind: manual compact tool prune failed: ${messageOf(error)}`)
+        }
+        const docLength = Array.from(replacementText).length
+        const keptNote = `含最近 ${fresh.keptTurns} 轮用户对话`
+        return {
+          kind: 'success',
+          text: `kt-rewind compact: 已压缩 ${replaced.affected} 个节点（seq ${replaced.startSeq}..${replaced.endSeq}），保留尾部约 ${fresh.keptTokens ?? getLive().compactKeepTokens} token 原文（${keptNote}）；交接文档 ${docLength} 字已写入上下文。可用 /kt-rewind undo 撤销；文档中的〔seq:N〕可用 kt_recall 或 /kt-rewind recall <seq|关键词> 取回原始证据。${fresh.warning ? `${fresh.warning}。` : ''}${replaced.warning}`,
         }
       }
-      return commitWork()
-    })
+      return await schedule(async () => {
+        if (agent && typeof agent.runMaintenance === 'function') {
+          try { return await agent.runMaintenance(commitWork) } catch (error) {
+            if (/already has active work/.test(messageOf(error))) return { kind: 'error', text: 'kt-rewind compact: 会话正忙，未执行压缩' }
+            return { kind: 'error', text: `kt-rewind compact: 维护锁内压缩未执行（未修改会话）：${messageOf(error)}` }
+          }
+        }
+        return commitWork()
+      })
+    } finally {
+      manualCompactions.finish(sessionId, record)
+    }
   }
 
   /**
@@ -1828,6 +1863,7 @@ export async function apply(ctx, config = {}) {
       if (tokens[0] === 'compact') {
         const parsed = parseCompactArgs(raw.slice('compact'.length))
         if (!parsed.ok) return { kind: 'error', text: `kt-rewind compact: ${parsed.error}` }
+        if (parsed.kind === 'cancel') return handleCompactCancel(session)
         return await handleCompact(session, agent, parsed.focus, { followUp: parsed.followUp })
       }
       if (tokens[0] === 'recall') {

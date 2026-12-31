@@ -4,7 +4,9 @@ import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { REWIND_SERVICE } from './wire.mjs'
 
 /**
- * ktRewind Remote 服务：listCheckpoints/rewindTo/retryTurn/deleteMessage/deleteTurn/withdrawMessage/undo/handoffSession/handoffOptions/handoffSessionWithOptions/tidyGet/tidySavePolicy/tidyCall。
+ * ktRewind Remote 服务：listCheckpoints/rewindTo/retryTurn/deleteMessage/deleteTurn/withdrawMessage/undo/handoffSession/handoffOptions/handoffSessionWithOptions/tidyGet/tidySavePolicy/tidyCall，以及手动压缩取消 compactCancel（见下方说明）。
+ * compactCancel 已在本类与 index.mjs remoteDeps 实现；lib/wire.mjs 的 TYPERT 描述符与 client REWIND_INVOCATIONS 需成对新增（本轮 client/index.js 由其他成员拆分，暂未接线），
+ * 在接线前客户端可经既有 tidyCall 通道传 {"op":"compactCancel","sessionId":"…"} 调用同一宿主实现。
  * 依赖放普通数据属性（不放 #private）：Remote 调用经 cordis traceable proxy 时
  * this 是 Proxy，私有品牌检查会抛错。
  */
@@ -80,6 +82,15 @@ export class KtRewindRemoteService extends TypertRemoteService {
   /** @param {string} opJson @returns {Promise<any>} */
   async tidyCall(opJson) {
     return this._deps.tidyCall(opJson)
+  }
+
+  /**
+   * 取消当前会话进行中的手动压缩：提交前 abort 摘要模型调用并零副作用返回；提交已开始则拒绝「已提交，不可取消」。
+   * @param {string} sessionId - 会话 id。
+   * @returns {Promise<{ok: true, text: string} | {ok: false, error: string}>} 结果。
+   */
+  async compactCancel(sessionId) {
+    return this._deps.compactCancel(sessionId)
   }
 
 }
