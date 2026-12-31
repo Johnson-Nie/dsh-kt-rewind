@@ -11,7 +11,7 @@ import {
   evidenceOfEvent,
   planCompact,
   searchEvidence,
-  transcriptForCompaction, buildManualCompactionLifecycleData } from '../lib/compaction.mjs'
+  transcriptForCompaction } from '../lib/compaction.mjs'
 import { isCompactMarkerEvent, isRewindMarkerEvent } from '../lib/truncation-plan.mjs'
 import { applyKtRewindProjection, initKtRewindProjection } from '../lib/projection.mjs'
 

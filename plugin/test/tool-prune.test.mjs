@@ -469,7 +469,7 @@ describe('pruneOldToolResultsWithDigest 取消与等待期变化', () => {
         calls += 1
         // 模拟等待模型摘要期间会话内容被改写：把每条工具结果原文改掉
         if (calls === 1) {
-          for (const [seq, ev] of b.events.entries()) {
+          for (const [, ev] of b.events.entries()) {
             if (ev?.type === 'tool/result' && ev.data?.message?.content?.[0]?.type === 'text') ev.data.message.content[0].text = 'CHANGED-' + ev.data.message.content[0].text
           }
         }
