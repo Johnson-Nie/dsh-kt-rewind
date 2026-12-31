@@ -4,7 +4,12 @@
 // { id, ts, task, command, exitCode, cwd, fingerprint, scope, actor }
 // 代码指纹：git 仓库 = HEAD + `git diff HEAD --binary` 哈希 + 未跟踪文件内容哈希；
 // 非 git 目录 = 工作区文件（按 scope 前缀过滤，跳过 .git/node_modules）内容哈希。
-// 复用规则：命令相同 + exitCode === 0 + 指纹相同 → reusable=true，任何成员直接引用不重跑。
+// 复用规则：命令相同 + exitCode === 0 + 指纹相同 + 覆盖范围不缩水 → reusable=true，任何成员直接引用不重跑。
+// 覆盖规则（当前检查的验证覆盖范围不得小于原记录）：
+// - 记录不带 scope（全仓）：覆盖最广，可被无 scope 或任意带 scope 的当前检查复用，按全仓指纹是否仍相同判定；
+// - 记录带 scope（窄范围）：只被 canonical scope 完全一致的当前检查复用（顺序/重复/逗号/末尾斜杠归一后相同）；
+//   当前检查不带 scope 或 scope 不同（含更宽/包含原范围的组合）一律不复用，必须重跑。
+//   窄记录只证明记录 scope 内当时是绿的，scope 外改动会让全仓检查失效，不能拿窄记录充当全仓绿记录。
 
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -87,6 +92,12 @@ function normalizeScope(scope) {
   return raw.flatMap((s) => String(s).split(',')).map((s) => s.trim().replace(/^\.\//, '')).filter(Boolean)
 }
 
+/** 规范化 scope：归一后去重、去末尾斜杠、排序，用于覆盖范围比较与指纹计算（顺序/写法不影响语义）。 */
+export function canonicalScope(scope) {
+  const cleaned = normalizeScope(scope).map((s) => (s.length > 1 ? s.replace(/\/+$/, '') : s)).filter(Boolean)
+  return [...new Set(cleaned)].sort()
+}
+
 function inScope(relPath, scope) {
   if (scope.length === 0) return true
   return scope.some((prefix) => {
@@ -107,7 +118,7 @@ function inScope(relPath, scope) {
  */
 export function computeFingerprint(cwd = process.cwd(), { scope } = {}) {
   const abs = path.resolve(cwd)
-  const scopes = normalizeScope(scope)
+  const scopes = canonicalScope(scope)
   if (isGitWorkTree(abs)) {
     const wt = worktreeMarker(abs)
     let head = 'unborn'
@@ -185,7 +196,8 @@ export function recordEntry({ ledger, cwd = process.cwd(), task = null, command,
   if (!command || typeof command !== 'string') throw new Error('record requires --cmd "<command>"')
   const code = Number(exitCode)
   if (!Number.isFinite(code)) throw new Error('record requires --exit <exitCode>')
-  const fp = computeFingerprint(cwd, { scope })
+  const canonical = canonicalScope(scope)
+  const fp = computeFingerprint(cwd, { scope: canonical })
   const entry = {
     id: `e-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
     ts: new Date().toISOString(),
@@ -195,7 +207,7 @@ export function recordEntry({ ledger, cwd = process.cwd(), task = null, command,
     exitCode: code,
     cwd: fp.cwd,
     fingerprint: fp.fingerprint,
-    scope: normalizeScope(scope),
+    scope: canonical,
     actor: actor || null,
     worktree: fp.worktree || null,
   }
@@ -205,49 +217,46 @@ export function recordEntry({ ledger, cwd = process.cwd(), task = null, command,
   return entry
 }
 
-/** 查同指纹同命令的绿记录（可复用即不重跑）。 */
+/**
+ * 查同指纹同命令的绿记录（可复用即不重跑）。
+ * 覆盖规则（当前检查的验证覆盖范围不得小于原记录）：
+ * - 记录无 scope（全仓）：可被无 scope 或任意带 scope 的当前检查复用；按全仓当前指纹与记录比对，全仓有任何改动都不命中。
+ * - 记录带 scope（窄范围）：只被 canonical scope 完全一致的当前检查复用；当前 check 无 scope 或 scope 不同一律不复用。
+ * - 指纹比较一律按「记录自己的 canonical scope」在当前工作区重算，与记录 fingerprint 相等才算绿记录仍成立。
+ */
 export function checkReuse({ ledger, cwd = process.cwd(), command, scope } = {}) {
   if (!command || typeof command !== 'string') throw new Error('check requires --cmd "<command>"')
   const target = ledger || defaultLedgerPath()
   const fp = computeFingerprint(cwd, { scope })
+  const checkScope = canonicalScope(scope)
+  const checkKey = JSON.stringify(checkScope)
   // 台账隔离：只认同一 worktree 标记的记录。主工作区（null）不会命中有 worktree 标记的绿记录；
   // 某个 worktree 也不会复用主工作区或其他 worktree 的绿记录。
   const entries = readLedger(target).filter(e => e && e.command === command && Number(e.exitCode) === 0
     && (typeof e.cwd !== 'string' || e.cwd === fp.cwd)
     && sameWorktree(e.worktree, fp.worktree))
+  const fullFp = checkScope.length === 0 ? fp.fingerprint : null
+  const fpAtScope = new Map()
+  const currentFingerprintAt = (sc) => {
+    const key = JSON.stringify(sc)
+    if (!fpAtScope.has(key)) {
+      fpAtScope.set(key, sc.length === 0
+        ? (fullFp ?? computeFingerprint(cwd).fingerprint)
+        : computeFingerprint(cwd, { scope: sc }).fingerprint)
+    }
+    return fpAtScope.get(key)
+  }
   let hit = null
-  if (fp.git) {
-    if (normalizeScope(scope).length > 0) {
-      for (let i = entries.length - 1; i >= 0; i--) if (entries[i].fingerprint === fp.fingerprint) { hit = entries[i]; break }
-    } else {
-      const scopedFps = new Map()
-      for (let i = entries.length - 1; i >= 0; i--) {
-        const e = entries[i]
-        if (e.git === false) continue
-        const sc = normalizeScope(e.scope)
-        if (sc.length === 0) { if (e.fingerprint === fp.fingerprint) { hit = e; break } continue }
-        const key = JSON.stringify(sc)
-        if (!scopedFps.has(key)) scopedFps.set(key, computeFingerprint(cwd, { scope: sc }).fingerprint)
-        if (e.fingerprint === scopedFps.get(key)) { hit = e; break }
-      }
-    }
-  } else {
-    const explicitScope = normalizeScope(scope)
-    if (explicitScope.length > 0) {
-      for (let i = entries.length - 1; i >= 0; i--) {
-        if (entries[i].fingerprint === fp.fingerprint) { hit = entries[i]; break }
-      }
-    } else {
-      // 非 git 目录：按候选记录各自记录的 scope 重算指纹，命中同一 scope 才复用
-      const scopedFps = new Map()
-      for (let i = entries.length - 1; i >= 0; i--) {
-        const e = entries[i]
-        if (e.git === true) continue
-        const key = JSON.stringify(normalizeScope(e.scope))
-        if (!scopedFps.has(key)) scopedFps.set(key, computeFingerprint(cwd, { scope: e.scope }).fingerprint)
-        if (e.fingerprint === scopedFps.get(key)) { hit = e; break }
-      }
-    }
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    // git / 非 git 指纹算法不同，只与同类型记录比对（旧记录缺 git 字段时按兼容处理）。
+    if (fp.git && e.git === false) continue
+    if (!fp.git && e.git === true) continue
+    const recScope = canonicalScope(e.scope)
+    // 覆盖范围不得小于原记录：窄记录只接受同 canonical scope 的当前检查；
+    // 无 scope 当前检查（全仓）不复用任何窄 scope 记录；更宽/包含原记录的不同 scope 也不复用。
+    if (recScope.length > 0 && JSON.stringify(recScope) !== checkKey) continue
+    if (e.fingerprint === currentFingerprintAt(recScope)) { hit = e; break }
   }
   return {
     reusable: Boolean(hit),
@@ -295,8 +304,8 @@ const USAGE = [
   'kt-squad — 小队共享验证台账 CLI',
   '用法：',
   '  kt-squad fingerprint [--cwd DIR] [--scope PREFIX]',
-  '  kt-squad record --task ID --cmd "<command>" --exit <code> [--cwd DIR] [--scope PREFIX] [--ledger FILE] [--actor NAME]',
-  '  kt-squad check --cmd "<command>" [--cwd DIR] [--scope PREFIX] [--ledger FILE]',
+  '  kt-squad record --task ID --cmd "<command>" --exit <code> [--cwd DIR] [--scope PREFIX] [--ledger FILE] [--actor NAME]   # 不传 --scope = 全仓范围记录',
+  '  kt-squad check --cmd "<command>" [--cwd DIR] [--scope PREFIX] [--ledger FILE]   # 带 scope 记录只被同 scope 检查复用；不带 --scope 的全仓检查不复用窄 scope 记录',
   '  kt-squad list [--task ID] [--ledger FILE]',
 ].join('\n')
 

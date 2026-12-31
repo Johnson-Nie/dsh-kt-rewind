@@ -254,6 +254,9 @@ describe('Host 层叶子约束与人设兜底（createSquadMode）', () => {
     assert.ok(memberSection.text.includes('team_task_update'))
     assert.ok(memberSection.text.includes('kt-squad'))
     assert.ok(memberSection.text.includes(path.join(dataDir, 'squad')))
+    assert.ok(memberSection.text.includes('覆盖范围不得小于原记录'))
+    assert.ok(memberSection.text.includes('check 与 record 的 --scope 用同一范围'))
+    assert.ok(memberSection.text.includes('当前 check 不带 --scope 或 scope 不同一律不复用'))
 
     const lead = makeAgent({ preset: 'squad', depth: 0, withSystemPrompt: true })
     presetMap.set(lead.ctx, 'squad')

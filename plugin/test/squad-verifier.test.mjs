@@ -165,6 +165,9 @@ describe('verifier 预设：只读工具面 + 执行层禁写', () => {
     assert.ok(prefix.includes('reusable=true'))
     assert.ok(prefix.includes('不重跑'))
     assert.ok(prefix.includes('--actor verifier'))
+    assert.ok(prefix.includes('覆盖范围不得小于原记录'))
+    assert.ok(prefix.includes('当前 check 不带 --scope（全仓）或 scope 不同一律不复用'))
+    assert.ok(prefix.includes('记录不带 --scope（全仓）的可被无 scope 或带 scope 的 check 复用'))
     assert.ok(prefix.includes('team_task_update'))
     assert.ok(prefix.includes('send_message'))
     assert.ok(prefix.includes('由队长转派原实现成员返工'))
@@ -329,6 +332,9 @@ describe('队长 persona：每 2–4 个写任务配一个 blocked_by 写任务�
     assert.ok(contract.includes(path.join(dataDir, 'squad', lead.session.header.id, 'ledger.jsonl')))
     assert.ok(contract.includes('--actor verifier'))
     assert.ok(contract.includes('reusable=true'))
+    assert.ok(contract.includes('覆盖范围不得小于原记录'))
+    assert.ok(contract.includes('同一 canonical scope 的 check 复用'))
+    assert.ok(contract.includes('当前 check 不带 --scope 或 scope 不同一律不复用'))
     assert.ok(contract.includes('write/edit/apply_patch'))
     assert.ok(contract.includes('team_task_update'))
     assert.ok(contract.includes('send_message'))
@@ -447,6 +453,70 @@ describe('台账指纹命中不重跑，引用绿记录；指纹变化才真跑'
     // 红记录不复用：失败命令不会被当作绿记录引用
     recordEntry({ ledger, cwd: repo, task: 'task-v2', command: 'node --test red.test.mjs', exitCode: 1, actor: 'verifier' })
     assert.equal(planVerification({ ledger, cwd: repo, commands: ['node --test red.test.mjs'] })[0].action, 'run')
+  })
+
+  it('verifier 台账复用按 scope 覆盖：窄记录只在同 scope 命中，无 scope 检查不复用；scope 外改动后无 scope 必须真跑；全仓记录可被窄检查引用', async () => {
+    const repo = makeGitRepo()
+    fs.mkdirSync(path.join(repo, 'src'))
+    fs.writeFileSync(path.join(repo, 'src', 'a.js'), 'export const a = 1\n')
+    fs.writeFileSync(path.join(repo, 'outside.js'), 'export const outside = 1\n')
+    git(repo, ['add', 'src/a.js', 'outside.js'])
+    git(repo, ['commit', '-qm', 'add scoped fixture'])
+    const ledger = path.join(tmpDir(), 'ledger.jsonl')
+    const cmd = 'node --test member.test.mjs'
+    const narrow = recordEntry({ ledger, cwd: repo, task: 'task-w', command: cmd, exitCode: 0, scope: ['src'], actor: 'engineer-alice' })
+    assert.deepEqual(narrow.scope, ['src'])
+
+    // 同 scope 的 verifier 检查：直接引用窄绿记录，不重跑
+    const sameScope = planVerification({ ledger, cwd: repo, commands: [{ command: cmd, scope: ['src'] }] })
+    assert.equal(sameScope[0].action, 'cite')
+    assert.equal(sameScope[0].cited.id, narrow.id)
+    // 契约写法漏带 --scope（全仓无 scope 检查）：不复用窄记录，必须真跑
+    const noScope = planVerification({ ledger, cwd: repo, commands: [cmd] })
+    assert.equal(noScope[0].action, 'run', '无 scope 当前检查不复用窄 scope 记录（即使工作区未变）')
+    assert.equal(noScope[0].cited, null)
+
+    const executed = []
+    const { results } = await runVerification({
+      ledger,
+      cwd: repo,
+      task: 'task-v',
+      commands: [{ command: cmd, scope: ['src'] }, cmd],
+      execute: async (command) => { executed.push(command); return { exitCode: 0, stdout: 'ok', stderr: '' } },
+    })
+    assert.deepEqual(executed, [cmd], '同 scope 检查引用窄记录不执行；无 scope 检查必须真跑一次')
+    assert.equal(results[0].ran, false)
+    assert.equal(results[0].entry.id, narrow.id)
+    assert.equal(results[1].ran, true)
+    assert.equal(results[1].entry.actor, 'verifier')
+    assert.deepEqual(results[1].entry.scope, [])
+    const fullGreen = results[1].entry
+
+    // scope 外文件被改坏：同 scope 的窄检查仍可引用窄绿记录；无 scope 检查既不能复用窄记录，也不能复用已失效的全仓记录
+    fs.writeFileSync(path.join(repo, 'outside.js'), 'export const outside = BROKEN\n')
+    const stillNarrow = planVerification({ ledger, cwd: repo, commands: [{ command: cmd, scope: ['src'] }] })
+    assert.equal(stillNarrow[0].action, 'cite')
+    assert.equal(stillNarrow[0].cited.id, narrow.id, '窄 scope 内未变，同 scope 检查仍命中窄记录')
+    const noScopeAfter = planVerification({ ledger, cwd: repo, commands: [cmd] })
+    assert.equal(noScopeAfter[0].action, 'run', 'scope 外改动后无 scope 检查必须真跑，假绿不得进入结论')
+    assert.equal(noScopeAfter[0].cited, null)
+
+    // 全仓重新真跑并记绿后：窄 scope 的当前检查可引用覆盖更广的全仓记录
+    const { results: fullRerun } = await runVerification({
+      ledger,
+      cwd: repo,
+      task: 'task-v2',
+      commands: [cmd],
+      execute: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+    })
+    assert.equal(fullRerun[0].ran, true)
+    const freshFull = fullRerun[0].entry
+    assert.deepEqual(freshFull.scope, [])
+    assert.notEqual(freshFull.id, fullGreen.id)
+    const narrowCitesFull = planVerification({ ledger, cwd: repo, commands: [{ command: cmd, scope: ['src'] }] })
+    assert.equal(narrowCitesFull[0].action, 'cite', '全仓绿记录覆盖更广，可被带 scope 的当前检查引用')
+    assert.equal(narrowCitesFull[0].cited.id, freshFull.id)
+    assert.deepEqual(narrowCitesFull[0].cited.scope, [])
   })
 })
 
