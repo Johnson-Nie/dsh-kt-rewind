@@ -47,6 +47,7 @@ function makeEnv({ engineConfig = {}, header = { config: { provider: 'route-p', 
     async summarize(input, agent, signal) {
       native.calls += 1
       native.lastArgs = [input, agent, signal]
+      if (agent && typeof agent === 'object') agent.__readConfig = { thresholdRatio: this.config.thresholdRatio, headroomTokens: this.config.headroomTokens }
       return { summary: [{ type: 'text', text: 'NATIVE-SUMMARY' }], rawOutput: [{ type: 'text', text: 'NATIVE-SUMMARY' }], llmStreamCall: true, provider: 'native', model: 'native' }
     },
   }
@@ -529,7 +530,6 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-compact-multiwindow-'))
     t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
     const env = makeEnv({ engineConfig: { thresholdRatio: 0.8, headroomTokens: 65536, retainRatio: 0.16, maxTokens: 65536 } })
-    const originalConfig = env.engine.config
     let listScans = 0
     const windows = new Map([['s-128k', 128000], ['s-200k', 200000]])
     env.ctx.sessions = {
@@ -537,22 +537,26 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
     }
     const baseGet = env.ctx.get.bind(env.ctx)
     env.ctx.get = name => (name === 'tokenMeter'
-      ? { contextPressure: session => ({ contextWindow: windows.get(session.id) }) }
+      ? { estimateMessage: () => 0, contextPressure: session => ({ contextWindow: windows.get(session.id) }) }
       : baseGet(name))
-    const live = { compactReplaceNative: true, compactThresholdTokens: 100000, compactThresholdPercent: 0 }
+    const live = { compactReplaceNative: false, compactThresholdTokens: 100000, compactThresholdPercent: 0 }
     const handle = installCompactionOverride({ ctx: env.ctx, getLive: () => live, dataDirOf: () => dataDir, warn: () => {} })
     t.after(() => handle.dispose())
 
-    assert.equal(typeof handle.setActiveContextWindow, 'function')
-    handle.setActiveContextWindow('s-128k', 128000)
-    assert.equal(env.engine.config.thresholdRatio, 100000 / 128000)
-    assert.equal(env.engine.config.headroomTokens, 16384)
-    handle.setActiveContextWindow('s-200k', 200000)
-    assert.equal(env.engine.config.thresholdRatio, 0.5)
-    handle.setActiveContextWindow('s-128k', 128000)
-    assert.equal(env.engine.config.thresholdRatio, 100000 / 128000, '交替回 128k 会话时不得串用 200k 窗口')
-    handle.setActiveContextWindow('s-128k', undefined)
-    assert.equal(env.engine.config, originalConfig, '窗口未知时降级原生，不猜测')
+    const makeAgentFor = (id) => ({ ...env.agent, session: { ...env.agent.session, id, snapshotEvents: () => [] } })
+    const a1 = makeAgentFor('s-128k')
+    await env.engine.summarize(env.input, a1)
+    assert.equal(a1.__readConfig.thresholdRatio, 100000 / 128000, '128k 会话按 128k 窗口换算')
+    assert.equal(a1.__readConfig.headroomTokens, 16384)
+    const a2 = makeAgentFor('s-200k')
+    await env.engine.summarize(env.input, a2)
+    assert.equal(a2.__readConfig.thresholdRatio, 0.5)
+    const a3 = makeAgentFor('s-128k')
+    await env.engine.summarize(env.input, a3)
+    assert.equal(a3.__readConfig.thresholdRatio, 100000 / 128000, '交替回 128k 会话时不得串用 200k 窗口')
+    const unknown = makeAgentFor('s-unknown')
+    await env.engine.summarize(env.input, unknown)
+    assert.equal(unknown.__readConfig.thresholdRatio, 0.8, '窗口未知时降级原生，不猜测')
     assert.equal(listScans, 0, 'config getter 不得全量扫描会话')
   })
 

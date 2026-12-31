@@ -433,7 +433,13 @@ const TOOL_DIGEST_SYSTEM_PROMPT = [
 export async function condenseToolOutputOnce({ llm, selection, seq, text, timeoutMs, sessionId, signal, maxInputTokens }) {
   const cleaned = cleanPromptText(text, { untrusted: true })
   const chars = Array.from(cleaned).length
-  const estimatedTokens = chars // 中文按 1 字/ token 保守上界估计，避免整条超窗原文直接送模型
+  let cjkChars = 0
+  let otherChars = 0
+  for (const ch of cleaned) {
+    if ((ch.codePointAt(0) ?? 0) > 0x2E7F) cjkChars += 1
+    else otherChars += 1
+  }
+  const estimatedTokens = cjkChars + Math.ceil(otherChars * 0.35) + 200
   if (Number.isFinite(maxInputTokens) && maxInputTokens > 0 && estimatedTokens > maxInputTokens) {
     return { ok: false, error: `工具输出原文约 ${estimatedTokens} token，超过单条压缩可用窗口 ${maxInputTokens} token，未压缩` }
   }
@@ -519,12 +525,18 @@ async function executeSummaryKernel({
 
   // 只取旧摘要的 7 段正文：去掉外层追加的硬规则/机械清单/元数据块（结构切割，不用正则），避免二次压缩重复叠加。
   const stripCompactExtras = (value) => {
-    let text = String(value ?? '')
-    for (const marker of ['<user-hard-rules>', '<active-tasks>', '<read-files>', '<modified-files>', '<files-read>', '<!-- kt-rewind-meta:']) {
-      const idx = text.indexOf(marker)
-      if (idx >= 0) text = text.slice(0, idx)
+    const lines = String(value ?? '').split('\n')
+    let lastHeadingLine = -1
+    for (let i = 0; i < lines.length; i += 1) {
+      if (SUMMARY_SECTION_HEADINGS.includes(lines[i].trim())) lastHeadingLine = i
     }
-    return text.trim()
+    if (lastHeadingLine < 0) return String(value ?? '').trim()
+    const markers = ['<user-hard-rules>', '<active-tasks>', '<read-files>', '<modified-files>', '<files-read>', '<!-- kt-rewind-meta:']
+    for (let i = lastHeadingLine + 1; i < lines.length; i += 1) {
+      const trimmed = lines[i].trimStart()
+      if (markers.some(marker => trimmed.startsWith(marker))) return lines.slice(0, i).join('\n').trim()
+    }
+    return String(value ?? '').trim()
   }
 
   // 提取上一轮摘要（显式 previousSummary 优先，否则取最后一个旧 <compacted-summary>/compact 节点）

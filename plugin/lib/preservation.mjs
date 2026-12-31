@@ -1,4 +1,4 @@
-// lib/preservation.mjs — 引擎级确定性保留：显式必须保留标记、既有工作规则、工具输出摘要裁剪。
+// lib/preservation.mjs — 引擎级确定性保留：显式必须保留标记与旧文档受保护节的机械提取（保留项/硬规则全文带入，不按预算裁切）。
 //
 // 语义分层：
 // - 自然语言里的强调（“这个很重要，别动”“一字不能改”“硬性要求”等）由压缩模型按指南语义判断并逐字写入；
@@ -8,9 +8,8 @@
 // 所有保留内容受总字符预算约束（优先最新项），超出预算时保留截断标记与原文检索提示。
 
 import { COMPACT_SOURCE_KIND } from './constants.mjs'
+import { hasExplicitKeepLine, isGeneratedContextText } from './generated-docs.mjs'
 
-// 用户显式标记：行首（允许空白和可选列表符号）以「必须保留：」「MUST KEEP:」等开头。
-const EXPLICIT_KEEP_MARKER = /^[ \t]*(?:[-*+•]\s+|\d+[.)]\s+)?(?:必须保留\s*[:：]|MUST[\s-]KEEP\s*[:：])/imu
 
 const SUMMARY_MARKERS = [
   '<compacted-summary>',
@@ -52,7 +51,7 @@ export function contentText(content) {
  */
 function isSummaryLike(text) {
   if (SUMMARY_MARKERS.some(marker => text.includes(marker))) return true
-  return looksGeneratedDoc(text)
+  return isGeneratedContextText(text)
 }
 
 /**
@@ -168,22 +167,10 @@ export function stripHandoffPersonaSections(text) {
   return String(text ?? '').trim()
 }
 
-const SUMMARY_HEADINGS = ['## Task Overview', '## Progress', '## 技术约束与决策', '## Errors & Fixes', '## Active Context', '## Next Steps', '## Commitments & Constraints']
-
-function looksGeneratedDoc(text) {
-  const source = String(text ?? '')
-  const trimmed = source.trimStart()
-  if (trimmed.startsWith('<compacted-summary>') || source.includes('</compacted-summary>')) return true
-  if (trimmed.startsWith('## 交接') && source.includes('来源会话 ID：')) return true
-  let n = 0
-  for (const heading of SUMMARY_HEADINGS) if (source.includes(heading)) n += 1
-  return n >= 5
-}
-
 export function hasExplicitKeepMarker(text) {
   const source = String(text ?? '')
-  if (looksGeneratedDoc(source)) return false
-  return EXPLICIT_KEEP_MARKER.test(source)
+  if (isGeneratedContextText(source)) return false
+  return hasExplicitKeepLine(source)
 }
 
 /** 保留签名但不再裁切工具输出：原样返回全文（超长输出由证据视图整条未纳入提示处理）。 */

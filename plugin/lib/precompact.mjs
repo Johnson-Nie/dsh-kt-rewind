@@ -39,7 +39,7 @@ export function measureContextTokens(tokenMeter, session) {
   if (!tokenMeter || !session || typeof session !== 'object') return undefined
   const key = surfaceKeyOf(session)
   const cached = tokenMeasurementCache.get(session)
-  if (cached && cached.key === key) return cached.value
+  if (cached && cached.key === key && cached.meter === tokenMeter) return cached.value
   let value
   try {
     if (typeof tokenMeter.measure === 'function') value = tokenMeter.measure(session)
@@ -49,7 +49,8 @@ export function measureContextTokens(tokenMeter, session) {
       if (typeof tokenMeter.contextPressure === 'function') value = tokenMeter.contextPressure(session)
     } catch { /* 降级为空 */ }
   }
-  tokenMeasurementCache.set(session, { key, value })
+  if (value && typeof value === 'object') tokenMeasurementCache.set(session, { key, value, meter: tokenMeter })
+  else tokenMeasurementCache.delete(session)
   return value
 }
 

@@ -1,5 +1,53 @@
 // lib/preserve-blocks.mjs — 用户硬规则原话区块 + 代码机械实时清单（纯函数，零宿主副作用、零文件写入、零 LLM 调用）。
-import { SUMMARY_SECTION_HEADINGS } from './trajectory.mjs'
+import { hasExplicitKeepLine, isGeneratedContextText } from './generated-docs.mjs'
+export { hasExplicitKeepLine, isGeneratedContextText }
+
+function isRealUserEvent(event) {
+  return event?.type === 'user/message' && event?.data?.source?.kind === 'user'
+}
+
+function userTextOf(event) {
+  const content = event?.data?.content ?? event?.data?.message?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.filter(block => block && block.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n')
+}
+
+function isCompactSummaryEvent(event) {
+  if (event?.type !== 'user/message') return false
+  const kind = String(event?.data?.source?.kind ?? '')
+  return kind === 'compact-checkpoint' || kind.includes('compact')
+}
+
+function textFromBlocks(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts = []
+  for (const block of content) {
+    if (block && block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+    else if (block && block.type === 'tool-call') parts.push(JSON.stringify(block.arguments ?? block.args ?? {}))
+    else if (block && block.type === 'tool-result') parts.push(textFromBlocks(block.content ?? block.text ?? ''))
+  }
+  return parts.join('\n')
+}
+
+function putCandidate(entriesByText, text, seq, origin) {
+  const trimmed = String(text ?? '').trim()
+  if (trimmed === '') return null
+  const key = trimmed.replace(/\s+/gu, ' ')
+  const existing = entriesByText.get(key)
+  if (existing) {
+    if (typeof seq === 'number' && (existing.seq === null || typeof existing.seq !== 'number' || seq < existing.seq)) {
+      existing.seq = seq
+      existing.origin = origin
+    }
+    return existing
+  }
+  const entry = { text: trimmed, seq: typeof seq === 'number' ? seq : null, origin }
+  entriesByText.set(key, entry)
+  return entry
+}
+
 
 export const KT_META_COMMENT_PREFIX = '<!-- kt-rewind-meta:'
 const META_COMMENT_RE = /<!-- kt-rewind-meta:(\{[\s\S]*?\})\s*-->/g
@@ -29,85 +77,6 @@ export function stripMetaComment(text) {
   return typeof text === 'string' ? text.replace(META_COMMENT_TAIL_RE, '') : ''
 }
 
-/**
- * 判断文本是否为程序生成的上下文文档（旧压缩摘要 / 新会话首条交接文档），避免把交接正文、旧摘要误当成用户亲口首条消息/硬规则。
- * 纯字符串结构判断，不用正则。
- */
-export function isGeneratedContextText(text) {
-  const source = String(text ?? '').trimStart()
-  if (source === '') return false
-  if (source.startsWith('<compacted-summary>') || source.includes('</compacted-summary>')) return true
-  if (source.startsWith('## 交接') && source.includes('来源会话 ID：')) return true
-  let headings = 0
-  for (const heading of SUMMARY_SECTION_HEADINGS) if (source.includes(heading)) headings += 1
-  return headings >= 5
-}
-
-/**
- * 仅认显式行首标记的用户原话（必须保留：/MUST KEEP:）；不做关键词/语义猜测，避免把普通引用、开场模板或系统提示词误判为硬规则。
- * @param {string} text
- * @returns {boolean}
- */
-export function hasExplicitKeepLine(text) {
-  if (typeof text !== 'string') return false
-  for (const rawLine of text.split('\n')) {
-    let t = rawLine.trim()
-    // 跳过行首列表符号（- * + • 或 1. / 1)）——纯字符判断，不用正则。
-    if (t !== '' && ('-*+•'.includes(t[0])) && (t[1] === ' ' || t[1] === '\t')) t = t.slice(1).trimStart()
-    else {
-      let i = 0
-      while (i < t.length && t[i] >= '0' && t[i] <= '9') i += 1
-      if (i > 0 && (t[i] === '.' || t[i] === ')' || t[i] === '）') && (t[i + 1] === ' ' || t[i + 1] === '\t')) t = t.slice(i + 1).trimStart()
-    }
-    const upper = t.toUpperCase()
-    const hasColonAfter = (word) => {
-      if (!upper.startsWith(word)) return false
-      let j = word.length
-      while (j < upper.length && (upper[j] === ' ' || upper[j] === '\t')) j += 1
-      return upper[j] === ':' || upper[j] === '：'
-    }
-    if (t.startsWith('必须保留') && hasColonAfter('必须保留')) return true
-    if (hasColonAfter('MUST KEEP') || hasColonAfter('MUST-KEEP')) return true
-  }
-  return false
-}
-
-function textFromBlocks(content) {
-  if (!Array.isArray(content)) return ''
-  const parts = []
-  for (const block of content) {
-    if (block && block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
-  }
-  return parts.join('\n')
-}
-
-function userTextOf(event) {
-  return textFromBlocks(event?.data?.content)
-}
-
-function isRealUserEvent(event) {
-  return event?.type === 'user/message' && event?.data?.source?.kind === 'user'
-}
-
-function isCompactSummaryEvent(event) {
-  return event?.type === 'user/message' && String(event?.data?.source?.kind ?? '').includes('compact')
-}
-
-function putCandidate(map, text, seq, kind) {
-  const existing = map.get(text)
-  if (!existing) {
-    const entry = { text, seq: typeof seq === 'number' ? seq : null, kind }
-    map.set(text, entry)
-    return entry
-  }
-  if (typeof seq === 'number') existing.seq = existing.seq === null ? seq : Math.min(existing.seq, seq)
-  return existing
-}
-
-/**
- * 汇总用户硬规则原话区块：focus + 首条真实用户消息 + 硬规则消息 + 仍挂在 surface 上的压缩文档 ruleSeqs 回源。
- * 整条按预算装填（不剪半句），输出按原始时间顺序（focus 在最前）。
- */
 export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focus = '' } = {}) {
   const eventBySeq = new Map()
   for (const event of Array.isArray(allEvents) ? allEvents : []) {

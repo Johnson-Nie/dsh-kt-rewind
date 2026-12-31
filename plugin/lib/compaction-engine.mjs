@@ -273,7 +273,6 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
   // 各会话 contextWindow：由 agent/pre-step 的 precompactTick 按 sessionId 就地写入，
   // 避免在 config getter 里全量扫描会话、或在主/子会话交替时串用另一个会话的窗口。
   const activeContextWindows = new Map()
-  let activeConfigSessionId
   // 按会话隔离压缩阈值窗口：用 AsyncLocalStorage 把当前宿主方法调用的会话 ID 绑定到整条异步调用链，
   // config getter 只读本调用链的会话窗口，不再依赖“最近一次 pre-step”的全局值。
   const sessionALS = new AsyncLocalStorage()
@@ -282,10 +281,8 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
     const id = sessionId === undefined || sessionId === null ? undefined : String(sessionId)
     if (Number.isFinite(window) && window > 0 && id !== undefined) {
       activeContextWindows.set(id, window)
-      activeConfigSessionId = id
     } else {
       if (id !== undefined) activeContextWindows.delete(id)
-      if (activeConfigSessionId === id) activeConfigSessionId = undefined
     }
   }
   const warnNoEngineOnce = (message) => {
@@ -512,7 +509,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         if (percent <= 0 && tokens <= 0) return baseConfig
         // 绝对阈值按当前触发会话窗口换算；窗口未知时降级原生，不猜测。
         const storeSessionId = sessionALS.getStore()
-        const configSessionId = typeof storeSessionId === 'string' && storeSessionId !== '' ? storeSessionId : activeConfigSessionId
+        const configSessionId = typeof storeSessionId === 'string' && storeSessionId !== '' ? storeSessionId : undefined
         const window = tokens > 0 && configSessionId !== undefined ? (activeContextWindows.get(configSessionId) ?? 0) : 0
         const key = `${configSessionId ?? ''}:${percent}:${tokens}:${window}:${String(baseConfig?.thresholdRatio)}`
         if (configCache.key !== key) {
@@ -543,7 +540,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         wrapCompactionMethod(engine, 'compactIfNeeded', methodPatches)
         wrapCompactionMethod(engine, 'compactPressure', methodPatches)
         wrapCompactionMethod(engine, 'compactStepPressure', methodPatches)
-        patched.set(engine, { original, wrapper, hadOwn, configDescriptor, configOverridden, methodPatches })
+        patched.set(engine, { original, wrapper, hadOwn, configDescriptor, configOverridden, methodPatches, latestConfig: () => baseConfig })
       } catch (error) {
         try {
           if (engine.summarize === wrapper) {
@@ -576,11 +573,18 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
     for (const [engine, entry] of patched) {
       try {
         if (engine[PATCH_MARK] === entry.wrapper) {
-          if (entry.hadOwn) engine.summarize = entry.original
-          else delete engine.summarize
+          if (engine.summarize === entry.wrapper) {
+            if (entry.hadOwn) engine.summarize = entry.original
+            else delete engine.summarize
+          }
           if (entry.configOverridden) {
-            if (entry.configDescriptor !== undefined) Object.defineProperty(engine, 'config', entry.configDescriptor)
-            else delete engine.config
+            if (entry.configDescriptor !== undefined) {
+              if (entry.configDescriptor.get === undefined && 'value' in entry.configDescriptor && typeof entry.latestConfig === 'function') {
+                Object.defineProperty(engine, 'config', { ...entry.configDescriptor, value: entry.latestConfig() })
+              } else {
+                Object.defineProperty(engine, 'config', entry.configDescriptor)
+              }
+            } else delete engine.config
           }
           for (const patch of entry.methodPatches ?? []) {
             try {
