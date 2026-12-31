@@ -44,7 +44,7 @@ function leadContextText(stateDir, cliPath, modelScenariosText) {
     `- 状态目录：${stateDir}`,
     `- 共享验证台账：${squadLedgerPathFromDir(stateDir)}（你只读；子代理用 CLI 读写）`,
     `- 台账 CLI：${cliPath}`,
-    '- Worktree 隔离：写任务（write_scopes 非空）在 team_task_create 时自动建独立 worktree，返回结果里附 worktree 路径与分支；派单给 subagent 时必须传 `cwd: "<该任务的 worktree 路径>"`，否则插件会拒绝提到任务号的派单（主工作区不被成员改动污染）。只读任务（write_scopes 为空）不建 worktree，共享工作区只读。',
+    '- Worktree 隔离：写任务（write_scopes 非空）在 team_task_create 时自动建独立 worktree，返回结果里附 worktree 路径与分支；只要小队存在活跃写任务 worktree，所有派生工具（subagent / subagent_fork / subagent_codex / subagent_claude_code）都必须显式传 `cwd` 指向某个活跃 worktree（或其子目录），否则插件拒绝派单（主工作区不被成员改动污染；不再按提示词是否提到任务号判断，只读任务不建 worktree）。无活跃写任务时按普通规则放行；只读任务（write_scopes 为空）不建 worktree，共享工作区只读。',
     '- 写任务完成流程：成员回报后调用 `squad_worktree` 工具（action="diffstat"）看相对派单 base 的完整 diffstat → action="merge" 合并，或 action="rework" 退回同一 worktree/成员会话返工，或 action="discard" 丢弃。合并冲突时主工作区保留冲突现场（MERGE_HEAD），worktree 与分支保留：可让人在 main 解决并 git add 后再 action="merge" 继续，或 action="abort" 中止合并（保留成员改动），或 rework / discard。合并或丢弃后插件自动清理 worktree 与分支。',
     '- 非 git 工作区：team_task_create 返回里会明示降级为 write_scopes 软约束（没有隔离 worktree），派单时按互不重叠的写范围分工。',
     ...(typeof modelScenariosText === 'string' && modelScenariosText ? ['', modelScenariosText] : []),

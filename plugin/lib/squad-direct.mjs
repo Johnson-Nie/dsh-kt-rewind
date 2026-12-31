@@ -4,7 +4,7 @@
 // - 用户到子代理的权威投递入口是 `ctx.subagents.prompt({requestId, childSessionId, delivery, content})`，
 //   事件来源为人类用户；`send_message` 只服务有 caller 的 agent（根会话/host 不能凭空生成 sender）。
 // - 任务板没有独立评论区，留痕追加到该成员进行中任务的描述尾部（见 squad-board-trace.mjs）。
-// - board 成员行 UI 在 client/index.js（本轮禁止改动）；这里交付纯函数 + view-model，接线说明见报告。
+// - board 成员行 UI 已接入 client/src/33b-squad-board.js，经 tidyCall op squadDirectSend 调用本模块的投递/留痕 helper。
 
 import { randomUUID } from 'node:crypto'
 import { appendTraceToBoard, formatBoardTrace } from './squad-board-trace.mjs'

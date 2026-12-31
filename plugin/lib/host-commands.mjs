@@ -177,7 +177,7 @@ export function createHostCommands(deps) {
 
     // 5b) Typert Remote 服务
     const remoteOk = ctx.get('ktRewind') !== undefined
-    item(remoteOk, 'remote service', remoteOk ? 'ktRewind (13 methods: listCheckpoints/rewindTo/retryTurn/deleteMessage/deleteTurn/withdrawMessage/undo/handoffSession/handoffOptions/handoffSessionWithOptions/tidyGet/tidySavePolicy/tidyCall)' : 'ktRewind service missing')
+    item(remoteOk, 'remote service', remoteOk ? 'ktRewind (14 methods: listCheckpoints/rewindTo/retryTurn/deleteMessage/deleteTurn/withdrawMessage/undo/handoffSession/handoffOptions/handoffSessionWithOptions/tidyGet/tidySavePolicy/tidyCall/compactCancel)' : 'ktRewind service missing')
 
     // 6) 归档目录可写
     let archiveOk = false
