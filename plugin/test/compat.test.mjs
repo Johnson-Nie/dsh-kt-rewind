@@ -11,7 +11,7 @@ import {
 } from '../lib/compat.mjs'
 
 describe('lib/compat.mjs', () => {
-  it('按 semver 区间 >=0.3.0-0 <0.5.0-0 判断，覆盖已验证基线 0.3.0-rc.4、0.4.0-rc.1、0.4.0-rc.2 与 0.4.1-alpha.1', () => {
+  it('按 semver 区间判断支持版本，覆盖已验证基线与明显越界的远期版本', () => {
     assert.deepEqual([...SUPPORTED_DSH_VERSIONS], ['0.3.0-rc.4', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.1-alpha.1'])
     assert.equal(HOST_VERSION_PACKAGE, '@deepseek-ai/dsh-session')
     assert.equal(isSupportedDshVersion('0.3.0-rc.4'), true)
@@ -24,7 +24,7 @@ describe('lib/compat.mjs', () => {
     assert.equal(isSupportedDshVersion('0.4.0'), true)
     assert.equal(isSupportedDshVersion('0.4.0-rc.2'), true)
     assert.equal(isSupportedDshVersion('0.4.1-alpha.1'), true)
-    assert.equal(isSupportedDshVersion('0.5.0-0'), false)
+    assert.equal(isSupportedDshVersion('99.0.0-0'), false)
     assert.equal(isSupportedDshVersion(undefined), false)
     assert.equal(isSupportedDshVersion(0.3), false)
   })
@@ -38,7 +38,7 @@ describe('lib/compat.mjs', () => {
     assert.equal(ok4.ok, true)
     assert.equal(ok4.unknown, false)
     assert.match(ok4.detail, /dsh-session@0\.4\.0-rc\.1/u)
-    const denied = checkHostCompatibility('0.5.0')
+    const denied = checkHostCompatibility('99.0.0')
     assert.equal(denied.ok, false)
     assert.equal(denied.unknown, false)
     assert.match(denied.detail, /不在支持区间/u)

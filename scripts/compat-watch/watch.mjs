@@ -478,6 +478,15 @@ async function runPipeline(candidate, { baseline, oldVersion, meta, args, compat
   for (const file of ['package.json', 'package-lock.json']) {
     cpSync(path.join(REPO, 'plugin', file), path.join(oldHostDir, file))
   }
+  // 旧宿主副本装的是基线依赖，版本钉死断言必须改回 baseline（只改旧宿主副本，不影响 workDir 的候选版本断言）。
+  try {
+    const oldCompatTestPath = path.join(oldHostDir, 'test/compat.test.mjs')
+    const oldCompatSource = readFileSync(oldCompatTestPath, 'utf8')
+    const oldPinned = updateCompatTestPin(oldCompatSource, { baseline: candidate, candidate: baseline })
+    if (oldPinned !== oldCompatSource) writeFileSync(oldCompatTestPath, oldPinned)
+  } catch (error) {
+    log(`旧宿主 compat 版本断言回置失败：${error.message}`)
+  }
   const oldInstall = sh('npm', ['ci', '--no-audit', '--no-fund'], { cwd: oldHostDir, timeoutMs: NPM_TIMEOUT })
   saveLog('npm-install-old-host.log', oldInstall.output)
   let oldVerify = oldInstall.ok
