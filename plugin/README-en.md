@@ -1,13 +1,10 @@
-# KT Rewind (dsh-kt-rewind)
+# KT Rewind · Context Window Management (dsh-kt-rewind)
 
-A pure DSH plugin for conversation context: in-place rewind, message deletion, compaction, handoff, and old-session tidy.
+Context window management for DeepSeek Harness (DSH): in-place rewind and deletion, compaction takeover, conversation handoff, and old-session tidy. Not file recovery: unlike SiriLee/dsh-rewind-style workspace file restore, it manages only model-visible context — proactive compaction takeover, hard-rule preservation, evidence recall, squad collaboration. The plugin itself never touches workspace files, git, or host code; the only host-config exception is explicitly enabling `subagentModelSync`. The sole controlled workspace/git exception is squad mode — write tasks in a git workspace use an isolated worktree on a temporary branch that the lead merges or cleans up, and only the squad lead may use controlled `subagent_fork` (members and normal mode cannot). See the boundary note under Configuration.
 
 ## Install & upgrade
 
-```sh
-dsh plugin --profile desktop add dsh-kt-rewind@latest
-# Use --profile web for Web; restart DSH to load the changes
-```
+See [Install & upgrade](README.md#安装与升级) — the single place where install/upgrade commands are maintained.
 
 ## Quick start
 
@@ -40,13 +37,19 @@ Compaction uses a 7-section handoff summary skeleton and an absolute threshold r
 
 `subagentModelSync` defaults to `off` (Settings → "对话整理" → "智能压缩" → "子 agent 模型授权"). Setting `mirror` or `prune-only` widens the models available to subagents and persists the allowlist to the profile patch; disabling sync or uninstalling does not restore the previous manual list. See [subagent model sync](docs/subagent-model-sync.md).
 
-Only conversation messages and the plugin's own data directory are touched — no workspace files, git, or host code. `subagentModelSync` is the sole exception.
+Boundary: the plugin itself touches only conversation messages, UI state, and its own data directory — no workspace files, git, or host code. `subagentModelSync` is the only host-config exception: when you explicitly set it to `mirror` or `prune-only`, it persists the subagent `allowedModels` allowlist to the profile patch (never workspace files or git). The only controlled workspace/git exception is squad mode (a root session on the `squad` preset): dispatching a write task (non-empty `write_scopes` in a git workspace) creates an isolated worktree on a temporary `squad/<taskId>` branch after `team_task_create`; changes are committed inside the worktree, and the lead may merge back with `git merge --no-ff`, abort a conflicted merge with `git merge --abort` (member changes stay on the worktree and branch), or discard the task and clean up the worktree/branch (`worktree remove` / `branch -D`). Read-only tasks (empty `write_scopes`) create no worktree or branch; non-git workspaces degrade to soft `write_scopes` constraints with no git operations. In the same controlled mode only the squad lead may call `subagent_fork` (depth 1; members stay forbidden). Normal mode creates no worktree or branch, makes no git changes, and exposes no controlled fork.
+
+## Benchmark: proactive long-context compaction
+
+![Proactive long-context compaction benchmark](https://raw.githubusercontent.com/Johnson-Nie/dsh-kt-rewind/main/docs/assets/compaction-benchmark-subq.png)
+
+A multi-tool project workload on SubQ Savant 1.4 Free (4M context window): across 142M–184M cumulative processed tokens and multiple proactive handoff compactions, the per-request context peak stayed under 380K tokens while the initial system prompt and core working rules were preserved in full.
 
 ## Compatibility & license
 
-- Verified hosts: DSH `0.3.0-rc.4`, `0.4.0-rc.1`, `0.4.0-rc.2`, `0.4.1-alpha.1` (Node 24, macOS); run `/kt-rewind selfcheck` after upgrading DSH. See [compatibility](docs/compatibility.md).
+- Supported DSH range, verified hosts, environment requirements, and post-upgrade checks: see [compatibility](docs/compatibility.md) (single source; not duplicated here).
 - License: Apache-2.0 (see [LICENSE](LICENSE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 ## Repository & feedback
 
-[GitHub repository](https://github.com/Johnson-Nie/dsh-kt-rewind) · [Report an issue](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new)
+[GitHub repository](https://github.com/Johnson-Nie/dsh-kt-rewind) · [Changelog](https://github.com/Johnson-Nie/dsh-kt-rewind/blob/main/CHANGELOG.md) · [Report an issue](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new)

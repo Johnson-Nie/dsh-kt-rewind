@@ -41,13 +41,14 @@ function makeAgent({ preset = 'squad', depth = 0, parentSession, withSystemPromp
   }
 }
 
-function makeHostCtx({ presetMap, agentsList = [], listeners = new Map() } = {}) {
+function makeHostCtx({ presetMap, agentsList = [], listeners = new Map(), services = {} } = {}) {
   const agentsSvc = { list: () => agentsList }
   const presetsSvc = { composedPreset: (agentCtx) => presetMap.get(agentCtx) }
   const ctx = {
     get(service) {
       if (service === 'agentPresets') return presetsSvc
       if (service === 'agents') return agentsSvc
+      if (Object.prototype.hasOwnProperty.call(services, service)) return services[service]
       return undefined
     },
     on(event, fn) {
@@ -67,10 +68,10 @@ function makeHostCtx({ presetMap, agentsList = [], listeners = new Map() } = {})
     logger: { warn() {} },
   }
   const hostCtxState = { service: undefined, cleanups: [] }
-  const callLeaf = async (name, agent) => {
+  const callLeaf = async (name, agent, args) => {
     const next = async () => ({ kind: 'allow' })
     for (const fn of (listeners.get('tools/pre-execute') || [])) {
-      const res = await fn({ name, agent }, next)
+      const res = await fn({ name, agent, arguments: args }, next)
       if (res && res.kind !== 'allow') return res
     }
     return { kind: 'allow' }
@@ -125,14 +126,23 @@ describe('buildSquadPresetDefinition', () => {
 
     const subagent = def.plugins.find((p) => p.id === 'tool-subagent')
     assert.equal(subagent.config.agentPreset, 'engineer')
-    assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer', 'writer'])
+    assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer', 'writer', 'verifier'])
     assert.equal(subagent.config.maxDepth, 1)
-    // 从宿主 standard 预设派生：新宿主插件保留、fork 被去掉、插件管理被禁、!!js 表达式节点原样保留
+    // 从宿主 standard 预设派生：新宿主插件保留、fork 受控开启、插件管理被禁、!!js 表达式节点原样保留
     const ids = def.plugins.map((p) => p.id)
     for (const id of ['progress-updates', 'tool-schedule', 'tool-cordis', 'tool-document', 'skill-filesystem', 'tool-subagent-control']) {
       assert.ok(ids.includes(id), `derived preset must keep host standard row: ${id}`)
     }
-    assert.equal(ids.includes('tool-subagent-fork'), false, 'fork row must be removed from squad preset')
+    // 受控 fork：只给队长（squad 预设）提供 subagent_fork，maxDepth=1 防 fork 再 fork，不带预设选择参数
+    const fork = def.plugins.find((p) => p.id === 'tool-subagent-fork')
+    assert.ok(fork, 'fork row must be present (controlled) in squad preset')
+    assert.equal(fork.config.provider, 'fork')
+    assert.equal(fork.config.toolName, 'subagent_fork')
+    assert.equal(fork.config.maxDepth, 1)
+    assert.equal(fork.config.agentPreset, undefined)
+    assert.equal(fork.config.allowedAgentPresets, undefined)
+    assert.equal(fork.config.modelSelection, false)
+    assert.equal(subagent.config.modelSelection, true, 'lead subagent tool must expose model args for scenario table')
     assert.equal(def.plugins.find((p) => p.id === 'tool-plugin-manager').disabled, true)
     assert.equal(def.plugins.find((p) => p.id === 'tool-subagent-control').config.interrupt, false)
     const skillDirs = def.plugins.find((p) => p.id === 'skill-filesystem').config.customSkillDirs
@@ -152,6 +162,7 @@ describe('buildSquadPresetDefinition', () => {
     const subagent = def.plugins.find((p) => p.id === 'tool-subagent')
     assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer'])
     assert.equal(def.plugins.find((p) => p.id === 'persona').config.prefix.includes("'writer'"), false)
+    assert.equal(def.plugins.find((p) => p.id === 'persona').config.prefix.includes('`agent_preset` 选 `verifier`'), false)
   })
 
   it('优先从宿主 readDocument("standard") 的 YAML 派生，只叠加小队差异', () => {
@@ -182,7 +193,10 @@ describe('buildSquadPresetDefinition', () => {
     const def = buildSquadPresetDefinition({ standardDocument: hostDoc })
     const ids = def.plugins.map((p) => p.id)
     assert.ok(ids.includes('host-only-row'), 'must derive from the live host standard document')
-    assert.equal(ids.includes('tool-subagent-fork'), false)
+    const hostFork = def.plugins.find((p) => p.id === 'tool-subagent-fork')
+    assert.ok(hostFork, 'controlled fork row derived from live host standard document')
+    assert.equal(hostFork.config.provider, 'fork')
+    assert.equal(hostFork.config.maxDepth, 1)
     assert.ok(ids.includes('lead-gate'))
     assert.equal(def.plugins.find((p) => p.id === 'persona').config.prefix.includes('HOST PERSONA'), false)
     assert.equal(def.plugins.find((p) => p.id === 'tool-plugin-manager').disabled, true)
@@ -240,6 +254,9 @@ describe('Host 层叶子约束与人设兜底（createSquadMode）', () => {
     assert.ok(memberSection.text.includes('team_task_update'))
     assert.ok(memberSection.text.includes('kt-squad'))
     assert.ok(memberSection.text.includes(path.join(dataDir, 'squad')))
+    assert.ok(memberSection.text.includes('覆盖范围不得小于原记录'))
+    assert.ok(memberSection.text.includes('check 与 record 的 --scope 用同一范围'))
+    assert.ok(memberSection.text.includes('当前 check 不带 --scope 或 scope 不同一律不复用'))
 
     const lead = makeAgent({ preset: 'squad', depth: 0, withSystemPrompt: true })
     presetMap.set(lead.ctx, 'squad')
@@ -248,6 +265,73 @@ describe('Host 层叶子约束与人设兜底（createSquadMode）', () => {
     assert.deepEqual(lead._sections.map((s) => s.name), ['squad:context'])
     assert.equal(lead._sections.some((s) => s.name === 'deployment:persona-prefix'), false)
     assert.equal(fs.existsSync(path.join(dataDir, 'squad', lead.session.header.id)), true)
+
+    await squad.dispose()
+  })
+
+  it('受控 fork：fork 子代理（继承 squad 预设）被覆写执行者人设，并受叶子约束禁止再派 subagent/subagent_fork', async () => {
+    const presetMap = new Map()
+    const h = makeHostCtx({ presetMap })
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'squad-fork-test-'))
+    const squad = createSquadMode({ ctx: h.ctx, dataDir })
+
+    const lead = makeAgent({ preset: 'squad', depth: 0, agentPresetHeader: 'squad' })
+    const forkChild = makeAgent({ preset: 'squad', depth: 1, parentSession: lead.session.header.id, agentPresetHeader: 'squad', withSystemPrompt: true })
+    presetMap.set(lead.ctx, 'squad')
+    presetMap.set(forkChild.ctx, 'squad')
+    h.ctx.get('agents').list = () => [lead, forkChild]
+
+    assert.equal(isSquadDescendant(h.ctx, forkChild), true, 'fork child inherits squad lineage')
+    h.emitCreated(forkChild)
+    await new Promise((resolve) => queueMicrotask(resolve))
+    const persona = forkChild._sections.find((s) => s.name === 'deployment:persona-prefix')
+    assert.ok(persona, 'Host persona fallback must override inherited squad persona for fork child')
+    assert.ok(persona.text.includes('leaf execution subagent'))
+    assert.equal(persona.text.includes('队长模式'), false)
+    assert.ok(forkChild._sections.some((s) => s.name === 'squad:member'))
+
+    assert.equal((await h.callLeaf('subagent', forkChild, {})).kind, 'deny', 'fork child cannot spawn')
+    assert.equal((await h.callLeaf('subagent_fork', forkChild, {})).kind, 'deny', 'fork child cannot fork again')
+    assert.equal((await h.callLeaf('bash', forkChild, {})).kind, 'allow')
+    // 队长根会话（非叶子）可以 fork，且 fork 工具不暴露模型参数
+    assert.equal((await h.callLeaf('subagent_fork', lead, {})).kind, 'allow')
+
+    await squad.dispose()
+  })
+
+  it('队长上下文注入模型场景表，白名单内路由放行、白名单外被门禁拒绝并明示自动降级为继承主对话', async () => {
+    const presetMap = new Map()
+    const selection = { allowedRoutes: () => [{ provider: 'strong-p', model: 'strong-m' }], defaultRoute: () => undefined }
+    const h = makeHostCtx({ presetMap, services: { subagentModelSelection: selection } })
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'squad-model-test-'))
+    const squad = createSquadMode({
+      ctx: h.ctx,
+      dataDir,
+      getLive: () => ({ squadModeEnabled: true, squadModelScenarios: JSON.stringify({
+        verify: { provider: 'strong-p', model: 'strong-m', reasoning_effort: 'high', description: '验证用强模型' },
+        batch: { provider: 'cheap-p', model: 'cheap-m', reasoning_effort: 'low', description: '批量用便宜模型' },
+      }) }),
+    })
+    const lead = makeAgent({ preset: 'squad', depth: 0, withSystemPrompt: true })
+    lead.model = { current: () => ({ provider: 'strong-p', model: 'strong-m' }) }
+    presetMap.set(lead.ctx, 'squad')
+    h.emitCreated(lead)
+    await new Promise((resolve) => queueMicrotask(resolve))
+    const contextText = lead._sections.find((s) => s.name === 'squad:context')?.text || ''
+    assert.ok(contextText.includes('模型场景表'))
+    assert.ok(contextText.includes('verify（验证用强模型）'))
+    assert.ok(contextText.includes('provider=strong-p，model=strong-m，reasoning_effort=high'))
+    assert.ok(contextText.includes('batch（批量用便宜模型）'))
+    assert.ok(contextText.includes('已降级为继承主对话'))
+
+    const allowed = await h.callLeaf('subagent', lead, { provider: 'strong-p', model: 'strong-m', reasoning_effort: 'high' })
+    assert.equal(allowed.kind, 'allow', 'whitelisted scenario route passes')
+    const denied = await h.callLeaf('subagent', lead, { provider: 'cheap-p', model: 'cheap-m', reasoning_effort: 'low' })
+    assert.equal(denied.kind, 'deny')
+    assert.ok(denied.reason.includes('已自动降级为继承主对话'))
+    assert.ok(denied.reason.includes('strong-p/strong-m'))
+    const inherit = await h.callLeaf('subagent', lead, {})
+    assert.equal(inherit.kind, 'allow', 'omitting model args always inherited')
 
     await squad.dispose()
   })
@@ -378,6 +462,15 @@ describe('createSquadMode 释放子代理 systemPrompt 段（热重载不留旧�
 })
 
 describe('createSquadMode 预设注册生命周期', () => {
+  async function waitFor(predicate, timeoutMs = 1000) {
+    const started = Date.now()
+    while (Date.now() - started < timeoutMs) {
+      if (predicate()) return
+      await new Promise((resolve) => setTimeout(resolve, 2))
+    }
+    throw new Error('waitFor timeout')
+  }
+
   function registerCtx(service) {
     const listeners = new Map()
     let cleanup = null
@@ -405,10 +498,10 @@ describe('createSquadMode 预设注册生命周期', () => {
     }
     const { ctx } = registerCtx(service)
     const squad = createSquadMode({ ctx, warn: (m) => warnings.push(m), verifyDelayMs: 5 })
-    await new Promise((resolve) => setTimeout(resolve, 25))
+    await waitFor(() => squad.broken !== undefined)
 
     const subagent = seenDefs[0].plugins.find((p) => p.id === 'tool-subagent')
-    assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer'])
+    assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer', 'verifier'])
     assert.equal(squad.broken, 'tool-subagent failed to load')
     assert.ok(warnings.some((m) => m.includes('tool-subagent failed to load')))
 
@@ -429,7 +522,7 @@ describe('createSquadMode 预设注册生命周期', () => {
     }
     const { ctx } = registerCtx(service)
     const squad = createSquadMode({ ctx, verifyDelayMs: 50 })
-    await new Promise((resolve) => setTimeout(resolve, 15))
+    await waitFor(() => seenDefs.length > 0)
     assert.equal(reads, 1)
     assert.ok(seenDefs[0].plugins.some((p) => p.id === 'live-host-row'), 'must derive from live standard document')
     await squad.dispose()
@@ -443,7 +536,7 @@ describe('createSquadMode 预设注册生命周期', () => {
     }
     const { ctx: ctx2 } = registerCtx(failing)
     const squad2 = createSquadMode({ ctx: ctx2, warn: (m) => warnings.push(m), verifyDelayMs: 50 })
-    await new Promise((resolve) => setTimeout(resolve, 15))
+    await waitFor(() => warnings.some((m) => m.includes('回退内置快照')) && seenDefs2.length > 0)
     assert.ok(warnings.some((m) => m.includes('回退内置快照')))
     assert.ok(seenDefs2[0].plugins.some((p) => p.id === 'tool-schedule'), 'fallback snapshot must provide host standard rows')
     await squad2.dispose()
@@ -492,9 +585,10 @@ describe('createSquadMode 预设注册生命周期', () => {
       warn: (m) => warnings.push(m),
       verifyDelayMs: 1,
     })
-    await tick()
-    assert.equal(warnings.length, 1)
+    await waitFor(() => warnings.length >= 2)
+    assert.equal(warnings.length, 2, 'squad 与 verifier 两次注册各自独立告警，不互相吞掉')
     assert.match(warnings[0], /Duplicate agent preset: squad/)
+    assert.match(warnings[1], /verifier/)
     await squad.dispose()
   })
 })

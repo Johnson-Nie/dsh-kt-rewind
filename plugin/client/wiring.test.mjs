@@ -73,6 +73,7 @@ test('client plugin registers marker node, overlay, actions and mounts ktRewind 
     assert.ok(calls.slots.some((entry) => entry[0] === 'register' && entry[1] === 'conversation.chat.node' && entry[2] === 'kt-rewind-marker'))
     assert.ok(calls.slots.some((entry) => entry[0] === 'register' && entry[1] === 'conversation.chat.node' && entry[2] === 'kt-rewind-compact' && entry[3] === 'function'))
     assert.ok(calls.slots.some((entry) => entry[0] === 'register' && entry[1] === 'conversation.input.overlay' && entry[2] === 'kt-rewind-visibility'))
+    assert.ok(calls.slots.some((entry) => entry[0] === 'register' && entry[1] === 'conversation.composer.dock' && entry[2] === 'kt-compact-status' && entry[3] === 'function'))
     assert.ok(calls.slots.some((entry) => entry[0] === 'register' && entry[1] === 'conversation.chat.user-actions' && entry[2] === 'kt-rewind'))
     assert.ok(calls.slots.some((entry) => entry[0] === 'register' && entry[1] === 'conversation.chat.assistant-actions' && entry[2] === 'kt-rewind'))
     for (const id of ['kt-rewind-handoff', 'kt-rewind-protect', 'kt-rewind-archive', 'kt-rewind-trash']) {

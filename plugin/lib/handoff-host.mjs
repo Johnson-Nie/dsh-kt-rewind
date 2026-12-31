@@ -35,6 +35,7 @@ const HANDOFF_SUMMARY_MAX_WAIT_MS = 55_000
 const HANDOFF_SUMMARY_MAX_ATTEMPTS = 2
 
 const RETRYABLE_SUMMARY_CATEGORIES = new Set(['skeleton_failed', 'timeout', 'empty_summary', 'tool_call', 'max_tokens', 'model_failed'])
+const HANDOFF_SUMMARY_MIN_RETRY_MS = 10
 
 function isRetryableHandoffError(reason, signal) {
   return RETRYABLE_SUMMARY_CATEGORIES.has(classifySummaryFailure(reason, signal))
@@ -369,10 +370,12 @@ export function createHandoffHost(deps) {
         precompactSummary,
       })
       const deadline = started + summaryMaxWaitMs
-      while (attempts < HANDOFF_SUMMARY_MAX_ATTEMPTS && Date.now() < deadline) {
-        attempts += 1
+      while (attempts < HANDOFF_SUMMARY_MAX_ATTEMPTS) {
+        // 剩余预算只够几毫秒时不再开新尝试：定时器/时钟毫秒抖动会让“已耗尽”的预算看起来还剩 0–1ms，
+        // 导致超时用例在全量并发下偶发发出第 2 次调用。保留 ≥10ms 才重试（M-1 的 120ms 瞬态重试仍有 ~30ms 预算）。
         const remaining = Math.min(timeoutMs, deadline - Date.now())
-        if (remaining <= 0) break
+        if (remaining < HANDOFF_SUMMARY_MIN_RETRY_MS) break
+        attempts += 1
         try {
           const { llm, selection } = resolveHandoffSelection(3072)
           const result = await callSummaryModelOnce({

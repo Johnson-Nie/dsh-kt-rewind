@@ -21,6 +21,8 @@ export const SETTINGS_NS = 'kt-rewind'
 
 /** 回退标记事件的 source.kind（生产者自有格式，DSH format v4 接受）。 */
 export const MARKER_SOURCE_KIND = 'plugin:kt-rewind'
+/** 小队 Live board 快照记录：仅日志 ignorable 插件记录，供 projection.squad 重启折叠。 */
+export const SQUAD_RECORD_TYPE = 'plugin:kt-rewind/squad'
 /** 压缩交接文档替换事件的 source.kind（与回退标记区分：客户端按普通用户消息渲染文档）。 */
 export const COMPACT_SOURCE_KIND = 'plugin:kt-rewind-compact'
 /** 压缩交接工具名。 */
@@ -28,6 +30,8 @@ export const RECALL_TOOL_NAME = 'kt_recall'
 /** 交接自动打开用的仅日志插件记录类型（ignorable，不进模型可见 surface）。 */
 export const HANDOFF_RECORD_TYPE = 'plugin:kt-rewind/handoff'
 export const HIDE_RANGE_RECORD_TYPE = 'plugin:kt-rewind/hide-range'
+/** 压缩账目伴生记录（ignorable，仅日志）：{markerSeq,startSeq,endSeq,stats}，projection 折进 hidden 区间 stats。 */
+export const COMPACT_STATS_RECORD_TYPE = 'plugin:kt-rewind/compact-stats'
 /** 交接工具名。 */
 export const HANDOFF_TOOL_NAME = 'kt_handoff'
 
@@ -93,6 +97,10 @@ export const DEFAULTS = Object.freeze({
   TOOL_PRUNE_KEEP_TOKENS: 15000,
   TOOL_PRUNE_MIN_PRUNE_TOKENS: 8000,
   SQUAD_MODE_ENABLED: true,
+  SQUAD_MONITOR_ENABLED: true,
+  SQUAD_STALL_MINUTES: 10,
+  SQUAD_MONITOR_INTERVAL_MINUTES: 1,
+  SQUAD_MODEL_SCENARIOS: '',
   DIRECTOR_RECOVERY_ENABLED: true,
   SUBAGENT_MODEL_SYNC: 'off',
 })
@@ -111,6 +119,10 @@ export const LIMITS = Object.freeze({
   MAX_TIDY_DAYS: 3650,
   MIN_TIDY_INTERVAL_MINUTES: 1,
   MAX_TIDY_INTERVAL_MINUTES: 1440,
+  MIN_SQUAD_STALL_MINUTES: 1,
+  MAX_SQUAD_STALL_MINUTES: 1440,
+  MIN_SQUAD_MONITOR_INTERVAL_MINUTES: 1,
+  MAX_SQUAD_MONITOR_INTERVAL_MINUTES: 60,
   MIN_COMPACT_THRESHOLD_TOKENS: 0,
   MAX_COMPACT_THRESHOLD_TOKENS: 2_000_000,
 })

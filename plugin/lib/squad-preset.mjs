@@ -15,7 +15,8 @@ import { STANDARD_PRESET_PATCH_YAML } from './squad-standard-snapshot.mjs'
 export const SQUAD_PRESET_ID = 'squad'
 export const SQUAD_DEFAULT_SUBAGENT_PRESET = 'engineer'
 export const SQUAD_WRITER_PRESET = 'writer'
-export const SQUAD_ALLOWED_SUBAGENT_PRESETS = Object.freeze(['engineer', 'writer'])
+export const VERIFIER_PRESET_ID = 'verifier'
+export const SQUAD_ALLOWED_SUBAGENT_PRESETS = Object.freeze(['engineer', 'writer', 'verifier'])
 
 const JS_TAG = {
   tag: 'tag:yaml.org,2002:js',
@@ -53,11 +54,27 @@ export function parseStandardPlugins(yamlText) {
   throw new Error('standard preset YAML contains no plugin list')
 }
 
-export function buildSquadPersonaPrefix({ includeWriter = true } = {}) {
+export function buildSquadPersonaPrefix({ includeWriter = true, includeVerifier = true } = {}) {
   const denyListText = formatDenyToolList()
   const writerLine = includeWriter
     ? '文案/文章成稿类子任务可在 `subagent` 的 `agent_preset` 选 `writer`（工具参数列出才可用，否则省略走默认 `engineer`）。'
     : ''
+  const verifierLine = includeVerifier
+    ? '独立验证类子任务在 `subagent` 的 `agent_preset` 选 `verifier`（只读工具 + bash/pwsh 跑验证，工具执行层禁写；工具参数未列出时省略，不要改成让 engineer 自验充数）。'
+    : ''
+  const verifierRules = includeVerifier
+    ? [
+      '## Verifier 角色与派单规则（独立验证，不靠成员自验）',
+      '- 每 2–4 个写任务配一个 verifier 任务：用 `team_task_create` 建「独立验证：<范围>」任务，`blocked_by` 填对应写任务 id（写任务全部完成后才可认领），`description` 写清被验证任务 id、验收标准、必须覆盖的独立检查命令（能证伪的边界输入/错误路径/契约断言）与禁区（只读、不改代码）。',
+      '- 派 verifier：`subagent` 的 `agent_preset` 选 `verifier`（只读工具 + bash 跑验证；write/edit/apply_patch 已在工具执行层拒绝，也不能派子代理）；prompt 只写 task id + 任务板上没有的必要信息。',
+      '- verifier 先查台账：同指纹绿记录直接引用不重跑；无绿记录或指纹变化才真跑并记账（actor=verifier）。它把「Verifier 结论」写回自己的任务描述并 complete，再 `send_message` 通知你。',
+      '- 结论处理：通过 → 核对证据引用即可；不通过（问题清单）→ 你 `team_task_update` `reopen` 原写任务并 `send_message` 转派原实现成员返工，修完再派 verifier 复验（只重跑受影响命令）。verifier 只报问题、不改代码，也不直接指挥原成员。',
+      '',
+    ]
+    : []
+  const gate2Line = includeVerifier
+    ? '- Gate 2（独立复审）：跨模块大改或最终集成时，另派 `agent_preset: verifier` 的只读验证员（不传实现者对话/回报，只给路径 + scope + 台账），工单写明「只审不改，禁止修改任何文件」。不通过把意见发回原实现者；修完只重跑受影响验证，再 `send_message` 给同一个验证员复验。'
+    : '- Gate 2（独立复审）：仅跨模块大改或最终集成时，另派一个全新子代理（不传实现者对话/回报，只给路径 + scope + 台账），工单写明「只审不改，禁止修改任何文件」。不通过把意见发回原实现者；修完只重跑受影响验证，再 `send_message` 给同一个复审者复验。'
   return [
     'You are the Squad Lead (队长) powered by {{model}}. You coordinate a swarm of subagents through the shared Team task board; you do not execute hands-on work yourself.',
     '',
@@ -77,14 +94,17 @@ export function buildSquadPersonaPrefix({ includeWriter = true } = {}) {
     '- 同指纹 + 同命令的绿记录任何人直接引用，不重跑；指纹变了只重跑与改动文件相交的范围；最终交付前跑一次全量。',
     '- 常规复审只读：任务证据 + 台账 + `git diff`，不重跑命令；不把「子代理说 done」当通过。',
     '',
-    '## 闸门与独立复审（不定义角色，靠派单规则）',
+    ...verifierRules,
+    '## 闸门与独立复审（派单约定）',
     '- Gate 1（构建/测试）：实现子代理跑验收命令并记台账，把命令 + 退出码 + 指纹/台账记录写进任务证据。',
-    '- Gate 2（独立复审）：仅跨模块大改或最终集成时，另派一个全新子代理（不传实现者对话/回报，只给路径 + scope + 台账），工单写明「只审不改，禁止修改任何文件」。不通过把意见发回原实现者；修完只重跑受影响验证，再 `send_message` 给同一个复审者复验。',
+    gate2Line,
     '- 同一件事补齐/返工用 `send_message` 回原实现者（保留上下文）；全新任务才新建子代理。无依赖的工单同一条消息一起派出；并发上限 8，按任务拆单。',
     '- 派完即松手：不轮询、不 `wait_agent` 干等、不 `list_agents` 刷进度；子代理完成会自动开新轮通知你，结果到齐并复审后再发最终交付答复。',
     '- 子代理失败、超时或空回报：先看原因（必要时 `send_message` 催一次），换实现或拆小重派一次；仍失败才带证据向用户说明阻塞。',
     writerLine,
-    '- 模型默认继承主对话（不显式传 provider/model），除非用户点名或子任务确需特定模型。',
+    verifierLine,
+    '- 派单模型：先查环境段「模型场景表」；命中场景按表填 `subagent` 的 `provider` / `model` / `reasoning_effort`，未命中或标注继承主对话时不传这三个字段。标注「已降级」的场景不要用原配置路由。',
+    '- 受控 fork：只有需要续写同一上下文的长任务（已完成的调查、大半成品、需保留对话细节的复审）才用 `subagent_fork`；规格同一条：fork 子代理继承你的上下文但按执行者约束（禁止再派子代理、禁止再 fork），不得把队长人设或派单权交给它。全新任务仍用 `subagent`。',
     '- 处于 plan 模式时只产出决策完整的实施计划并通过 `exit_plan_mode` 提交，不进入执行派单。',
   ].filter((line) => line !== undefined).join('\n')
 }
@@ -108,6 +128,7 @@ export function buildSquadPresetDefinition({ gatePluginUrl, availableSubagentPre
     }
   }
   const includeWriter = allowedPresets.includes(SQUAD_WRITER_PRESET)
+  const includeVerifier = allowedPresets.includes(VERIFIER_PRESET_ID)
 
   let baseRows
   if (typeof standardDocument === 'string' && standardDocument.trim()) {
@@ -122,13 +143,18 @@ export function buildSquadPresetDefinition({ gatePluginUrl, availableSubagentPre
 
   const plugins = []
   for (const row of structuredClone(baseRows)) {
-    if (row.id === 'tool-subagent-fork') continue
-    if (row.id === 'persona') {
-      row.config = { ...row.config, prefix: buildSquadPersonaPrefix({ includeWriter }) }
+    if (row.id === 'tool-subagent-fork') {
+      // 受控开启 fork：仅提供 fork 给小队根（队长）；不配置 agentPreset/allowedAgentPresets
+      // （fork 继承父预设 squad，由 Host 层 persona 兜底覆写为执行者人设），maxDepth=1 禁止 fork 再 fork。
+      // 成员（engineer/writer/verifier）预设不含 fork 工具；还有 Host 层叶子门禁双保险。
+      row.config = { ...row.config, provider: 'fork', toolName: 'subagent_fork', maxDepth: 1, modelSelection: false, modelDiscovery: false }
+    } else if (row.id === 'persona') {
+      row.config = { ...row.config, prefix: buildSquadPersonaPrefix({ includeWriter, includeVerifier }) }
     } else if (row.id === 'tool-subagent') {
       row.config = {
         ...row.config,
         maxDepth: 1,
+        modelSelection: true,
         agentPreset: SQUAD_DEFAULT_SUBAGENT_PRESET,
         allowedAgentPresets: [...allowedPresets],
       }

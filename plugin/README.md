@@ -1,17 +1,15 @@
 # KT Rewind · 上下文窗口管理（dsh-kt-rewind）
 
-DeepSeek Harness（DSH）的上下文窗口管理插件：原地回退与删消息、接管压缩（硬规则保留、证据可取回）、对话交接、整理老会话。只管模型能看到的上下文，不碰工作区文件与 git。
+DeepSeek Harness（DSH）的上下文窗口管理插件：原地回退与删消息、接管压缩、对话交接、整理老会话。不是文件恢复：区别于 SiriLee/dsh-rewind 式的工作区文件恢复，它只管模型可见上下文——主动压缩接管、硬规则保留、证据召回、小队协作。插件自身不碰工作区文件与 git；唯一受控例外是小队模式：git 工作区的写任务用隔离 worktree 与临时分支并由队长合并或清理，仅队长可受控 `subagent_fork`（成员与普通模式仍禁止），详见「配置」中的边界说明。
 
 ## 安装与升级
+
+本节是安装/升级命令的唯一维护处，其它文档只链接到这里。
 
 ```sh
 dsh plugin --profile desktop add dsh-kt-rewind@latest
 # Web 端用 --profile web；安装或升级后重启 DSH 生效
 ```
-
-![长上下文主动压缩基准测试](https://raw.githubusercontent.com/Johnson-Nie/dsh-kt-rewind/main/plugin/assets/compaction-benchmark-subq.png)
-
-长上下文基准：142M–184M 累计处理 token、多轮主动交接压缩下，单请求上下文峰值保持在 38 万 token 以内，系统提示词与核心工作规则完整保留。
 
 ## 快速上手
 
@@ -44,17 +42,19 @@ dsh plugin --profile desktop add dsh-kt-rewind@latest
 
 `subagentModelSync` 默认 `off`（设置 →「对话整理」→「智能压缩」→「子 agent 模型授权」）：设为 `mirror` 或 `prune-only` 会放宽子 agent 可用模型，并将白名单持久化到 profile patch；关闭同步或卸载插件不会自动恢复原手工白名单。详见[子 agent 模型同步](docs/subagent-model-sync.md)。
 
-只操作对话消息与插件数据目录，不修改工作区文件、git 或宿主代码；`subagentModelSync` 是唯一例外。
+边界：插件自身只操作对话消息、界面显示与插件数据目录，不修改工作区文件、git 或宿主代码；`subagentModelSync` 仅在用户手动设为 `mirror`/`prune-only` 时改写宿主 profile 的子 agent 模型白名单（不碰工作区/git）。唯一的工作区与 git 受控例外在小队模式（根会话使用 `squad` 预设）：派发写任务（`write_scopes` 非空且工作区是 git 仓库）时，插件在 `team_task_create` 后创建临时分支 `squad/<taskId>` 与隔离 worktree，成员改动在该 worktree 提交，队长可 `git merge --no-ff` 合回主工作区、冲突时 `git merge --abort` 中止合并（成员改动仍保留在 worktree 与分支上），或丢弃任务并清理 worktree/分支（`worktree remove` / `branch -D`）；只读任务（`write_scopes` 为空）不建 worktree/分支，非 git 工作区降级为 `write_scopes` 软约束且不做 git 操作。同一受控模式下仅队长可调用 `subagent_fork`（最多一层，成员仍禁用）；普通模式不创建 worktree/分支、不改 git，也不开放受控 fork。
+
+## 基准测试：长上下文主动压缩
+
+![长上下文主动压缩基准测试](https://raw.githubusercontent.com/Johnson-Nie/dsh-kt-rewind/main/docs/assets/compaction-benchmark-subq.png)
+
+基于 SubQ Savant 1.4 Free（4M 上下文窗口）的多工具项目负载测试：在 142M–184M 累计处理 token 与多轮主动交接压缩下，单请求上下文峰值保持在 38 万 token 以内，初始系统提示词与核心工作规则完整保留。
 
 ## 兼容性与许可证
 
-- 已验证宿主：DSH `0.3.0-rc.4`、`0.4.0-rc.1`、`0.4.0-rc.2`、`0.4.1-alpha.1`（Node 24，macOS）；升级后先跑 `/kt-rewind selfcheck`。详见[兼容性说明](docs/compatibility.md)。
+- 支持的 DSH 版本区间、已验证宿主列表、环境要求与升级后检查：见[兼容性说明](docs/compatibility.md)（唯一维护处，本文不复制清单）。
 - 许可证：Apache-2.0（见 [LICENSE](LICENSE)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
 
 ## 仓库与反馈
 
-[GitHub 仓库](https://github.com/Johnson-Nie/dsh-kt-rewind) · [提 issue](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new)
-
-## 反馈
-
-Bug 与功能建议：[GitHub Issues](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new/choose)，请附 DSH 版本、插件版本与复现步骤。
+[GitHub 仓库](https://github.com/Johnson-Nie/dsh-kt-rewind) · [更新日志](https://github.com/Johnson-Nie/dsh-kt-rewind/blob/main/CHANGELOG.md) · [提 issue / 功能建议](https://github.com/Johnson-Nie/dsh-kt-rewind/issues/new/choose)（请附 DSH 版本、插件版本与复现步骤）

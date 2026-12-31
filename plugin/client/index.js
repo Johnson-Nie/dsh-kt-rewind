@@ -1,8 +1,14 @@
+// ============================================================================
+// 生成物，勿手改，改 client/src 后运行 node scripts/build-client.mjs 重新生成。
+// 本文件由 scripts/build-client.mjs 拼接 client/src/*.js 生成；直接编辑会在重建时被覆盖。
+// 浏览器 / 宿主只加载本文件（window.__ModuleLoader__.load 单包，零运行时依赖）。
+// ============================================================================
+
 // client/index.js — dsh-kt-rewind（KT Rewind）浏览器半：消息级动作
 // （撤回重发 / 删除单条 / 回退到此）、「已回退到此处」分隔条、旧行隐藏与降级。
 //
-// 无构建步骤：手写 window.__ModuleLoader__.load 客户端包（与底座设置面板同
-// 形态），React 经 require('react') 由壳层提供。纯函数集中在文件顶部并通过
+// 单文件入口：客户端包与底座设置面板同形态，React 经 require('react') 由壳层提供。
+// 源码按功能域分片在 client/src/，由零依赖脚本拼成本文件；纯函数位于源码前部并通过
 // globalThis.__ktRewindInternals 暴露给 node:test（浏览器里无副作用）。
 //
 // 对照 DSH 0.3.0-rc.4 真实源码：
@@ -17,6 +23,10 @@
 (function (globalScope) {
   'use strict'
 
+  // ============================================================================
+  // client/src/01-rewind-model.js — 撤回/回退标记、隐藏区间与渲染文档定义（纯函数，Node 可测）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   // ---------------------------------------------------------------------------
   // 纯函数区（可在 Node 下单测；不触碰 window/document）。
   // ---------------------------------------------------------------------------
@@ -70,6 +80,7 @@
         markerSeq: isFiniteNumber(item.markerSeq) ? item.markerSeq : undefined,
       }
       if (Array.isArray(item.seqs)) entry.seqs = item.seqs.filter(isFiniteNumber)
+      if (item.stats && typeof item.stats === 'object') entry.stats = item.stats
       out.push(entry)
     }
     out.sort(function (a, b) {
@@ -608,6 +619,10 @@
     }
   }
 
+  // ============================================================================
+  // client/src/02-remote-descriptors.js — Typert Remote 描述符（与宿主 typert 清单同形）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   // --- Typert Remote descriptors（与宿主 typert 清单保持同形；改这里必须同步
   // lib/wire.mjs 的 ktRewind 描述符）。codec 只需 mode:'strict' + create()。---
   var SOURCE_LOCATION = Object.freeze({ file: 'lib/wire.mjs', line: 1, column: 1 })
@@ -710,6 +725,10 @@
     descriptor('tidyCall', [OP_PARAM], 'JsonResult', parseJsonResult),
   ])
 
+  // ============================================================================
+  // client/src/03-tidy-policy.js — 「对话整理」策略、预设与草稿校验（纯逻辑）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   // --- 设置页「对话整理」纯逻辑（Node 可测，无 DOM 依赖）。---
   var DAY_MS = 86400000
   var TIDY_POLICY_KEYS = Object.freeze([
@@ -929,6 +948,10 @@
     }
   }
 
+  // ============================================================================
+  // client/src/04-compact-threshold-view.js — 压缩阈值视图模型（tokens / 百分比 / 原生三态）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   var COMPACT_THRESHOLD_HEADROOM_DEFAULT = 16384
   var COMPACT_THRESHOLD_MAX_TOKENS = 2000000
   var COMPACT_THRESHOLD_CHIPS = [
@@ -1153,6 +1176,334 @@
     }
   }
 
+      // ============================================================================
+      // client/src/04b-context-panel-view.js — Context 面板（#14）：纯视图模型、占用条/账本渲染与刷新事件
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
+      var CONTEXT_PANEL_REFRESH_EVENT = 'kt-rewind:context-panel-refresh'
+      var CONTEXT_PANEL_EMPTY_TEXT = '暂无压缩记录'
+
+      function contextPanelNonNegative(value) {
+        if (typeof value !== 'number' && typeof value !== 'string') return undefined
+        if (typeof value === 'string' && value.trim() === '') return undefined
+        var n = Number(value)
+        if (!isFiniteNumber(n) || n < 0) return undefined
+        return n
+      }
+
+      function contextPanelPercentText(value) {
+        var n = Number(value)
+        if (!isFiniteNumber(n)) return '—'
+        return String(Math.round(n * 10) / 10)
+      }
+
+      function contextPanelStatNumber(stats, key) {
+        if (!stats || typeof stats !== 'object') return undefined
+        var n = contextPanelNonNegative(stats[key])
+        return n === undefined ? undefined : Math.round(n)
+      }
+
+      function contextPanelModeLabel(mode) {
+        if (mode === 'manual') return '手动'
+        if (mode === 'auto') return '自动'
+        if (mode === 'precompact-hit') return '预写命中'
+        return typeof mode === 'string' ? mode : ''
+      }
+
+      function contextPanelDurationText(ms) {
+        var n = contextPanelNonNegative(ms)
+        if (n === undefined || n <= 0) return ''
+        if (n < 1000) return String(Math.round(n)) + 'ms'
+        var s = n / 1000
+        return String(s >= 10 ? Math.round(s) : Math.round(s * 10) / 10) + 's'
+      }
+
+      /**
+       * Context 面板视图模型：把 contextPanelGet 的读数转成占用条、阈值标记与三行压缩账本。
+       * 数值与 contextUsageGet / 设置页 compactThresholdView 同源；统计缺失不外推。
+       * @param {any} payload - contextPanelGet 返回值（可容错为空/缺字段）。
+       * @returns {any} 视图模型；payload 不可用时返回 null。
+       */
+      function contextPanelViewModel(payload) {
+        if (!payload || typeof payload !== 'object' || !payload.usage || typeof payload.usage !== 'object') return null
+        var usage = payload.usage
+        var thresholdRaw = payload.threshold && typeof payload.threshold === 'object' ? payload.threshold : {}
+        var breakdownRaw = payload.breakdown && typeof payload.breakdown === 'object' ? payload.breakdown : {}
+        var compactionRaw = payload.compaction && typeof payload.compaction === 'object' ? payload.compaction : {}
+
+        var contextWindow = contextPanelNonNegative(usage.contextWindow) || 0
+        var pressure = contextPanelNonNegative(usage.pressureTokens)
+        var usedPercent = contextWindow > 0 && pressure !== undefined
+          ? Math.round(pressure / contextWindow * 1000) / 10
+          : null
+
+        var breakdownAvailable = payload.breakdownAvailable === true
+        var categories = [
+          { key: 'system', label: '系统', className: 'kt-r-context-seg-system', swatchClass: 'kt-r-context-swatch-system', tokens: contextPanelNonNegative(breakdownRaw.systemTokens) || 0 },
+          { key: 'tools', label: '工具', className: 'kt-r-context-seg-tools', swatchClass: 'kt-r-context-swatch-tools', tokens: contextPanelNonNegative(breakdownRaw.toolsTokens) || 0 },
+          { key: 'messages', label: '消息', className: 'kt-r-context-seg-messages', swatchClass: 'kt-r-context-swatch-messages', tokens: contextPanelNonNegative(breakdownRaw.messageTokens) || 0 },
+        ]
+        var breakdownTotal = categories.reduce(function (sum, item) { return sum + item.tokens }, 0)
+        var scale = contextWindow > 0 ? contextWindow : breakdownTotal
+        var remaining = 100
+        var segments = categories.map(function (item) {
+          var percent = breakdownAvailable && scale > 0 ? item.tokens / scale * 100 : 0
+          var width = Math.max(0, Math.min(remaining, percent))
+          remaining = Math.max(0, remaining - width)
+          return {
+            key: item.key,
+            label: item.label,
+            tokens: item.tokens,
+            valueText: breakdownAvailable ? formatTokenCount(item.tokens) : '—',
+            width: Math.round(width * 1000) / 1000,
+            className: item.className,
+            swatchClass: item.swatchClass,
+          }
+        })
+
+        // 阈值回显直接复用设置页同一视图模型，避免两处算法漂移。
+        var echo = compactThresholdView({
+          thresholdPercent: thresholdRaw.percent,
+          thresholdTokens: thresholdRaw.tokens,
+          usage: usage,
+        })
+        var effectiveTokens = contextPanelNonNegative(thresholdRaw.effectiveThresholdTokens)
+        if (effectiveTokens === undefined || effectiveTokens <= 0) effectiveTokens = echo.effectiveTokens
+        var effectivePercent = contextPanelNonNegative(thresholdRaw.effectivePercent)
+        if (effectivePercent === undefined) effectivePercent = contextPanelNonNegative(echo.effectivePercent)
+        if (effectivePercent === undefined && effectiveTokens > 0 && contextWindow > 0) {
+          effectivePercent = Math.round(effectiveTokens / contextWindow * 1000) / 10
+        }
+        if (effectivePercent === undefined) effectivePercent = null
+        var markerPercent = effectivePercent === null ? null : Math.max(0, Math.min(100, effectivePercent))
+        var truncated = echo.truncated === true || thresholdRaw.thresholdTruncated === true
+        var mode = echo.mode
+        var percentLabel = effectivePercent === null ? '' : '（' + contextPanelPercentText(effectivePercent) + '%）'
+        var valueText = effectiveTokens > 0 ? formatTokenCount(effectiveTokens) + ' token' : '—'
+        var threshold = {
+          mode: mode,
+          percent: contextPanelNonNegative(thresholdRaw.percent) || 0,
+          configuredPercent: echo.configuredPercent,
+          configuredTokens: echo.configuredTokens,
+          tokens: contextPanelNonNegative(thresholdRaw.tokens) || 0,
+          effectiveTokens: effectiveTokens || 0,
+          effectivePercent: effectivePercent,
+          markerPercent: markerPercent,
+          headroomTokens: contextPanelNonNegative(thresholdRaw.headroomTokens) || 0,
+          truncated: truncated,
+          badge: mode === 'native' ? echo.badge : (truncated ? echo.badge : ''),
+          headline: echo.headline,
+          truncationNotice: echo.truncationNotice || (truncated ? '已按 headroom 截断' : ''),
+          text: (mode === 'native' ? '原生阈值 ' : '压缩阈值 ') + valueText + percentLabel,
+        }
+
+        var count = contextPanelStatNumber(compactionRaw, 'count') || 0
+        var hasHistory = count > 0
+        var currentSummary = compactionRaw.currentSummary && typeof compactionRaw.currentSummary === 'object' ? compactionRaw.currentSummary : {}
+        var summaryAvailable = hasHistory && currentSummary.available === true
+        var summaryTokens = contextPanelNonNegative(currentSummary.tokens) || 0
+        var hardRulesTokens = contextPanelNonNegative(currentSummary.hardRulesTokens) || 0
+        var latest = compactionRaw.latest && typeof compactionRaw.latest === 'object' ? compactionRaw.latest : null
+        var stats = latest && latest.stats && typeof latest.stats === 'object' ? latest.stats : null
+        var steps = contextPanelStatNumber(stats, 'stepsSummarized')
+        var before = contextPanelStatNumber(stats, 'tokensBefore')
+        var after = contextPanelStatNumber(stats, 'tokensAfter')
+        var summaryStat = contextPanelStatNumber(stats, 'summaryTokens')
+        var durationMs = contextPanelStatNumber(stats, 'durationMs')
+        var modeLabel = stats ? contextPanelModeLabel(stats.mode) : ''
+        var hasStats = Boolean(stats) && (steps !== undefined || before !== undefined || after !== undefined || summaryStat !== undefined || durationMs !== undefined || modeLabel !== '')
+        var saving = before !== undefined && after !== undefined ? Math.max(0, before - after) : null
+        var savingText = saving !== null ? '省 ' + formatTokenCount(saving) + ' token' : '未记录'
+        var detailParts = []
+        if (before !== undefined && after !== undefined) detailParts.push(formatTokenCount(before) + ' → ' + formatTokenCount(after))
+        if (modeLabel !== '') detailParts.push(modeLabel)
+        if (steps !== undefined && steps > 0) detailParts.push(String(steps) + ' 步')
+        var durationText = contextPanelDurationText(durationMs)
+        if (durationText !== '') detailParts.push(durationText)
+        var savingSub = detailParts.join(' · ')
+
+        var rows = []
+        if (hasHistory) {
+          rows.push({ key: 'count', label: '累计压缩', value: String(count) + ' 次', sub: '' })
+          rows.push({
+            key: 'summary',
+            label: '摘要占用',
+            value: summaryAvailable ? formatTokenCount(summaryTokens) + ' token' : '—',
+            sub: summaryAvailable
+              ? (hardRulesTokens > 0 ? '硬规则 ' + formatTokenCount(hardRulesTokens) + ' token' : '')
+              : '当前上下文无摘要',
+          })
+          rows.push({ key: 'saving', label: '最近一次节省', value: savingText, sub: savingSub })
+        }
+
+        var barAriaParts = []
+        barAriaParts.push('上下文占用 ' + (pressure === undefined ? '未知' : formatTokenCount(pressure) + ' token') + ' / ' + (contextWindow > 0 ? formatTokenCount(contextWindow) + ' token' : '未知窗口'))
+        if (usedPercent !== null) barAriaParts.push('已用 ' + contextPanelPercentText(usedPercent) + '%')
+        if (breakdownAvailable) {
+          barAriaParts.push('系统 ' + formatTokenCount(segments[0].tokens) + '，工具 ' + formatTokenCount(segments[1].tokens) + '，消息 ' + formatTokenCount(segments[2].tokens))
+        }
+        barAriaParts.push(threshold.text + (truncated ? '（' + (threshold.truncationNotice || '已按 headroom 截断') + '）' : ''))
+
+        return {
+          usage: {
+            pressureTokens: pressure === undefined ? null : pressure,
+            contextWindow: contextWindow,
+            percent: usedPercent,
+            usedText: pressure === undefined ? '—' : formatTokenCount(pressure) + ' token',
+            windowText: contextWindow > 0 ? formatTokenCount(contextWindow) + ' token' : '—',
+            percentText: usedPercent === null ? '—' : contextPanelPercentText(usedPercent) + '%',
+          },
+          breakdown: {
+            available: breakdownAvailable,
+            totalTokens: breakdownTotal,
+            segments: segments,
+          },
+          threshold: threshold,
+          compaction: {
+            count: count,
+            countText: String(count) + ' 次',
+            hasHistory: hasHistory,
+            hasStats: hasStats,
+            latest: latest,
+            saving: saving,
+            summary: {
+              available: summaryAvailable,
+              seq: isFiniteNumber(currentSummary.seq) ? currentSummary.seq : null,
+              tokens: summaryTokens,
+              hardRulesTokens: hardRulesTokens,
+            },
+          },
+          ledger: {
+            hasHistory: hasHistory,
+            rows: rows,
+            emptyText: CONTEXT_PANEL_EMPTY_TEXT,
+          },
+          aria: { bar: barAriaParts.join('；') },
+        }
+      }
+
+      /**
+       * 纯渲染：Context 面板卡片（占用条分类色块 + 阈值线 + 账本三行 / 空状态）。
+       * @param {Function} createElement - React.createElement。
+       * @param {any} model - contextPanelViewModel 的输出。
+       * @param {any} [CardComponent] - 卡片外壳组件（宿主传入 KtCard；缺省退化为普通 section）。
+       * @returns {any} 元素树或 null。
+       */
+      function renderContextPanel(createElement, model, CardComponent) {
+        if (!model) return null
+        var threshold = model.threshold
+        var segmentNodes = model.breakdown.segments.map(function (segment) {
+          return createElement('div', {
+            key: segment.key,
+            className: 'kt-r-context-seg ' + segment.className,
+            style: { width: segment.width + '%' },
+            title: segment.label + ' ' + segment.valueText + ' token',
+            'data-kt-context-seg': segment.key,
+          })
+        })
+        var barChildren = [createElement('div', { key: 'fill', className: 'kt-r-context-bar-fill' }, segmentNodes)]
+        if (threshold.markerPercent !== null && threshold.markerPercent !== undefined) {
+          barChildren.push(createElement('span', {
+            key: 'threshold-line',
+            className: 'kt-r-context-threshold-line',
+            style: { left: threshold.markerPercent + '%' },
+            'data-kt-context-threshold-line': '',
+            'aria-hidden': 'true',
+          }))
+        }
+        var legend = model.breakdown.segments.map(function (segment) {
+          return createElement('span', { key: segment.key, className: 'kt-r-context-legend-item' },
+            createElement('span', { className: 'kt-r-context-swatch ' + segment.swatchClass, 'aria-hidden': 'true' }),
+            createElement('span', { className: 'kt-r-context-legend-label' }, segment.label),
+            createElement('span', { className: 'kt-r-context-legend-value' }, segment.valueText))
+        })
+        var thresholdChildren = [
+          createElement('span', { key: 'text', className: 'kt-r-context-threshold-text' }, threshold.text),
+        ]
+        if (threshold.badge) {
+          thresholdChildren.push(createElement('span', {
+            key: 'badge',
+            className: 'kt-r-context-trunc' + (threshold.truncated ? ' kt-r-context-trunc-warn' : ''),
+            title: threshold.truncated ? (threshold.truncationNotice || threshold.headline) : threshold.headline,
+            'data-kt-context-truncated': threshold.truncated ? 'true' : 'false',
+          }, threshold.badge))
+        }
+        var ledgerChildren = model.ledger.hasHistory
+          ? model.ledger.rows.map(function (row) {
+            return createElement('div', { key: row.key, className: 'kt-r-context-ledger-row', 'data-kt-context-ledger-row': row.key },
+              createElement('span', { className: 'kt-r-context-ledger-label' }, row.label),
+              createElement('span', { className: 'kt-r-context-ledger-main' },
+                createElement('span', { className: 'kt-r-context-ledger-value' }, row.value),
+                row.sub ? createElement('span', { className: 'kt-r-context-ledger-sub' }, row.sub) : null))
+          })
+          : [createElement('div', { key: 'empty', className: 'kt-r-context-empty' }, model.ledger.emptyText)]
+
+        var body = createElement('div', { className: 'kt-r-context-panel', 'data-kt-context-panel': '' },
+          createElement('div', { className: 'kt-r-context-head' },
+            createElement('span', { className: 'kt-r-context-used' }, model.usage.usedText + ' / ' + model.usage.windowText),
+            createElement('span', { className: 'kt-r-context-pct' }, model.usage.percentText)),
+          createElement('div', {
+            key: 'bar',
+            className: 'kt-r-context-bar',
+            role: 'img',
+            'aria-label': model.aria.bar,
+            'data-kt-context-bar': '',
+          }, barChildren),
+          createElement('div', { key: 'legend', className: 'kt-r-context-legend' }, legend),
+          createElement('div', { key: 'threshold', className: 'kt-r-context-threshold-row' }, thresholdChildren),
+          createElement('div', {
+            key: 'ledger',
+            className: 'kt-r-context-ledger',
+            'data-kt-context-ledger': model.ledger.hasHistory ? 'rows' : 'empty',
+          }, ledgerChildren))
+
+        return createElement(CardComponent || 'section', {
+          className: 'kt-r-context-card',
+          title: '上下文占用',
+          icon: 'shield',
+          iconTone: 'cyan',
+        }, body)
+      }
+
+      /** 投影隐藏区间签名：区间集合变化（含压缩新增）即代表需要刷新账本。 */
+      function contextPanelCompactionSignal(ranges) {
+        if (!Array.isArray(ranges) || ranges.length === 0) return ''
+        return ranges.map(function (range) {
+          if (!range || typeof range !== 'object') return ''
+          return String(range.startSeq) + ':' + String(range.endSeq) + ':' + (range.markerSeq === undefined ? '' : String(range.markerSeq))
+        }).join('|')
+      }
+
+      /** 广播一次“上下文账本需刷新”（压缩完成 / 区间变化时由 VisibilityHost 调用）。 */
+      function notifyContextPanelRefresh(detail) {
+        if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+        try {
+          var event
+          if (typeof CustomEvent === 'function') event = new CustomEvent(CONTEXT_PANEL_REFRESH_EVENT, { detail: detail || {} })
+          else {
+            event = document.createEvent('CustomEvent')
+            event.initCustomEvent(CONTEXT_PANEL_REFRESH_EVENT, false, false, detail || {})
+          }
+          window.dispatchEvent(event)
+        } catch { /* 事件不可用时静默：打开面板时仍会主动拉取 */ }
+      }
+
+      /** 订阅面板刷新事件，返回取消函数。 */
+      function subscribeContextPanelRefresh(listener) {
+        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function' || typeof listener !== 'function') return function () {}
+        var handler = function (event) {
+          try { listener(event && event.detail ? event.detail : {}) } catch { /* noop */ }
+        }
+        window.addEventListener(CONTEXT_PANEL_REFRESH_EVENT, handler)
+        return function () {
+          if (typeof window.removeEventListener === 'function') window.removeEventListener(CONTEXT_PANEL_REFRESH_EVENT, handler)
+        }
+      }
+
+  // ============================================================================
+  // client/src/05-tidy-view-helpers.js — 整理视图辅助函数（按钮 props、效果摘要、时间与标题）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   function subagentModelSyncCardModel(current) {
     var mode = current === 'mirror' || current === 'prune-only' ? current : 'off'
     return {
@@ -1378,6 +1729,10 @@
     }
   }
 
+  // ============================================================================
+  // client/src/06-context-guard-model.js — 上下文守护纯逻辑（横幅/状态/已关闭记录持久化）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   /** token 估算值格式化：51900 → '51.9K'，950 → '950'。 */
   function formatTokenCount(value) {
     var n = Number(value)
@@ -1635,6 +1990,486 @@
     return removed
   }
 
+      // ============================================================================
+      // client/src/06b-squad-board-model.js — 小队 Live board 只读视图模型（纯函数，无 DOM）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
+
+      var SQUAD_EMPTY_TITLE = '当前没有小队'
+      var SQUAD_EMPTY_DESC = '启用 squad 预设后，成员、任务和台账会显示在这里。'
+      var SQUAD_DIRECT_MAX_CHARS = 4000
+
+      /** 成员行监控徽标：只认 monitor 的 paused / stalled；无状态返回 null（不显示异常）。 */
+      function squadMonitorBadgeOf(status) {
+        if (status === 'paused') return { status: 'paused', label: '配额暂停', tone: 'danger' }
+        if (status === 'stalled') return { status: 'stalled', label: '无响应', tone: 'warn' }
+        return null
+      }
+
+      function squadDirectIdleState(notice) {
+        return { targetId: '', targetName: '', draft: '', sending: false, error: '', notice: typeof notice === 'string' ? notice : '' }
+      }
+
+      function squadDirectOpen(member) {
+        var id = member && typeof member.id === 'string' ? member.id : ''
+        var name = member && typeof member.name === 'string' && member.name !== '' ? member.name : '成员'
+        return id === '' ? squadDirectIdleState('') : { targetId: id, targetName: name, draft: '', sending: false, error: '', notice: '' }
+      }
+
+      function squadDirectDraft(state, draft) {
+        return Object.assign({}, state, { draft: String(draft === undefined || draft === null ? '' : draft), error: '' })
+      }
+
+      function squadDirectSending(state) {
+        return Object.assign({}, state, { sending: true, error: '' })
+      }
+
+      function squadDirectFailure(state, error) {
+        return Object.assign({}, state, { sending: false, error: String(error === undefined || error === null || error === '' ? '发送失败' : error) })
+      }
+
+      function squadDirectSuccess(state, data) {
+        var name = state && state.targetName ? state.targetName : '成员'
+        var trace = data && data.trace && typeof data.trace === 'object' ? data.trace : null
+        var notice = '已发送给 ' + name
+        if (trace) {
+          notice += trace.recorded
+            ? ' · 已写入任务留痕'
+            : ' · 留痕未写入' + (trace.error ? '：' + formatRemoteError(trace.error) : '')
+        }
+        return squadDirectIdleState(notice)
+      }
+
+      /** 校验并归一化直连文本（与 Host squad-direct 同口径：trim、非空、上限 4000 字）。 */
+      function normalizeSquadDirectText(text) {
+        var value = String(text === undefined || text === null ? '' : text).trim()
+        if (value === '') return { ok: false, error: '消息不能为空' }
+        if (value.length > SQUAD_DIRECT_MAX_CHARS) {
+          return { ok: false, error: '消息过长（' + value.length + ' 字），上限 ' + SQUAD_DIRECT_MAX_CHARS + ' 字' }
+        }
+        return { ok: true, text: value }
+      }
+
+      /** 生成 squadDirectSend tidyCall 入参；目标或会话缺失时安全拒绝。 */
+      function buildSquadDirectSendPayload(rootSessionId, targetAgentId, text) {
+        var rootId = typeof rootSessionId === 'string' ? rootSessionId.trim() : ''
+        var targetId = typeof targetAgentId === 'string' ? targetAgentId.trim() : ''
+        if (rootId === '') return { ok: false, error: '缺少小队会话标识' }
+        if (targetId === '') return { ok: false, error: '缺少成员目标' }
+        var normalized = normalizeSquadDirectText(text)
+        if (!normalized.ok) return normalized
+        return { ok: true, payload: { op: 'squadDirectSend', rootSessionId: rootId, targetAgentId: targetId, text: normalized.text } }
+      }
+
+      /** 解析 tidyCall 外层 RemoteResult 与内层 {ok,json}；失败保留具体错误。 */
+      function parseSquadDirectSendResult(raw) {
+        var outcome = normalizeRemoteOutcome(raw)
+        if (!outcome.ok) return { ok: false, error: outcome.error }
+        var value = outcome.value || {}
+        if (value.ok === false) return { ok: false, error: value.error || '发送失败' }
+        var data = {}
+        if (typeof value.json === 'string') {
+          if (value.json !== '') {
+            try { data = JSON.parse(value.json) } catch { return { ok: false, error: '响应 JSON 解析失败' } }
+          }
+        } else if (value.json && typeof value.json === 'object') {
+          data = value.json
+        }
+        return { ok: true, data: data }
+      }
+
+      /**
+       * 提交直连消息：校验 → sending → 调用发送函数 → 成功清输入并留 notice / 失败保留草稿与具体错误。
+       * @returns {Promise<{ ok: boolean, sent: boolean, error: string, state: any }>}
+       */
+      function submitSquadDirectMessage(state, rootSessionId, sendFn) {
+        var current = state && typeof state === 'object' ? state : squadDirectIdleState('')
+        var built = buildSquadDirectSendPayload(rootSessionId, current.targetId, current.draft)
+        if (!built.ok) {
+          return Promise.resolve({ ok: false, sent: false, error: built.error, state: squadDirectFailure(current, built.error) })
+        }
+        if (typeof sendFn !== 'function') {
+          return Promise.resolve({ ok: false, sent: false, error: '发送服务不可用', state: squadDirectFailure(current, '发送服务不可用') })
+        }
+        var sending = squadDirectSending(current)
+        var pending
+        try { pending = Promise.resolve(sendFn(built.payload)) } catch (caught) { pending = Promise.reject(caught) }
+        return pending.then(function (result) {
+          if (result && result.ok) {
+            return { ok: true, sent: true, error: '', state: squadDirectSuccess(sending, result.data) }
+          }
+          var error = result && typeof result.error === 'string' && result.error !== '' ? result.error : '发送失败'
+          return { ok: false, sent: false, error: error, state: squadDirectFailure(sending, error) }
+        }, function (caught) {
+          var error = formatRemoteError(caught)
+          return { ok: false, sent: false, error: error, state: squadDirectFailure(sending, error) }
+        })
+      }
+
+      function squadToneOf(status) {
+        if (status === 'running' || status === 'in_progress') return 'accent'
+        if (status === 'waiting') return 'warn'
+        if (status === 'done' || status === 'completed') return 'good'
+        if (status === 'pending') return 'neutral'
+        return 'neutral'
+      }
+
+      function squadMemberStatusLabel(status) {
+        if (status === 'running') return '进行中'
+        if (status === 'waiting') return '停在中途'
+        if (status === 'done') return '已完成'
+        return '待命'
+      }
+
+      function squadTaskStatusLabel(status) {
+        if (status === 'in_progress') return '进行中'
+        if (status === 'completed') return '已完成'
+        if (status === 'pending') return '待认领'
+        return '状态未知'
+      }
+
+      function squadPad2(value) {
+        return value < 10 ? '0' + value : String(value)
+      }
+
+      function squadDateTimeText(at) {
+        if (typeof at !== 'number' || !isFinite(at) || at <= 0) return '时间未记录'
+        var date = new Date(at)
+        if (isNaN(date.getTime())) return '时间未记录'
+        return date.getFullYear() + '-' + squadPad2(date.getMonth() + 1) + '-' + squadPad2(date.getDate()) + ' ' + squadPad2(date.getHours()) + ':' + squadPad2(date.getMinutes())
+      }
+
+      function formatSquadRelativeTime(at, now) {
+        if (typeof at !== 'number' || !isFinite(at) || at <= 0) return '暂无活动'
+        var current = typeof now === 'number' && isFinite(now) ? now : Date.now()
+        var diff = Math.max(0, current - at)
+        if (diff < 10000) return '刚刚'
+        if (diff < 60000) return Math.floor(diff / 1000) + ' 秒前'
+        if (diff < 3600000) return Math.floor(diff / 60000) + ' 分钟前'
+        if (diff < 86400000) return Math.floor(diff / 3600000) + ' 小时前'
+        if (diff < 2592000000) return Math.floor(diff / 86400000) + ' 天前'
+        return squadDateTimeText(at)
+      }
+
+      function squadShortId(id) {
+        var text = String(id === undefined || id === null ? '' : id)
+        return text.length > 14 ? text.slice(0, 12) + '…' : text
+      }
+
+      function squadText(value, max) {
+        var text = String(value === undefined || value === null ? '' : value).replace(/\s+/gu, ' ').trim()
+        return text.length > max ? text.slice(0, max) + '…' : text
+      }
+
+      function squadArray(value) {
+        return Array.isArray(value) ? value : []
+      }
+
+      function squadIsEmptySnapshot(snapshot) {
+        return !snapshot || typeof snapshot !== 'object' || snapshot.version !== 1 || !Array.isArray(snapshot.members) || !snapshot.board || typeof snapshot.board !== 'object' || !Array.isArray(snapshot.board.tasks) || !Array.isArray(snapshot.ledger)
+      }
+
+      /**
+       * 从 client sessions 列表状态中选出带 squad 投影的会话。
+       * 优先当前会话（preferredSessionId 命中且有 squad），否则取最近更新的一份快照。
+       * @param {any} listState - ctx.sessions.list.getSnapshot()。
+       * @param {string} [preferredSessionId]
+       * @returns {{ sessionId: string, title: string, updatedAt: number, snapshot: any } | null}
+       */
+      function pickSquadSession(listState, preferredSessionId) {
+        if (!listState || typeof listState !== 'object') return null
+        var byId = listState.byId && typeof listState.byId === 'object' ? listState.byId : {}
+        var projections = listState.projectionsBySession && typeof listState.projectionsBySession === 'object' ? listState.projectionsBySession : {}
+        var seen = {}
+        var ids = []
+        function pushId(id) {
+          var key = String(id)
+          if (key === '' || seen[key]) return
+          seen[key] = true
+          ids.push(key)
+        }
+        squadArray(listState.ids).forEach(pushId)
+        Object.keys(byId).forEach(pushId)
+        Object.keys(projections).forEach(pushId)
+        var candidates = []
+        ids.forEach(function (id) {
+          var projection = projections[id]
+          if (!projection) return
+          var values = projection.values && typeof projection.values === 'object' ? projection.values : projection
+          var rewind = values && values[PROJECTION_KEY]
+          var snapshot = rewind && rewind.squad
+          if (squadIsEmptySnapshot(snapshot)) return
+          var summary = byId[id] || {}
+          var title = summary.title || summary.displayTitle || snapshot.rootTitle || squadShortId(id)
+          var updatedAt = typeof summary.updatedAt === 'number' ? summary.updatedAt : (typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : 0)
+          candidates.push({
+            sessionId: id,
+            title: String(title),
+            updatedAt: updatedAt,
+            snapshot: snapshot,
+            preferred: preferredSessionId !== undefined && preferredSessionId !== null && String(preferredSessionId) === id,
+          })
+        })
+        if (candidates.length === 0) return null
+        var preferred = candidates.filter(function (item) { return item.preferred })[0]
+        var chosen = preferred
+        if (!chosen) {
+          candidates.sort(function (a, b) { return b.updatedAt - a.updatedAt })
+          chosen = candidates[0]
+        }
+        return { sessionId: chosen.sessionId, title: chosen.title, updatedAt: chosen.updatedAt, snapshot: chosen.snapshot }
+      }
+
+      function squadEmptyViewModel() {
+        return {
+          hasSquad: false,
+          emptyTitle: SQUAD_EMPTY_TITLE,
+          emptyDesc: SQUAD_EMPTY_DESC,
+          header: { sessionId: '', title: '', updatedLabel: '', readOnlyLabel: '只读' },
+          summary: { members: 0, tasks: 0, ledger: 0, green: 0, red: 0 },
+          board: { total: 0, pending: 0, inProgress: 0, completed: 0, ready: 0, blocked: 0 },
+          columns: { members: [], tasks: [], ledger: [] },
+        }
+      }
+
+      function renderSquadMembersColumn(createElement, vm, ui) {
+        var handlers = ui && typeof ui === 'object' ? ui : {}
+        var message = handlers.message && typeof handlers.message === 'object' ? handlers.message : squadDirectIdleState('')
+        var rows = vm.columns.members.map(function (member) {
+          var badges = [
+            createElement('span', { key: 'role', className: 'kt-r-badge kt-r-badge-' + (member.role === 'lead' ? 'cyan' : 'neutral') }, member.roleLabel),
+            createElement('span', { key: 'status', className: 'kt-r-badge kt-r-badge-' + member.statusTone }, member.statusLabel),
+          ]
+          if (member.monitorBadge) {
+            badges.push(createElement('span', {
+              key: 'monitor',
+              className: 'kt-r-badge kt-r-badge-' + member.monitorBadge.tone,
+              'data-squad-monitor': member.monitorBadge.status,
+              'aria-label': '监控状态：' + member.monitorBadge.label,
+            }, member.monitorBadge.label))
+          }
+          var messageNode = null
+          if (member.canMessage && message.targetId === member.id) {
+            var sending = message.sending === true
+            messageNode = createElement('div', { className: 'kt-r-squad-msg', 'data-squad-msg-form': member.id },
+              createElement('input', {
+                type: 'text',
+                className: 'kt-r-squad-msg-input kt-r-input',
+                'aria-label': '发给 ' + member.name + ' 的消息',
+                placeholder: '输入消息',
+                value: typeof message.draft === 'string' ? message.draft : '',
+                disabled: sending,
+                onChange: function (event) {
+                  if (typeof handlers.onDraft === 'function') handlers.onDraft(event && event.target ? event.target.value : '')
+                },
+                onKeyDown: function (event) {
+                  if (event && event.key === 'Enter' && !event.shiftKey) {
+                    if (event.preventDefault) event.preventDefault()
+                    if (!sending && typeof handlers.onSubmit === 'function') handlers.onSubmit()
+                  }
+                },
+              }),
+              createElement('div', { className: 'kt-r-squad-msg-actions' },
+                createElement('button', {
+                  type: 'button',
+                  className: 'kt-r-squad-msg-send kt-r-btn kt-r-btn-primary',
+                  disabled: sending,
+                  onClick: function () { if (!sending && typeof handlers.onSubmit === 'function') handlers.onSubmit() },
+                }, sending ? '发送中…' : '发送'),
+                createElement('button', {
+                  type: 'button',
+                  className: 'kt-r-squad-msg-cancel kt-r-btn',
+                  disabled: sending,
+                  onClick: function () { if (typeof handlers.onCancel === 'function') handlers.onCancel() },
+                }, '取消')),
+              message.error ? createElement('div', { className: 'kt-r-squad-msg-error', role: 'alert' }, message.error) : null)
+          } else if (member.canMessage) {
+            messageNode = createElement('button', {
+              type: 'button',
+              className: 'kt-r-squad-msg-open kt-r-btn kt-r-btn-sm',
+              'aria-label': member.messageAriaLabel,
+              title: member.messageAriaLabel,
+              onClick: function () { if (typeof handlers.onOpen === 'function') handlers.onOpen(member) },
+            }, '发消息')
+          }
+          return createElement('div', { key: 'squad-member-' + member.id, className: 'kt-r-squad-row', 'data-squad-member': member.id },
+            createElement('div', { className: 'kt-r-squad-rowtop' },
+              createElement('span', { className: 'kt-r-squad-name', title: member.id }, member.name),
+              badges),
+            createElement('div', { className: 'kt-r-squad-meta' }, member.presetLabel + ' · ' + member.modelLabel),
+            createElement('div', { className: 'kt-r-squad-task' }, (member.taskId ? '认领：' : '') + member.taskLabel),
+            createElement('div', { className: 'kt-r-squad-activity' }, '最近活动 ' + member.activityLabel),
+            messageNode ? createElement('div', { className: 'kt-r-squad-msgwrap' }, messageNode) : null)
+        })
+        var notice = message.notice ? createElement('div', { className: 'kt-r-squad-msg-notice', role: 'status' }, message.notice) : null
+        return createElement('section', { key: 'squad-col-members', className: 'kt-r-card kt-r-squad-col', 'aria-label': '成员' },
+          createElement('div', { className: 'kt-r-card-head' },
+            createElement('div', { className: 'kt-r-card-title' }, '成员'),
+            createElement('span', { className: 'kt-r-squad-count' }, String(vm.summary.members))),
+          notice,
+          rows.length > 0
+            ? createElement('div', { className: 'kt-r-squad-list' }, rows)
+            : createElement('div', { className: 'kt-r-squad-none' }, '暂无成员'))
+      }
+
+
+      /**
+       * projection.squad → 三栏只读 view-model。
+       * @param {any} snapshot
+       * @param {{ now?: number, sessionTitle?: string }} [options]
+       */
+      function buildSquadBoardViewModel(snapshot, options) {
+        if (squadIsEmptySnapshot(snapshot)) return squadEmptyViewModel()
+        var opts = options || {}
+        var now = typeof opts.now === 'number' && isFinite(opts.now) ? opts.now : Date.now()
+        var rawMembers = squadArray(snapshot.members).filter(function (member) { return member && typeof member === 'object' })
+        var rawTasks = squadArray(snapshot.board.tasks).filter(function (task) { return task && typeof task === 'object' && typeof task.id === 'string' })
+        var rawLedger = squadArray(snapshot.ledger).filter(function (entry) { return entry && typeof entry === 'object' })
+        var memberNames = {}
+        rawMembers.forEach(function (member) {
+          if (typeof member.id === 'string' && member.id !== '') memberNames[member.id] = member.name || squadShortId(member.id)
+        })
+        var members = rawMembers.map(function (member) {
+          var id = String(member.id || '')
+          var name = squadText(member.name || squadShortId(id), 48) || '成员'
+          var role = member.role === 'lead' ? 'lead' : 'member'
+          var status = member.status || 'idle'
+          var taskId = typeof member.taskId === 'string' && member.taskId !== '' ? member.taskId : ''
+          var taskSubject = typeof member.taskSubject === 'string' ? member.taskSubject : ''
+          var hasTask = taskId !== ''
+          var monitorStatus = member.monitorStatus === 'paused' || member.monitorStatus === 'stalled' ? member.monitorStatus : ''
+          return {
+            id: id,
+            name: name,
+            role: role,
+            roleLabel: role === 'lead' ? '队长' : '成员',
+            presetLabel: squadText(member.preset || '未记录预设', 40),
+            modelLabel: squadText(member.model || '未记录模型', 64),
+            status: status,
+            statusLabel: squadMemberStatusLabel(status),
+            statusTone: squadToneOf(status),
+            taskId: taskId,
+            taskLabel: hasTask ? taskId + (taskSubject ? ' · ' + squadText(taskSubject, 64) : '') : '未认领任务',
+            activityLabel: formatSquadRelativeTime(member.recentAt, now),
+            monitorStatus: monitorStatus,
+            monitorBadge: squadMonitorBadgeOf(monitorStatus),
+            canMessage: role !== 'lead' && id !== '',
+            messageAriaLabel: '给成员 ' + name + ' 发消息',
+          }
+        })
+
+        function blockerLabelOf(task) {
+          var incomplete = squadArray(task.blockers).filter(function (blocker) { return blocker && blocker.status !== 'completed' })
+          if (incomplete.length === 0) return ''
+          return incomplete.map(function (blocker) {
+            var statusLabel = blocker.status ? squadTaskStatusLabel(blocker.status) : '无记录'
+            var subject = blocker.subject ? ' · ' + squadText(blocker.subject, 48) : ''
+            return String(blocker.id) + subject + '（' + statusLabel + '）'
+          }).join('、')
+        }
+
+        var tasks = rawTasks.map(function (task) {
+          var status = task.status === 'in_progress' || task.status === 'completed' ? task.status : 'pending'
+          var ownerId = typeof task.ownerId === 'string' && task.ownerId !== '' ? task.ownerId : ''
+          var ownerLabel = task.ownerName ? squadText(task.ownerName, 48) : (ownerId ? (memberNames[ownerId] || squadShortId(ownerId)) : '未认领')
+          var blockers = squadArray(task.blockers).map(function (blocker) {
+            return {
+              id: String(blocker.id || ''),
+              subject: squadText(blocker.subject || '', 80),
+              status: blocker.status || null,
+              statusLabel: blocker.status ? squadTaskStatusLabel(blocker.status) : '无记录',
+              done: blocker.status === 'completed',
+            }
+          })
+          var incomplete = blockers.filter(function (blocker) { return !blocker.done })
+          var blocked = status !== 'completed' && incomplete.length > 0
+          var ready = status === 'pending' && !blocked
+          var blockerText = blockers.length > 0 ? blockerLabelOf(task) : ''
+          var locationLabel
+          if (status === 'completed') locationLabel = '已完成，无阻塞'
+          else if (status === 'in_progress') locationLabel = '执行中：' + ownerLabel + (blocked ? '；仍等待 ' + blockerText : '')
+          else if (blocked) locationLabel = '卡在等待 ' + blockerText
+          else locationLabel = '可认领（无阻塞）'
+          var warnings = squadArray(task.writeScopeWarnings).map(function (warning) { return squadText(warning, 120) }).filter(Boolean)
+          return {
+            id: String(task.id),
+            subject: squadText(task.subject || task.id, 120),
+            description: squadText(task.description || '', 200),
+            status: status,
+            statusLabel: squadTaskStatusLabel(status),
+            statusTone: status === 'pending' && blocked ? 'warn' : squadToneOf(status),
+            ownerId: ownerId,
+            ownerLabel: ownerLabel,
+            ready: ready,
+            blocked: blocked,
+            blockedBy: squadArray(task.blockedBy).map(String),
+            blockers: blockers,
+            locationLabel: locationLabel,
+            warnings: warnings,
+            warningLabel: warnings.length > 0 ? '写范围提醒：' + warnings.join('；') : '',
+            writeScopes: squadArray(task.writeScopes).map(String),
+          }
+        })
+
+        var ledger = rawLedger.map(function (entry, index) {
+          var exitCode = typeof entry.exitCode === 'number' && isFinite(entry.exitCode) ? entry.exitCode : 1
+          var passed = exitCode === 0 && entry.passed !== false
+          var parsedTime = typeof entry.ts === 'string' && entry.ts !== '' ? Date.parse(entry.ts) : NaN
+          var timeLabel = isFinite(parsedTime) && parsedTime > 0 ? formatSquadRelativeTime(parsedTime, now) : (entry.ts ? squadText(entry.ts, 32) : '时间未记录')
+          var fingerprint = typeof entry.fingerprint === 'string' ? entry.fingerprint : ''
+          return {
+            id: String(entry.id || ('ledger-' + (index + 1))),
+            passed: passed,
+            verdictLabel: passed ? '通过' : '失败',
+            verdictTone: passed ? 'good' : 'danger',
+            exitLabel: 'exit ' + exitCode,
+            command: squadText(entry.command || '(未记录命令)', 140),
+            taskId: typeof entry.task === 'string' ? entry.task : '',
+            taskLabel: entry.task ? squadText(entry.task, 40) : '未关联任务',
+            actorLabel: entry.actor ? squadText(entry.actor, 48) : '未记录执行者',
+            timeLabel: timeLabel,
+            cwdLabel: squadText(entry.cwd || '未记录工作目录', 96),
+            fingerprintShort: fingerprint ? fingerprint.slice(0, 12) : '无指纹',
+            fingerprintFull: fingerprint,
+            scopeLabel: squadArray(entry.scope).length > 0 ? squadArray(entry.scope).map(String).join(', ') : '全工作区',
+          }
+        })
+
+        var greenCount = ledger.filter(function (entry) { return entry.passed }).length
+        var redCount = ledger.length - greenCount
+        var board = snapshot.board || {}
+        var updatedAt = typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : 0
+        return {
+          hasSquad: true,
+          emptyTitle: '',
+          emptyDesc: '',
+          header: {
+            sessionId: String(snapshot.rootSessionId || ''),
+            title: squadText(opts.sessionTitle || snapshot.rootTitle || squadShortId(snapshot.rootSessionId || ''), 60) || '小队',
+            updatedLabel: updatedAt > 0 ? '更新于 ' + formatSquadRelativeTime(updatedAt, now) : '',
+            readOnlyLabel: '只读',
+          },
+          summary: { members: members.length, tasks: tasks.length, ledger: ledger.length, green: greenCount, red: redCount },
+          board: {
+            total: typeof board.total === 'number' ? board.total : tasks.length,
+            pending: typeof board.pending === 'number' ? board.pending : 0,
+            inProgress: typeof board.inProgress === 'number' ? board.inProgress : 0,
+            completed: typeof board.completed === 'number' ? board.completed : 0,
+            ready: typeof board.ready === 'number' ? board.ready : 0,
+            blocked: typeof board.blocked === 'number' ? board.blocked : 0,
+          },
+          columns: {
+            members: members,
+            tasks: tasks,
+            ledger: ledger,
+          },
+        }
+      }
+
+  // ============================================================================
+  // client/src/07-action-models.js — 交接图片校验、工具状态与批量结果的纯逻辑
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   /** 批量操作结果摘要：全失败或部分失败给错误文案并列出失败数；0 成功且 0 总数返回 null；成功才给 ok 文案。 */
   function summarizeBatchOutcome(kind, total, okCount, errors) {
     var n = isFiniteNumber(total) ? total : 0
@@ -1803,9 +2638,243 @@
     return !!(snapshot.running === true || inboxUnsettled || legacyPending || snapshot.awaitingFirstTurn === true)
   }
 
+      // ============================================================================
+      // client/src/07b-compaction-ui-model.js — 压缩账目行与压缩状态行客户端纯模型（#11 #13）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // 浏览器包不能 ESM import lib；此处镜像 lib/compaction-stats.mjs 与 lib/compact-flow.mjs 的纯输出，
+      // 并由 client 测试逐例对照 lib 实现保证一致。
+      // ============================================================================
+      var KT_COMPACTION_MODES = ['manual', 'auto', 'precompact-hit']
+      var KT_COMPACT_CANCELLED_TEXT = '已取消，上下文未变'
+      var KT_COMPACT_NOT_RUNNING_TEXT = '当前没有进行中的手动压缩；自动接管压缩不提供取消'
+      var KT_COMPACT_FEEDBACK_TIMEOUT_MS = 6000
+
+      function compactFiniteNonNegative(value) {
+        var n = typeof value === 'number' ? value : Number(value)
+        if (!Number.isFinite(n) || n < 0) return undefined
+        return Math.round(n)
+      }
+
+      function compactNormalizeStats(stats) {
+        if (!stats || typeof stats !== 'object') return undefined
+        var mode = KT_COMPACTION_MODES.indexOf(stats.mode) !== -1 ? stats.mode : undefined
+        var stepsSummarized = compactFiniteNonNegative(stats.stepsSummarized)
+        var tokensBefore = compactFiniteNonNegative(stats.tokensBefore)
+        var tokensAfter = compactFiniteNonNegative(stats.tokensAfter)
+        var summaryTokens = compactFiniteNonNegative(stats.summaryTokens)
+        var durationMs = compactFiniteNonNegative(stats.durationMs)
+        if (mode === undefined || stepsSummarized === undefined || tokensBefore === undefined || durationMs === undefined) return undefined
+        var out = { mode: mode, stepsSummarized: stepsSummarized, tokensBefore: tokensBefore, durationMs: durationMs }
+        if (tokensAfter !== undefined) out.tokensAfter = tokensAfter
+        if (summaryTokens !== undefined) out.summaryTokens = summaryTokens
+        return out
+      }
+
+      function compactFormatTokenCount(value) {
+        var n = compactFiniteNonNegative(value)
+        if (n === undefined) return '—'
+        if (n < 1000) return String(n)
+        if (n < 1000000) return (n / 1000).toFixed(1) + 'k'
+        return (n / 1000000).toFixed(1) + 'M'
+      }
+
+      function compactFormatDuration(ms) {
+        var n = compactFiniteNonNegative(ms)
+        if (n === undefined) return '—'
+        var seconds = n / 1000
+        if (seconds < 60) {
+          var rounded = Math.round(seconds * 10) / 10
+          return (Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)) + 's'
+        }
+        var whole = Math.round(seconds)
+        return Math.floor(whole / 60) + 'm' + String(whole % 60).padStart(2, '0') + 's'
+      }
+
+      /** 与 lib/compaction-stats.mjs#formatCompactionStatsLine 同输出；旧日志/缺失必填返回空串。 */
+      function compactFormatStatsLine(stats) {
+        var normalized = compactNormalizeStats(stats)
+        if (!normalized) return ''
+        var context = '上下文 ' + compactFormatTokenCount(normalized.tokensBefore)
+        if (normalized.tokensAfter !== undefined) context += ' → ~' + compactFormatTokenCount(normalized.tokensAfter)
+        if (normalized.summaryTokens !== undefined) context += '（摘要 ' + compactFormatTokenCount(normalized.summaryTokens) + '）'
+        var line = normalized.stepsSummarized + ' 步已摘要 · ' + context + '· 耗时 ' + compactFormatDuration(normalized.durationMs)
+        if (normalized.mode === 'precompact-hit') line += ' · 预写命中'
+        return line
+      }
+
+      /** 与 lib/compaction-stats.mjs#buildCompactionStatsViewModel 同输出。 */
+      function compactStatsViewModel(stats) {
+        var normalized = compactNormalizeStats(stats)
+        if (!normalized) return { visible: false, line: '', prewrite: false }
+        return {
+          visible: true,
+          line: compactFormatStatsLine(normalized),
+          mode: normalized.mode,
+          prewrite: normalized.mode === 'precompact-hit',
+        }
+      }
+
+      /** 从 projection hidden 区间收集带 stats 的账目条目（仅 vm.visible 的区间；旧日志无 stats 不产生条目）。 */
+      function compactStatsEntries(projection) {
+        var ranges = extractHiddenRanges(projection)
+        var out = []
+        for (var i = 0; i < ranges.length; i++) {
+          var range = ranges[i]
+          if (!range || !range.stats) continue
+          var vm = compactStatsViewModel(range.stats)
+          if (!vm.visible) continue
+          out.push({ markerSeq: range.markerSeq, line: vm.line, mode: vm.mode, prewrite: vm.prewrite })
+        }
+        return out
+      }
+
+      /** 按 markerSeq 找对应压缩账目行；旧日志/无 stats 返回 null。 */
+      function compactStatsLineForMarker(projection, markerSeq) {
+        var target = Number(markerSeq)
+        if (!Number.isFinite(target)) return null
+        var entries = compactStatsEntries(projection)
+        for (var i = 0; i < entries.length; i++) {
+          if (entries[i].markerSeq === target) return entries[i]
+        }
+        return null
+      }
+
+      function compactProgressText(input) {
+        var opts = input || {}
+        var source = opts.source === undefined ? 'manual' : opts.source
+        var elapsedMs = Math.max(0, Number(opts.nowMs) - Number(opts.startedAt))
+        var seconds = Number.isFinite(elapsedMs) ? Math.floor(elapsedMs / 1000) : 0
+        return source === 'auto' ? '自动压缩中… ' + seconds + 's' : '压缩中… ' + seconds + 's'
+      }
+
+      function compactNormalizeCancelFeedback(result) {
+        if (result !== null && typeof result === 'object' && result.ok === true) {
+          var okText = typeof result.text === 'string' && result.text.trim() !== ''
+            ? result.text
+            : typeof result.message === 'string' && result.message.trim() !== ''
+              ? result.message
+              : KT_COMPACT_CANCELLED_TEXT
+          return { ok: true, text: okText }
+        }
+        var error = result !== null && typeof result === 'object'
+          ? (typeof result.error === 'string' && result.error.trim() !== '' ? result.error : typeof result.message === 'string' && result.message.trim() !== '' ? result.message : '')
+          : ''
+        return { ok: false, text: error !== '' ? error : KT_COMPACT_NOT_RUNNING_TEXT }
+      }
+
+      /** 与 lib/compact-flow.mjs#buildCompactStatusViewModel 同输出。 */
+      function compactStatusViewModel(input) {
+        var opts = input || {}
+        var running = opts.running === undefined ? null : opts.running
+        var nowMs = opts.nowMs === undefined ? Date.now() : opts.nowMs
+        var cancelFeedback = opts.cancelFeedback === undefined ? null : opts.cancelFeedback
+        if (cancelFeedback !== null && cancelFeedback !== undefined) {
+          var feedback = compactNormalizeCancelFeedback(cancelFeedback)
+          return { visible: true, state: 'feedback', tone: feedback.ok ? 'success' : 'error', text: feedback.text, action: null }
+        }
+        if (running !== null && running !== undefined) {
+          var source = running.source === 'auto' ? 'auto' : 'manual'
+          return {
+            visible: true,
+            state: 'running',
+            tone: 'progress',
+            text: compactProgressText({ source: source, startedAt: running.startedAt, nowMs: nowMs }),
+            action: source === 'manual' ? { id: 'compactCancel', label: '取消', enabled: true } : null,
+          }
+        }
+        return { visible: false, state: 'idle', tone: 'neutral', text: '', action: null }
+      }
+
+      /** 判断命令节点是否是正在运行的手动压缩命令（`/kt-rewind compact …`，排除 `compact cancel`）。 */
+      function isManualCompactCommandNode(node) {
+        if (!node || node.kind !== 'command' || !node.data) return false
+        var data = node.data
+        if (data.name !== 'kt-rewind') return false
+        if (data.outcome !== null && data.outcome !== undefined) return false
+        var args = typeof data.args === 'string' ? data.args.trim() : ''
+        if (args !== 'compact' && args.indexOf('compact ') !== 0 && args.indexOf('compact\n') !== 0) return false
+        if (args === 'compact cancel') return false
+        return true
+      }
+
+      /**
+       * 从聊天快照节点检测压缩进行态：手动命令节点优先（可取消）；否则看自动压缩运行节点（无取消）。
+       * @returns {{source: 'manual' | 'auto', key: string, startedAt?: number} | null}
+       */
+      function detectCompactRunningFromSnapshot(snapshot) {
+        if (!snapshot || !snapshot.nodes || typeof snapshot.nodes.values !== 'function') return null
+        var list = Array.from(snapshot.nodes.values())
+        var manual = null
+        var auto = null
+        for (var i = 0; i < list.length; i++) {
+          var node = list[i]
+          if (!node || !node.data) continue
+          if (isManualCompactCommandNode(node)) {
+            var commandId = node.data.commandId !== undefined && node.data.commandId !== null ? String(node.data.commandId) : String(node.key || node.data.seq || '')
+            manual = {
+              source: 'manual',
+              key: 'command:' + commandId,
+              startedAt: typeof node.data.time === 'number' && Number.isFinite(node.data.time) ? node.data.time : undefined,
+            }
+            continue
+          }
+          if (node.kind === 'compaction' && node.data.kind === 'compaction-progress' && node.data.status === 'running') {
+            auto = {
+              source: 'auto',
+              key: 'auto:' + String(node.key || node.anchorSeq || ''),
+              startedAt: undefined,
+            }
+          }
+        }
+        return manual || auto
+      }
+
+      /** 取消调用 tidyCall 的参数 JSON（与现有 tidyCall 通道一致）。 */
+      function compactCancelTidyPayload(sessionId) {
+        return JSON.stringify({ op: 'compactCancel', sessionId: typeof sessionId === 'string' ? sessionId : String(sessionId == null ? '' : sessionId) })
+      }
+
+      /** 归一化 tidyCall compactCancel 的原始返回（{ok,json}|{ok:false,error}）为可回显反馈。 */
+      function compactCancelFeedbackFromTidyResult(raw) {
+        var outcome = normalizeRemoteOutcome(raw)
+        if (!outcome.ok) return compactNormalizeCancelFeedback({ ok: false, error: outcome.error })
+        var value = outcome.value || {}
+        if (value.ok === false) return compactNormalizeCancelFeedback({ ok: false, error: value.error || '操作失败' })
+        var data = {}
+        if (typeof value.json === 'string') {
+          try { data = JSON.parse(value.json) } catch { return compactNormalizeCancelFeedback({ ok: false, error: '响应 JSON 解析失败' }) }
+        }
+        if (data && typeof data === 'object' && data.ok === false) return compactNormalizeCancelFeedback({ ok: false, error: data.error })
+        return compactNormalizeCancelFeedback({
+          ok: true,
+          text: data && typeof data === 'object'
+            ? (typeof data.message === 'string' && data.message !== '' ? data.message : (typeof data.text === 'string' ? data.text : ''))
+            : '',
+        })
+      }
+
+  // ============================================================================
+  // client/src/08-internals-export.js — globalThis.__ktRewindInternals 导出（供 node:test 使用）
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
   var core = Object.freeze({
     PACKAGE: PACKAGE,
     PROJECTION_KEY: PROJECTION_KEY,
+    pickSquadSession: pickSquadSession,
+    buildSquadBoardViewModel: buildSquadBoardViewModel,
+    formatSquadRelativeTime: formatSquadRelativeTime,
+    squadMonitorBadgeOf: squadMonitorBadgeOf,
+    squadDirectIdleState: squadDirectIdleState,
+    squadDirectOpen: squadDirectOpen,
+    squadDirectDraft: squadDirectDraft,
+    squadDirectSending: squadDirectSending,
+    squadDirectFailure: squadDirectFailure,
+    squadDirectSuccess: squadDirectSuccess,
+    normalizeSquadDirectText: normalizeSquadDirectText,
+    buildSquadDirectSendPayload: buildSquadDirectSendPayload,
+    parseSquadDirectSendResult: parseSquadDirectSendResult,
+    submitSquadDirectMessage: submitSquadDirectMessage,
+    renderSquadMembersColumn: renderSquadMembersColumn,
     MARKER_KIND: MARKER_KIND,
     REWIND_INVOCATIONS: REWIND_INVOCATIONS,
     isRewindMarkerEvent: isRewindMarkerEvent,
@@ -1878,6 +2947,11 @@
     contextGuardConnectedAutoHideKey: contextGuardConnectedAutoHideKey,
     contextGuardStatusActions: contextGuardStatusActions,
     contextGuardRestartNotice: contextGuardRestartNotice,
+    contextPanelViewModel: contextPanelViewModel,
+    renderContextPanel: renderContextPanel,
+    contextPanelCompactionSignal: contextPanelCompactionSignal,
+    notifyContextPanelRefresh: notifyContextPanelRefresh,
+    subscribeContextPanelRefresh: subscribeContextPanelRefresh,
     contextGuardDismissStatus: contextGuardDismissStatus,
     contextGuardPruneDismissed: contextGuardPruneDismissed,
     contextGuardPendingCount: contextGuardPendingCount,
@@ -1896,6 +2970,21 @@
     normalizeHandoffImageType: normalizeHandoffImageType,
     validateHandoffImageList: validateHandoffImageList,
     mergeHandoffImages: mergeHandoffImages,
+    compactNormalizeStats: compactNormalizeStats,
+    compactFormatTokenCount: compactFormatTokenCount,
+    compactFormatDuration: compactFormatDuration,
+    compactFormatStatsLine: compactFormatStatsLine,
+    compactStatsViewModel: compactStatsViewModel,
+    compactStatsEntries: compactStatsEntries,
+    compactStatsLineForMarker: compactStatsLineForMarker,
+    compactProgressText: compactProgressText,
+    compactNormalizeCancelFeedback: compactNormalizeCancelFeedback,
+    compactStatusViewModel: compactStatusViewModel,
+    isManualCompactCommandNode: isManualCompactCommandNode,
+    detectCompactRunningFromSnapshot: detectCompactRunningFromSnapshot,
+    compactCancelTidyPayload: compactCancelTidyPayload,
+    compactCancelFeedbackFromTidyResult: compactCancelFeedbackFromTidyResult,
+    KT_COMPACT_FEEDBACK_TIMEOUT_MS: KT_COMPACT_FEEDBACK_TIMEOUT_MS,
   })
 
   if (typeof globalScope !== 'undefined' && globalScope) {
@@ -1906,6 +2995,11 @@
     // Node 单测环境：不注册客户端插件。
     return
   }
+
+  // ============================================================================
+  // client/src/09-browser-bootstrap.js — 浏览器半引导：ModuleLoader 入口、React 读取与 domSupport store
+  // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+  // ============================================================================
 
   // ---------------------------------------------------------------------------
   // 浏览器半：React UI + Cordis 插件。
@@ -1962,8 +3056,12 @@
         return pair[0]
       }
 
+      // ============================================================================
+      // client/src/10-styles-actions.js — 样式表（一）：消息动作、设计令牌与通用组件
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 样式（一次性注入 head，插件卸载时移除）。---
-      var STYLES = [
+      var STYLES_ACTIONS = [
         '.kt-rewind-actions { display: inline-flex; align-items: center; gap: 8px; margin-inline-start: 0; vertical-align: middle; }',
         '.kt-rewind-action-wrap { position: relative; display: inline-flex; width: 28px; height: 28px; }',
         '.kt-rewind-action { appearance: none; border: none; background: transparent; color: var(--dsw-alias-label-tertiary, #adb2b8); display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 6px; border-radius: 8px; box-sizing: border-box; cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }',
@@ -2166,6 +3264,13 @@
         '.kt-r-icon-btn:disabled { opacity: 0.45; cursor: default; }',
         '.kt-r-spin { display: inline-block; width: 12px; height: 12px; border: 1.5px solid currentColor; border-top-color: transparent; border-radius: 50%; flex: none; animation: kt-r-rotate 0.65s linear infinite; corner-shape: round; }',
         '@keyframes kt-r-rotate { to { transform: rotate(360deg); } }',
+      ].join('\n')
+
+      // ============================================================================
+      // client/src/11-styles-tidy.js — 样式表（二）：对话整理 / 设置页 / 交接表单
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
+      var STYLES_TIDY = [
         '.kt-r-mode-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }',
         '.kt-r-mode-card { appearance: none; display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 12px; border-radius: 10px; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-well); color: var(--kt-r-text); text-align: left; cursor: pointer; transition: transform 240ms var(--kt-r-spring), background-color 200ms ease, border-color 200ms ease, box-shadow 240ms ease; }',
         '.kt-r-mode-card:active:not(:disabled) { transform: scale(0.96); }',
@@ -2345,6 +3450,49 @@
         '.kt-rewind-tidy-meta { color: var(--kt-r-text-muted); font-size: 12px; }',
       ].join('\n')
 
+      var STYLES = STYLES_ACTIONS + '\n' + STYLES_TIDY
+
+      // ============================================================================
+      // client/src/11b-styles-context-panel.js — Context 面板（#14）样式：占用条分类色块、阈值线、账本
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
+      var CONTEXT_PANEL_STYLES = [
+        '  .kt-r-context-panel { display: flex; flex-direction: column; gap: 8px; }',
+        '  .kt-r-context-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }',
+        '  .kt-r-context-used { font-size: 12px; font-weight: 600; color: var(--kt-r-text-strong); }',
+        '  .kt-r-context-pct { font-size: 12px; color: var(--kt-r-text-muted); }',
+        '  .kt-r-context-bar { position: relative; height: 10px; border-radius: 999px; background: var(--kt-r-bg-well); box-shadow: inset 0 0 0 1px var(--kt-r-border); }',
+        '  .kt-r-context-bar-fill { display: flex; width: 100%; height: 100%; border-radius: inherit; overflow: hidden; }',
+        '  .kt-r-context-seg { height: 100%; flex: 0 0 auto; min-width: 0; }',
+        '  .kt-r-context-seg-system { background: var(--kt-r-info); }',
+        '  .kt-r-context-seg-tools { background: var(--kt-r-cyan); }',
+        '  .kt-r-context-seg-messages { background: var(--kt-r-accent); }',
+        '  .kt-r-context-threshold-line { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; border-radius: 2px; background: var(--kt-r-text-strong); box-shadow: 0 0 0 1.5px var(--kt-r-bg-card); pointer-events: none; }',
+        '  .kt-r-context-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; color: var(--kt-r-text-muted); }',
+        '  .kt-r-context-legend-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }',
+        '  .kt-r-context-swatch { width: 8px; height: 8px; border-radius: 2px; flex: none; }',
+        '  .kt-r-context-swatch-system { background: var(--kt-r-info); }',
+        '  .kt-r-context-swatch-tools { background: var(--kt-r-cyan); }',
+        '  .kt-r-context-swatch-messages { background: var(--kt-r-accent); }',
+        '  .kt-r-context-legend-value { color: var(--kt-r-text); font-variant-numeric: tabular-nums; }',
+        '  .kt-r-context-threshold-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--kt-r-text); font-variant-numeric: tabular-nums; }',
+        '  .kt-r-context-trunc { font-size: 11px; line-height: 1.4; padding: 1px 6px; border-radius: 999px; background: var(--kt-r-bg-well); color: var(--kt-r-text-muted); border: 1px solid var(--kt-r-border); }',
+        '  .kt-r-context-trunc-warn { background: var(--kt-r-warn-bg); border-color: var(--kt-r-warn-border); color: var(--kt-r-warn); }',
+        '  .kt-r-context-ledger { display: flex; flex-direction: column; border-top: 1px solid var(--kt-r-border); margin-top: 2px; padding-top: 2px; }',
+        '  .kt-r-context-ledger-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 6px 0; }',
+        '  .kt-r-context-ledger-row + .kt-r-context-ledger-row { border-top: 1px solid var(--kt-r-border); }',
+        '  .kt-r-context-ledger-label { flex: none; font-size: 12px; line-height: 1.5; color: var(--kt-r-text-muted); }',
+        '  .kt-r-context-ledger-main { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; min-width: 0; text-align: right; }',
+        '  .kt-r-context-ledger-value { font-size: 12px; line-height: 1.5; font-weight: 600; color: var(--kt-r-text-strong); font-variant-numeric: tabular-nums; }',
+        '  .kt-r-context-ledger-sub { font-size: 11px; line-height: 1.4; color: var(--kt-r-text-dim); font-variant-numeric: tabular-nums; }',
+        '  .kt-r-context-empty { padding: 8px 0 2px; font-size: 12px; color: var(--kt-r-text-muted); }',
+      ].join('\n')
+      STYLES += '\n' + CONTEXT_PANEL_STYLES
+
+      // ============================================================================
+      // client/src/12-styles-handoff-feedback.js — 交接弹窗样式、样式注入、toast 与输入框回填
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       var HANDOFF_STYLES = [
         '.kt-h-source-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: 12px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); }',
         '.kt-h-source-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }',
@@ -2405,7 +3553,7 @@
         if (existing) existing.remove()
         var style = document.createElement('style')
         style.setAttribute('data-kt-rewind-style', '')
-        style.textContent = STYLES + '\n' + HANDOFF_STYLES
+        style.textContent = STYLES + '\n' + HANDOFF_STYLES + '\n' + SQUAD_STYLES.join('\n')
         document.head.appendChild(style)
         return function () { if (style.parentNode) style.parentNode.removeChild(style) }
       }
@@ -2470,6 +3618,49 @@
         tryOnce()
       }
 
+      // ============================================================================
+      // client/src/12b-styles-squad.js — 小队 Live board 三栏只读面板样式
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
+      var SQUAD_STYLES = [
+        '.kt-r-squad { display: flex; flex-direction: column; gap: 12px; min-width: 0; }',
+        '.kt-r-squad-head { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }',
+        '.kt-r-squad-title { font-size: 13.5px; font-weight: 600; line-height: 20px; color: var(--kt-r-text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 100%; }',
+        '.kt-r-squad-updated { font-size: 11.5px; color: var(--kt-r-text-muted); margin-left: auto; white-space: nowrap; }',
+        '.kt-r-squad-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; align-items: start; min-width: 0; }',
+        '.kt-r-squad-col { gap: 8px; padding: 12px; min-width: 0; }',
+        '.kt-r-squad-count { font-size: 11px; line-height: 18px; color: var(--kt-r-text-muted); background: var(--kt-r-bg-well); border-radius: 999px; padding: 1px 7px; font-variant-numeric: tabular-nums; flex: none; }',
+        '.kt-r-squad-summary { font-size: 11px; line-height: 16px; color: var(--kt-r-text-muted); }',
+        '.kt-r-squad-list { display: flex; flex-direction: column; gap: 8px; max-height: 420px; overflow-y: auto; overscroll-behavior: contain; min-width: 0; }',
+        '.kt-r-squad-row { display: flex; flex-direction: column; gap: 3px; padding: 8px 9px; border-radius: 10px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); min-width: 0; }',
+        '.kt-r-squad-rowtop { display: flex; align-items: center; gap: 5px; min-width: 0; flex-wrap: wrap; }',
+        '.kt-r-squad-name { font-size: 12.5px; font-weight: 600; color: var(--kt-r-text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 100%; }',
+        '.kt-r-squad-id { font-size: 11px; font-weight: 600; color: var(--kt-r-text-muted); font-variant-numeric: tabular-nums; }',
+        '.kt-r-squad-subject { font-size: 12px; line-height: 17px; color: var(--kt-r-text); overflow-wrap: anywhere; }',
+        '.kt-r-squad-location { font-size: 11.5px; line-height: 16px; color: var(--kt-r-text-muted); overflow-wrap: anywhere; }',
+        '.kt-r-squad-location.is-blocked { color: var(--kt-r-warn); }',
+        '.kt-r-squad-location.is-ready { color: var(--kt-r-success); }',
+        '.kt-r-squad-warning { font-size: 11px; line-height: 16px; color: var(--kt-r-warn); overflow-wrap: anywhere; }',
+        '.kt-r-squad-meta, .kt-r-squad-task, .kt-r-squad-activity { font-size: 11px; line-height: 16px; color: var(--kt-r-text-muted); overflow-wrap: anywhere; }',
+        '.kt-r-squad-task { color: var(--kt-r-text); }',
+        '.kt-r-squad-command { display: block; font-size: 11px; line-height: 16px; color: var(--kt-r-text); font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); background: var(--kt-r-bg-card); border-radius: 6px; padding: 4px 6px; overflow-wrap: anywhere; white-space: pre-wrap; }',
+        '.kt-r-squad-exit { font-size: 11px; line-height: 16px; color: var(--kt-r-text-muted); font-variant-numeric: tabular-nums; }',
+        '.kt-r-squad-msgwrap { margin-top: 4px; min-width: 0; }',
+        '.kt-r-squad-msg { display: flex; flex-direction: column; gap: 6px; min-width: 0; }',
+        '.kt-r-squad-msg-input { width: 100%; min-width: 0; height: 30px; font-size: 12.5px; }',
+        '.kt-r-squad-msg-actions { display: flex; align-items: center; gap: 6px; }',
+        '.kt-r-squad-msg-send, .kt-r-squad-msg-cancel { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 7px; }',
+        '.kt-r-squad-msg-open { align-self: flex-start; margin-top: 4px; }',
+        '.kt-r-squad-msg-error { font-size: 11.5px; line-height: 16px; color: var(--kt-r-danger); overflow-wrap: anywhere; }',
+        '.kt-r-squad-msg-notice { font-size: 11px; line-height: 16px; color: var(--kt-r-success); overflow-wrap: anywhere; }',
+        '.kt-r-squad-none { font-size: 11.5px; line-height: 17px; color: var(--kt-r-text-muted); padding: 8px 2px; }',
+        '@media (max-width: 600px) { .kt-r-squad-grid { grid-template-columns: minmax(0, 1fr); } .kt-r-squad-list { max-height: none; } }',
+      ]
+
+      // ============================================================================
+      // client/src/13-node-views.js — 对话节点渲染器：已回退分隔条、压缩交接文档、可见性宿主
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 分隔条渲染器（conversation.chat.node keyed 'kt-rewind-marker'）。---
       function RewindMarkerNodeView(props) {
         var data = (props.node && props.node.data) || {}
@@ -2504,7 +3695,23 @@
       function CompactDocNodeView(props) {
         var data = (props.node && props.node.data) || {}
         var seq = data.seq == null ? '' : String(data.seq)
-        return createElement('details', {
+        var projection = typeof props.useProjection === 'function' ? props.useProjection(PROJECTION_KEY) : null
+        var statsEntry = compactStatsLineForMarker(projection, data.seq)
+        var statsLine = statsEntry
+          ? createElement('div', {
+            'data-kt-compact-stats-line': '',
+            'data-kt-compact-stats-for': seq,
+            'data-kt-compact-prewrite': statsEntry.prewrite ? '' : undefined,
+            style: {
+              marginTop: '8px',
+              fontSize: '11px',
+              lineHeight: '16px',
+              color: 'var(--dsw-alias-label-caption, #8a8f98)',
+              fontVariantNumeric: 'tabular-nums',
+            },
+          }, statsEntry.line)
+          : null
+        var card = createElement('details', {
           open: true,
           'data-kt-rewind-compact-doc': seq,
           style: {
@@ -2527,6 +3734,8 @@
               color: 'var(--dsw-alias-label-primary, inherit)',
             },
           }, typeof data.text === 'string' ? data.text : ''))
+        if (!statsLine) return card
+        return createElement(react.Fragment, null, card, statsLine)
       }
 
       // --- 旧行隐藏宿主（conversation.input.overlay 常驻条目）：注入 style、自检 DOM。---
@@ -2540,6 +3749,8 @@
         })
         var projection = useProjection(PROJECTION_KEY)
         var ranges = useMemo(function () { return extractHiddenRanges(projection) }, [projection])
+        var contextPanelSignal = useMemo(function () { return contextPanelCompactionSignal(ranges) }, [ranges])
+        var lastContextPanelSignalRef = useRef(null)
         var uiRanges = useMemo(function () { return computeEffectiveUiRanges(nodes, ranges) }, [nodes, ranges])
         var hiddenKeys = useMemo(function () { return computeHiddenNodeKeys(nodes, uiRanges) }, [nodes, uiRanges])
         var hiddenTurns = useMemo(
@@ -2550,6 +3761,14 @@
         var styleRef = useRef(null)
         var support = useDomSupport()
         var handoff = extractHandoffPrompt(projection)
+
+        // Context 面板自动刷新：隐藏区间变化（压缩追加/回退改写）时广播一次，不轮询。
+        useEffect(function () {
+          var previous = lastContextPanelSignalRef.current
+          lastContextPanelSignalRef.current = contextPanelSignal
+          if (previous === null || previous === undefined || previous === contextPanelSignal) return
+          notifyContextPanelRefresh({ sessionId: sessionId })
+        }, [contextPanelSignal, sessionId])
 
         // 交接自动打开：只处理新鲜记录（120 秒内）且每个 seq 只处理一次（sessionStorage）。
         useEffect(function () {
@@ -2622,6 +3841,59 @@
           }
         }, [ranges.length, hiddenKeys.length, hiddenKeys.join('\u0000')])
 
+        // #11 自动 compact-checkpoint 分隔线账目行：原生压缩行不归本插件渲染，按 hidden 区间 stats 在行下补一行小字。
+        var statsEntries = useMemo(function () { return compactStatsEntries(projection) }, [projection])
+        var autoStatsSignature = statsEntries.map(function (entry) { return String(entry.markerSeq) + ':' + entry.line }).join('\u0000')
+        useEffect(function () {
+          if (typeof document === 'undefined') return undefined
+          var cancelled = false
+          var wanted = {}
+          for (var i = 0; i < statsEntries.length; i++) {
+            if (statsEntries[i].markerSeq === undefined || statsEntries[i].markerSeq === null) continue
+            wanted[String(statsEntries[i].markerSeq)] = statsEntries[i]
+          }
+          function sync() {
+            if (cancelled) return
+            var injected = document.querySelectorAll('[data-kt-compact-stats-injected]')
+            for (var j = 0; j < injected.length; j++) {
+              var el = injected[j]
+              var key = el.getAttribute('data-kt-compact-stats-for')
+              var entry = wanted[key]
+              if (!entry || el.getAttribute('data-kt-compact-stats-text') !== entry.line) el.parentNode.removeChild(el)
+            }
+            Object.keys(wanted).forEach(function (key) {
+              var selector = '[data-kt-compact-stats-injected][data-kt-compact-stats-for="' + escapeCssAttributeValue(key) + '"]'
+              if (document.querySelector(selector)) return
+              var button = document.querySelector('[data-compaction-seq="' + escapeCssAttributeValue(key) + '"]')
+              if (!button || !button.parentNode) return
+              var row = typeof button.closest === 'function' ? button.closest('[class*="compactionRow"]') : null
+              var anchor = row && row.parentNode ? row : button.parentNode
+              if (!anchor || !anchor.parentNode) return
+              var line = document.createElement('div')
+              line.setAttribute('data-kt-compact-stats-injected', '')
+              line.setAttribute('data-kt-compact-stats-for', key)
+              line.setAttribute('data-kt-compact-stats-text', wanted[key].line)
+              if (wanted[key].prewrite) line.setAttribute('data-kt-compact-prewrite', '')
+              line.textContent = wanted[key].line
+              line.style.cssText = 'margin:4px 0 8px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-caption, #8a8f98);font-variant-numeric:tabular-nums;text-align:center;'
+              anchor.parentNode.insertBefore(line, anchor.nextSibling)
+            })
+          }
+          sync()
+          var observer = typeof MutationObserver === 'function' && document.body
+            ? new MutationObserver(function () { sync() })
+            : null
+          if (observer) observer.observe(document.body, { childList: true, subtree: true })
+          return function () {
+            cancelled = true
+            if (observer) observer.disconnect()
+            var leftovers = document.querySelectorAll('[data-kt-compact-stats-injected]')
+            for (var k = 0; k < leftovers.length; k++) {
+              if (leftovers[k].parentNode) leftovers[k].parentNode.removeChild(leftovers[k])
+            }
+          }
+        }, [autoStatsSignature, sessionId])
+
         var degradedNotice = support === 'missing' && hiddenKeys.length > 0
           ? createElement('div', {
             className: 'kt-rewind-degraded-notice',
@@ -2640,6 +3912,10 @@
           }))
       }
 
+      // ============================================================================
+      // client/src/14-dialog-shells.js — 弹窗外壳与确认 / 兜底复制弹窗
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 确认弹窗（portal 到 body；react-dom 不可用时退回内联 fixed）。---
       function DialogShell(props) {
         useEffect(function () {
@@ -2768,6 +4044,10 @@
             }, '关闭')))
       }
 
+      // ============================================================================
+      // client/src/15-message-actions.js — 消息级动作（撤回重发 / 删除单条 / 回退到此）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       var ACTION_META = {
         withdraw: {
           title: '撤回并重发',
@@ -3012,6 +4292,10 @@
         return createElement(react.Fragment, null, children)
       }
 
+      // ============================================================================
+      // client/src/16-browser-runtime.js — 全局弹框 store、runtime 与 tidy / contextGuard 远程调用
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 全局弹框 store（右键菜单/设置页触发；第一个挂载的 host 渲染）---
       var globalDialogState = null
       var globalDialogListeners = new Set()
@@ -3104,6 +4388,10 @@
         })
       }
 
+      // ============================================================================
+      // client/src/17-context-guard-banner.js — 上下文守护横幅（composer 上方轻量询问）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       /** 对话内轻量询问横幅：挂在 VisibilityHost（composer overlayAnchor）内，绝对定位于输入框上方。 */
       function ContextGuardBanner(props) {
         var sessionId = props.sessionId
@@ -3458,6 +4746,10 @@
         return createPortal && typeof document !== 'undefined' && document.body ? createPortal(outer, document.body) : outer
       }
 
+      // ============================================================================
+      // client/src/18-tool-status-pill.js — 底部 dock「工具现状」胶囊控制器
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 底部 dock「工具现状」胶囊控制器：查看本会话工具/MCP，收回误放行的 MCP。 ---
       function toolStatusCallOp(body, sessionId) {
         const op = Object.assign({}, body)
@@ -3772,6 +5064,134 @@
         }
       }
 
+      // ============================================================================
+      // client/src/18b-compact-status-line.js — 底部 dock 压缩状态行（#13）：压缩中计时 + 手动取消
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
+      // --- 压缩状态行：从聊天快照观察进行中的压缩（手动命令优先，其次自动接管）；只在运行期间 1s tick，不常驻轮询。 ---
+      function compactCancelRequest(sessionId) {
+        return Promise.resolve().then(function () {
+          return callTidy('tidyCall', [compactCancelTidyPayload(sessionId)])
+        })
+      }
+
+      function CompactStatusLine(props) {
+        const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
+        const useChat = props.useChat
+        const detected = typeof useChat === 'function'
+          ? useChat(function (snapshot) { return detectCompactRunningFromSnapshot(snapshot) })
+          : null
+        const tickPair = useState(0)
+        const setTick = tickPair[1]
+        const [feedback, setFeedback] = useState(null)
+        const [busy, setBusy] = useState(false)
+        const observedRef = useRef(null)
+        const dismissedRef = useRef(null)
+        const detectedKey = detected ? detected.key : null
+
+        var running = null
+        var runningKey = null
+        if (!detected) {
+          observedRef.current = null
+          dismissedRef.current = null
+        } else if (dismissedRef.current !== detected.key) {
+          if (!observedRef.current || observedRef.current.key !== detected.key) {
+            observedRef.current = {
+              key: detected.key,
+              startedAt: typeof detected.startedAt === 'number' && Number.isFinite(detected.startedAt) ? detected.startedAt : Date.now(),
+            }
+          }
+          running = { source: detected.source, startedAt: observedRef.current.startedAt }
+          runningKey = detected.key
+        }
+
+        // 只有压缩进行期间才开 1s tick；结束后立即清定时器，不常驻轮询。
+        useEffect(function () {
+          if (!runningKey) return undefined
+          const id = setInterval(function () { setTick(function (n) { return n + 1 }) }, 1000)
+          return function () { clearInterval(id) }
+        }, [runningKey])
+
+        // 新一轮压缩开始时清掉上一轮的一次性回显。
+        const prevDetectedKeyRef = useRef(detectedKey)
+        useEffect(function () {
+          if (detectedKey && detectedKey !== prevDetectedKeyRef.current) setFeedback(null)
+          prevDetectedKeyRef.current = detectedKey
+        }, [detectedKey])
+
+        // 取消回显短时保留，超时自动清除。
+        useEffect(function () {
+          if (!feedback) return undefined
+          const id = setTimeout(function () { setFeedback(null) }, KT_COMPACT_FEEDBACK_TIMEOUT_MS)
+          return function () { clearTimeout(id) }
+        }, [feedback])
+
+        const vm = compactStatusViewModel({ running: running, nowMs: Date.now(), cancelFeedback: feedback })
+        if (!vm.visible) return null
+
+        function onCancel() {
+          if (busy || !runningKey) return
+          const key = runningKey
+          setBusy(true)
+          compactCancelRequest(sessionId).then(function (raw) {
+            const out = compactCancelFeedbackFromTidyResult(raw)
+            if (out.ok) dismissedRef.current = key
+            setFeedback({ ok: out.ok, message: out.text })
+            setBusy(false)
+          }, function (caught) {
+            setFeedback({ ok: false, message: formatRemoteError(caught) })
+            setBusy(false)
+          })
+        }
+
+        const tone = vm.tone === 'success'
+          ? 'var(--kt-r-accent, #3aa76d)'
+          : vm.tone === 'error'
+            ? 'var(--kt-r-danger, #d64545)'
+            : 'var(--dsw-alias-label-tertiary, #8a8f98)'
+        return createElement('div', {
+          'data-kt-compact-status': vm.state,
+          'data-kt-compact-tone': vm.tone,
+          role: 'status',
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '8px',
+            boxSizing: 'border-box',
+            height: '22px',
+            lineHeight: '22px',
+            padding: '0 8px',
+            font: 'inherit',
+            fontSize: '12px',
+            fontVariantNumeric: 'tabular-nums',
+            whiteSpace: 'nowrap',
+            color: tone,
+          },
+        },
+          createElement('span', { 'data-kt-compact-status-text': '' }, vm.text),
+          vm.action
+            ? createElement('button', {
+              type: 'button',
+              'data-kt-compact-cancel': '',
+              disabled: busy || !vm.action.enabled,
+              onClick: onCancel,
+              style: {
+                background: 'transparent',
+                border: 'none',
+                padding: '0 2px',
+                font: 'inherit',
+                color: 'var(--kt-r-accent, #4c7ef3)',
+                cursor: busy ? 'default' : 'pointer',
+                opacity: busy ? 0.5 : 1,
+              },
+            }, vm.action.label)
+            : null)
+      }
+
+      // ============================================================================
+      // client/src/19-kt-select.js — KtSelect 自定义下拉选择器
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 自定义下拉选择器（select-only combobox + portal 浮层，不被弹窗滚动区裁切）。---
       function KtSelect(props) {
         var groups = Array.isArray(props.groups) ? props.groups : []
@@ -4003,6 +5423,10 @@
         return createElement('div', { className: 'kt-h-select-wrap' }, children)
       }
 
+      // ============================================================================
+      // client/src/20-handoff-dialog.js — HandoffDialog（上）：状态、图片处理与提交动作
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       function optionDomId(listId, value) {
         return listId + '-opt-' + String(value).replace(/[^a-zA-Z0-9_-]/g, '_')
       }
@@ -4405,6 +5829,11 @@
           void doSubmit(options)
         }
 
+        // ============================================================================
+        // client/src/21-handoff-dialog-view.js — HandoffDialog（下）：渲染
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
+
         var loading = !options && !optionsError
         var teamAvailable = options ? options.teamAvailable !== false : true
         var currentGroups = options ? groupsOf(options) : []
@@ -4684,6 +6113,10 @@
         )
       }
 
+      // ============================================================================
+      // client/src/22-session-dialogs-menu.js — 移入回收站弹窗、全局弹框宿主、会话信息与侧栏菜单项
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 弹框：移入回收站（右键菜单危险操作二次确认）---
       function TidyTrashDialog(props) {
         var pendingPair = useState(false)
@@ -4945,6 +6378,10 @@
         }, '移入回收站')
       }
 
+      // ============================================================================
+      // client/src/23-kt-controls.js — 设置页设计系统（一）：图标、按钮、徽标、步进器与策略网格
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 设置页「对话整理」标签页（settings.section）· Flexoki Ink & Copper 设计系统 ---
 
       var KT_ICON_PATHS = {
@@ -4953,6 +6390,7 @@
         trash: ['M4 7 H20', 'M9 7 V4.5 H15 V7', 'M6.5 7 L7.5 20 H16.5 L17.5 7', 'M10 11 V16', 'M14 11 V16'],
         archive: ['M3.5 4.5 H20.5 V8.5 H3.5 Z', 'M5 8.5 V19.5 H19 V8.5', 'M10 12 H14'],
         shield: ['M12 3 L20 6 V11.5 C20 16.5 16.5 19.8 12 21 C7.5 19.8 4 16.5 4 11.5 V6 Z', 'M9 12 L11.2 14.2 L15.2 10'],
+        users: ['M9 11 A3.5 3.5 0 1 1 9 4 A3.5 3.5 0 1 1 9 11 Z', 'M2.5 20 C2.5 16.4 5.2 14.2 9 14.2 C12.8 14.2 15.5 16.4 15.5 20', 'M16 5.2 A3.2 3.2 0 0 1 16 11.4', 'M17.5 14.5 C19.8 15 21.5 16.8 21.5 20'],
         clock: ['M12 21 A9 9 0 1 1 12 3 A9 9 0 1 1 12 21 Z', 'M12 7 V12 L15.2 14'],
         check: ['M5 12.5 L9.5 17 L19 7.5'],
         checkCircle: ['M12 21 A9 9 0 1 1 12 3 A9 9 0 1 1 12 21 Z', 'M8.2 12.3 L10.8 14.8 L15.8 9.6'],
@@ -5113,6 +6551,10 @@
           }))
       }
 
+      // ============================================================================
+      // client/src/24-kt-motion.js — 设置页设计系统（二）：动效与折叠 / 文案 / 计数 / Tab 组件
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- Motion helpers（WAAPI + CSS transitions，可中断；按用户要求不随系统减弱动效降级）。---
       var KT_EASE_OUT = 'cubic-bezier(0.23, 1, 0.32, 1)'
 
@@ -5363,6 +6805,10 @@
           }))
       }
 
+      // ============================================================================
+      // client/src/25-kt-dialog-primitives.js — 设置页设计系统（三）：弹窗、提示与卡片容器
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       function KtFallbackModal(props) {
         useEffect(function () {
           function onKeyDown(event) {
@@ -5551,6 +6997,10 @@
             createElement('span', { className: 'kt-r-input-suffix' }, '分钟')))
       }
 
+      // ============================================================================
+      // client/src/26-context-guard-settings.js — 上下文守护设置面板（服务器卡片与阈值表单）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       function ContextGuardServerCard(props) {
         var s = props.server
         var triggers = Array.isArray(s.triggers) ? s.triggers : []
@@ -5765,6 +7215,10 @@
               }))
       }
 
+      // ============================================================================
+      // client/src/27-tidy-settings-state.js — TidySettingsSection（一）：策略转换、状态与数据加载
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       function policyToRaw(policy) {
         var p = policy || {}
         var raw = {}
@@ -5780,6 +7234,7 @@
           { id: 'tidy', label: '会话整理', icon: 'sliders' },
           { id: 'trash', label: '回收站', icon: 'trash' },
           { id: 'context', label: '上下文守护', icon: 'shield' },
+          { id: 'squad', label: '小队', icon: 'users' },
         ]
         var tabPair = useState('compact')
         var tab = tabPair[0]
@@ -5838,6 +7293,10 @@
         var setThresholdTokensErr = thresholdTokensErrPair[1]
         var thresholdTokensFocusedRef = useRef(false)
         var compactRefreshSeqRef = useRef(0)
+        var contextPanelPair = useState(null)
+        var contextPanel = contextPanelPair[0]
+        var setContextPanel = contextPanelPair[1]
+        var contextPanelRequestRef = useRef(0)
         var sliderTimerRef = useRef(null)
         var thresholdFlashTimerRef = useRef(null)
 
@@ -6027,6 +7486,8 @@
             var t = Number(payload.thresholdTokens) > 0 ? String(payload.thresholdTokens) : ''
             setThresholdTokensDraft(t)
           }
+          // 阈值/模式变化后同步刷新 Context 面板，保证阈值线与设置页回显同源同值。
+          void refreshContextPanel()
         }
 
         function flashThresholdSaved() {
@@ -6045,6 +7506,16 @@
           })
         }
 
+        function refreshContextPanel() {
+          var seq = ++contextPanelRequestRef.current
+          return callTidy('tidyCall', [JSON.stringify({ op: 'contextPanelGet' })]).catch(function () { return null }).then(function (raw) {
+            if (seq !== contextPanelRequestRef.current) return { ok: false }
+            var out = parseTidyInner(raw)
+            if (out.ok && out.data && typeof out.data === 'object') setContextPanel(out.data)
+            return out
+          })
+        }
+
         function refreshContextGuard() {
           return contextGuardGetSnapshot().then(function (out) {
             if (out.ok && out.data && typeof out.data === 'object') setContextGuardData(out.data)
@@ -6052,6 +7523,10 @@
           })
         }
 
+        // ============================================================================
+        // client/src/28-tidy-settings-actions.js — TidySettingsSection（二）：标题补全、刷新、阈值保存与子代理镜像卡
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
         /** 标题异步补全：跳过在途 id；按 100 个分片并发请求，单片成功即合并，失败静默且释放该片 id。 */
         function requestTitles(requests) {
           var list = Array.isArray(requests) ? requests : []
@@ -6121,6 +7596,18 @@
           void refresh()
           void refreshCompact()
           void refreshContextGuard()
+        }, [])
+
+        // Context 面板：打开「智能压缩」页签时拉取一次；不做轮询。
+        useEffect(function () {
+          if (tab === 'compact') void refreshContextPanel()
+        }, [tab])
+
+        // 压缩完成 / 区间变化时由 VisibilityHost 广播，面板自动刷新账本与摘要占用。
+        useEffect(function () {
+          return subscribeContextPanelRefresh(function () {
+            void refreshContextPanel()
+          })
         }, [])
 
         function selectCompactMode(replaceNative) {
@@ -6292,6 +7779,10 @@
           runtime.startSessionWithDraft(prompt)
         }
 
+        // ============================================================================
+        // client/src/29-tidy-settings-policy.js — TidySettingsSection（三）：策略保存、预设/工作区编辑、整理执行与撤销
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
         function updatePolicyRaw(key, value) {
           setPolicyRaw(function (cur) { var next = Object.assign({}, cur || {}); next[key] = value; return next })
           setPolicyErrors(function (cur) { if (!cur || !cur[key]) return cur || {}; var next = Object.assign({}, cur); delete next[key]; return next })
@@ -6570,6 +8061,10 @@
           }
         }
 
+        // ============================================================================
+        // client/src/30-tidy-settings-compact-tab.js — TidySettingsSection（四）：候选列表与紧凑阈值 Tab 渲染
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
         function candidateListView(items) {
           var list = Array.isArray(items) ? items : []
           if (list.length === 0) return null
@@ -6616,6 +8111,7 @@
               : createElement('span', { className: 'kt-r-badge ' + badgeToneClass(view.badgeTone) }, view.statusText)
 
           return createElement('div', { className: 'kt-r-panel', role: 'tabpanel', id: 'kt-r-panel-compact', 'aria-labelledby': 'kt-r-tab-compact', 'data-kt-r-tabpanel': 'compact' },
+            renderContextPanelCard(),
             // 卡片 1：压缩引擎
             createElement(KtCard, {
               title: '压缩引擎',
@@ -6901,6 +8397,21 @@
           )
         }
 
+      // ============================================================================
+      // client/src/30b-tidy-context-panel-card.js — 智能压缩页签顶部的 Context 面板接线（#14）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
+      /** 将面板数据转成视图模型并渲染；尚未拉到数据时不出卡片，避免布局抖动与读屏噪音。 */
+      function renderContextPanelCard() {
+        var model = contextPanelViewModel(contextPanel)
+        if (!model) return null
+        return renderContextPanel(createElement, model, KtCard)
+      }
+
+        // ============================================================================
+        // client/src/31-tidy-settings-tidy-tab.js — TidySettingsSection（五）：Tab 2 会话整理渲染
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
         // ---------------- Tab 2：会话整理 ----------------
         function renderTidyTab() {
           if (!data || !data.state || !policyRaw) {
@@ -7135,6 +8646,10 @@
           })())
         }
 
+        // ============================================================================
+        // client/src/32-tidy-settings-trash-tab.js — TidySettingsSection（六）：Tab 3 回收站、保护与审计渲染
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
         // ---------------- Tab 3：回收站、保护与审计 ----------------
         function renderTrashTab() {
           if (!data || !data.state) {
@@ -7280,6 +8795,10 @@
             }, auditBody))
         }
 
+        // ============================================================================
+        // client/src/33-tidy-settings-modals.js — TidySettingsSection（七）：弹窗渲染与组件主返回
+        // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+        // ============================================================================
         // ---------------- 弹窗渲染 ----------------
         function renderConfirmModal() {
           if (confirmState !== null) lastConfirmRef.current = confirmState
@@ -7490,6 +9009,7 @@
               if (keyName === 'tidy') return renderTidyTab()
               if (keyName === 'trash') return renderTrashTab()
               if (keyName === 'context') return renderContextTab()
+              if (keyName === 'squad') return createElement(SquadBoardPanel)
               return renderCompactTab()
             },
           }),
@@ -7523,6 +9043,136 @@
           createElement(GlobalDialogsHost, { onClose: closeGlobalDialog, onOpenSession: function (id) { runtime.openSession(id) } }))
       }
 
+      // ============================================================================
+      // client/src/33b-squad-board.js — 设置页「小队」三栏面板（成员 / 任务 / 台账证据）
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // 仅订阅 sessions 列表里的 squad 投影；唯一写操作是成员行直连消息（#10），不提供 pause/kill/改派等 steering。
+      // ============================================================================
+
+      function sendSquadDirectMessage(payload) {
+        return callTidy('tidyCall', [JSON.stringify(payload)]).then(function (raw) {
+          return parseSquadDirectSendResult(raw)
+        }, function (caught) {
+          return { ok: false, error: formatRemoteError(caught) }
+        })
+      }
+
+      function useSquadBoardListState() {
+        var list = runtime._sessions && runtime._sessions.list ? runtime._sessions.list : null
+        var subscribe = useMemo(function () {
+          return function (callback) {
+            return list && typeof list.subscribe === 'function' ? list.subscribe(callback) : function () {}
+          }
+        }, [list])
+        var getSnapshot = useMemo(function () {
+          return function () {
+            return list && typeof list.getSnapshot === 'function' ? list.getSnapshot() : null
+          }
+        }, [list])
+        return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+      }
+
+      function squadBadgeNode(key, label, tone) {
+        return createElement('span', { key: key, className: 'kt-r-badge kt-r-badge-' + tone }, label)
+      }
+
+      function renderSquadTasksColumn(vm) {
+        var rows = vm.columns.tasks.map(function (task) {
+          return createElement('div', { key: 'squad-task-' + task.id, className: 'kt-r-squad-row', 'data-squad-task': task.id, 'data-squad-task-status': task.status },
+            createElement('div', { className: 'kt-r-squad-rowtop' },
+              createElement('span', { className: 'kt-r-squad-id' }, task.id),
+              createElement('span', { className: 'kt-r-badge kt-r-badge-' + task.statusTone }, task.statusLabel)),
+            createElement('div', { className: 'kt-r-squad-subject', title: task.description || undefined }, task.subject),
+            createElement('div', {
+              className: 'kt-r-squad-location' + (task.blocked ? ' is-blocked' : (task.ready ? ' is-ready' : '')),
+            }, task.locationLabel),
+            task.warningLabel
+              ? createElement('div', { className: 'kt-r-squad-warning' }, task.warningLabel)
+              : null)
+        })
+        var summary = '共 ' + vm.board.total + ' · 可认领 ' + vm.board.ready + ' · 受阻 ' + vm.board.blocked
+        var split = '待认领 ' + vm.board.pending + ' · 进行中 ' + vm.board.inProgress + ' · 已完成 ' + vm.board.completed
+        return createElement('section', { key: 'squad-col-tasks', className: 'kt-r-card kt-r-squad-col', 'aria-label': '任务' },
+          createElement('div', { className: 'kt-r-card-head' },
+            createElement('div', { className: 'kt-r-card-title' }, '任务'),
+            createElement('span', { className: 'kt-r-squad-count' }, String(vm.summary.tasks))),
+          createElement('div', { className: 'kt-r-squad-summary' }, summary),
+          createElement('div', { className: 'kt-r-squad-summary' }, split),
+          rows.length > 0
+            ? createElement('div', { className: 'kt-r-squad-list' }, rows)
+            : createElement('div', { className: 'kt-r-squad-none' }, '任务板还是空的'))
+      }
+
+      function renderSquadLedgerColumn(vm) {
+        var rows = vm.columns.ledger.map(function (entry) {
+          return createElement('div', { key: 'squad-ledger-' + entry.id, className: 'kt-r-squad-row', 'data-squad-ledger': entry.id, 'data-squad-ledger-passed': entry.passed ? 'true' : 'false' },
+            createElement('div', { className: 'kt-r-squad-rowtop' },
+              squadBadgeNode('verdict', entry.verdictLabel, entry.verdictTone),
+              createElement('span', { className: 'kt-r-squad-exit' }, entry.exitLabel)),
+            createElement('code', { className: 'kt-r-squad-command', title: entry.command }, entry.command),
+            createElement('div', { className: 'kt-r-squad-meta' }, entry.taskLabel + ' · ' + entry.actorLabel),
+            createElement('div', { className: 'kt-r-squad-meta' }, entry.timeLabel + ' · ' + entry.cwdLabel),
+            createElement('div', { className: 'kt-r-squad-meta', title: (entry.fingerprintFull || '无指纹') + ' · 范围 ' + entry.scopeLabel }, '指纹 ' + entry.fingerprintShort))
+        })
+        var summary = '通过 ' + vm.summary.green + ' · 失败 ' + vm.summary.red
+        return createElement('section', { key: 'squad-col-ledger', className: 'kt-r-card kt-r-squad-col', 'aria-label': '台账证据' },
+          createElement('div', { className: 'kt-r-card-head' },
+            createElement('div', { className: 'kt-r-card-title' }, '台账证据'),
+            createElement('span', { className: 'kt-r-squad-count' }, String(vm.summary.ledger))),
+          createElement('div', { className: 'kt-r-squad-summary' }, summary),
+          rows.length > 0
+            ? createElement('div', { className: 'kt-r-squad-list' }, rows)
+            : createElement('div', { className: 'kt-r-squad-none' }, '暂无验证记录'))
+      }
+
+      function SquadBoardPanel() {
+        var listState = useSquadBoardListState()
+        var picked = pickSquadSession(listState, runtime._activeSessionId)
+        var messagePair = useState(squadDirectIdleState(''))
+        var messageState = messagePair[0]
+        var setMessageState = messagePair[1]
+        var vm = buildSquadBoardViewModel(picked ? picked.snapshot : null, {
+          now: Date.now(),
+          sessionTitle: picked ? picked.title : '',
+        })
+        var sessionId = vm.header.sessionId
+        useEffect(function () { setMessageState(squadDirectIdleState('')) }, [sessionId])
+        if (!vm.hasSquad) {
+          return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-empty': 'true' },
+            createElement('div', { className: 'kt-r-empty' },
+              createElement('div', { className: 'kt-r-empty-title' }, vm.emptyTitle),
+              createElement('div', { className: 'kt-r-empty-desc' }, vm.emptyDesc)))
+        }
+        var ui = {
+          message: messageState,
+          onOpen: function (member) { setMessageState(squadDirectOpen(member)) },
+          onDraft: function (value) { setMessageState(function (previous) { return squadDirectDraft(previous, value) }) },
+          onCancel: function () { setMessageState(squadDirectIdleState('')) },
+          onSubmit: function () {
+            if (messageState.sending === true) return
+            setMessageState(squadDirectSending(messageState))
+            submitSquadDirectMessage(messageState, vm.header.sessionId, sendSquadDirectMessage).then(function (outcome) {
+              setMessageState(outcome.state)
+            })
+          },
+        }
+        return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-session': vm.header.sessionId },
+          createElement('div', { className: 'kt-r-squad-head' },
+            createElement('div', { className: 'kt-r-squad-title', title: vm.header.sessionId }, vm.header.title),
+            createElement('span', { className: 'kt-r-badge kt-r-badge-neutral' }, vm.header.readOnlyLabel),
+            vm.header.updatedLabel
+              ? createElement('span', { className: 'kt-r-squad-updated' }, vm.header.updatedLabel)
+              : null),
+          createElement('div', { className: 'kt-r-squad-grid' },
+            renderSquadMembersColumn(createElement, vm, ui),
+            renderSquadTasksColumn(vm),
+            renderSquadLedgerColumn(vm)))
+      }
+
+      // ============================================================================
+      // client/src/34-plugin-apply.js — 插件本体：Cordis apply、插槽注册与导出
+      // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
+      // ============================================================================
       // --- 插件本体。 ---
       var name = PACKAGE
       var inject = ['slots', 'remote', 'sessions', 'uiConversation', 'conversation', 'uiWorkspace']
@@ -7542,6 +9192,8 @@
           return false
         }
         runtime._openSession = openSessionById
+        runtime._sessions = ctx.sessions || null
+        runtime._activeSessionId = runtime._activeSessionId || ''
 
         runtime._startSessionWithDraft = function (prompt) {
           try {
@@ -7593,12 +9245,22 @@
           }, VisibilityHost)
         })
         ctx.slots.inject('conversation.composer.dock', function () {
-          return ctx.slots.register({
+          var disposeCompactStatus = ctx.slots.register({
+            name: 'conversation.composer.dock',
+            id: 'kt-compact-status',
+            order: 4,
+            inject: function (sessionId) { return { sessionId: sessionId ? String(sessionId) : '' } },
+          }, CompactStatusLine)
+          var disposeToolStatus = ctx.slots.register({
             name: 'conversation.composer.dock',
             id: 'kt-tool-status',
             order: 5,
-            inject: function (sessionId) { return { sessionId: sessionId ? String(sessionId) : '' } },
+            inject: function (sessionId) { var sid = sessionId ? String(sessionId) : ''; if (sid) runtime._activeSessionId = sid; return { sessionId: sid } },
           }, ToolStatusPill)
+          return function () {
+            try { disposeToolStatus() } catch { /* noop */ }
+            try { disposeCompactStatus() } catch { /* noop */ }
+          }
         })
 
         var mounted = false
