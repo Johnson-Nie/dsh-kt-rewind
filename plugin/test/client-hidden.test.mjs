@@ -236,3 +236,34 @@ test('负偏移合成子节点按归属事件隐藏，正偏移的尾部/提示�
   assert.ok(!keep.includes('turn-tail'))
   assert.ok(!keep.includes('notice'))
 })
+
+test('删除单条助手回复后同轮 turn-tail（操作栏/用量尾巴）随回复隐藏；回复仍在时不误隐藏', () => {
+  const nodes = [
+    { key: 't11-user', kind: 'user', anchorSeq: 122, location: loc(11) },
+    { key: 't11-process', kind: 'turn-process', anchorSeq: 124.9, location: { kind: 'turn', turn: { turn: 11 } } },
+    { key: 't11-ai', kind: 'assistant-step', anchorSeq: 125, location: loc(11) },
+    { key: 't11-tail', kind: 'turn-tail', anchorSeq: 127.1, location: { kind: 'turn', turn: { turn: 11 } } },
+    { key: 'marker-ai', kind: 'kt-rewind-marker', anchorSeq: 128, location: loc(11), data: markerData(128, 125, 125, DELETE_ONE_TEXT) },
+    { key: 'marker-user', kind: 'kt-rewind-marker', anchorSeq: 130, location: loc(11), data: markerData(130, 122, 122, DELETE_ONE_TEXT) },
+  ]
+  const aiDeleted = core.computeHiddenNodeKeys(nodes, [{ startSeq: 125, endSeq: 125, markerSeq: 128, seqs: [125] }])
+  assert.ok(aiDeleted.includes('t11-ai'), '被删除的助手回复隐藏')
+  assert.ok(aiDeleted.includes('t11-tail'), '回复已删除后，复制/点赞/分享与用量的尾巴不能残留成孤立的空工具条')
+  assert.ok(!aiDeleted.includes('t11-user'), '未被删除的用户提问保留')
+
+  const userOnly = core.computeHiddenNodeKeys(nodes, [{ startSeq: 122, endSeq: 122, markerSeq: 130, seqs: [122] }])
+  assert.ok(userOnly.includes('t11-user'), '被删除的用户消息隐藏')
+  assert.ok(!userOnly.includes('t11-ai'), '助手回复仍在')
+  assert.ok(!userOnly.includes('t11-tail'), '助手回复仍可见时，操作栏与用量尾巴保留')
+
+  const both = core.computeHiddenNodeKeys(nodes, [
+    { startSeq: 125, endSeq: 125, markerSeq: 128, seqs: [125] },
+    { startSeq: 122, endSeq: 122, markerSeq: 130, seqs: [122] },
+  ])
+  assert.ok(both.includes('t11-tail'), '提问与回复都删除后，尾巴一并隐藏')
+
+  // 同轮还有其它可见的助手侧内容（例如工具过程/另一条回复）时，不因删除其中一条回复隐藏尾巴
+  const withTool = [...nodes, { key: 't11-tool', kind: 'tool-call', anchorSeq: 126, location: loc(11) }]
+  const keepTail = core.computeHiddenNodeKeys(withTool, [{ startSeq: 125, endSeq: 125, markerSeq: 128, seqs: [125] }])
+  assert.ok(!keepTail.includes('t11-tail'), '同轮仍有可见工具/助手内容时，操作栏不应误隐藏')
+})

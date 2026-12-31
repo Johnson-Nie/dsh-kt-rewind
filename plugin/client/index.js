@@ -163,6 +163,27 @@
       seen[node.key] = true
       keys.push(node.key)
     }
+    // 「操作栏 + 用量」尾巴（turn-tail）只该跟着可见的助手侧内容出现：删除单条助手回复或
+    // 「回退到此」移除回复后，不能留下只有复制/点赞/用量数字的孤立空工具条。
+    // 判定口径：同轮仍有任一可见的助手侧节点（assistant-step / 工具过程 / 报错卡等）就保留尾巴；
+    // 只剩用户消息、分隔条、turn-process 等非助手内容时一并隐藏。
+    var visibleAssistantByTurn = Object.create(null)
+    var tailNodes = []
+    for (var n = 0; n < nodes.length; n++) {
+      var viewNode = nodes[n]
+      if (!viewNode || typeof viewNode.key !== 'string') continue
+      var viewTurn = turnOfViewNode(viewNode)
+      if (!isFiniteNumber(viewTurn)) continue
+      if (viewNode.kind === 'turn-tail') { tailNodes.push({ key: viewNode.key, turn: viewTurn }); continue }
+      if (viewNode.kind === 'user' || viewNode.kind === 'steering' || viewNode.kind === 'turn-process' || viewNode.kind === MARKER_KIND) continue
+      if (seen[viewNode.key] !== true) visibleAssistantByTurn[viewTurn] = true
+    }
+    for (var q = 0; q < tailNodes.length; q++) {
+      var tail = tailNodes[q]
+      if (visibleAssistantByTurn[tail.turn] === true || seen[tail.key] === true) continue
+      seen[tail.key] = true
+      keys.push(tail.key)
+    }
     return keys
   }
 
