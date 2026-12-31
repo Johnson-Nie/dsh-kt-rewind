@@ -233,6 +233,7 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
         try {
           stateDir = ensureSquadStateDir(resolveDataDir(), header.id)
           activeSquadDirs.add(path.basename(stateDir))
+          while (activeSquadDirs.size > 30) activeSquadDirs.delete(activeSquadDirs.values().next().value)
           if (hasExplicitDataDir) pruneSquadStateDirs(resolveDataDir(), { exclude: [...activeSquadDirs] })
         } catch (error) {
           logWarn(`squad-mode: 创建小队状态目录失败：${messageOf(error)}`)
