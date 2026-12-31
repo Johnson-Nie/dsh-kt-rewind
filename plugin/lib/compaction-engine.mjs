@@ -355,7 +355,7 @@ export function resolveRetainBudgetTokens(contextWindow, { thresholdTokens, thre
  * @param {{ctx: any, getLive: () => any, dataDirOf: () => string, warn: (message: string) => void, runProgressSummaryImpl?: Function, buildDocument?: Function, precompact?: any, precompactTick?: Function}} deps - 依赖。
  * @returns {{sync: () => number, restore: () => void, count: () => number, dispose: () => void}} 控制句柄。
  */
-export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runProgressSummaryImpl, buildDocument, precompact, precompactTick }) {
+export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runProgressSummaryImpl, buildDocument, precompact, precompactTick, onAutoCompactionSummary }) {
   /** @type {Map<any, any>} */
   const patched = new Map()
   let tokenMeterRef
@@ -533,6 +533,8 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
           if (shadowedSeqs && shadowedSeqs.length > 0) {
             const live = readLiveConfig()
             const sessionId = String(session.id)
+            let accountStartedAt = Date.now()
+            let accountMode = 'auto'
             try {
               const shadowedSet = new Set(shadowedSeqs)
               const lastRealUserSeq = [...(session.surface?.nodes ?? [])].reverse().find(seq => {
@@ -560,6 +562,9 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
                 if (draft && typeof draft.markdown === 'string' && draft.markdown.trim() !== '') {
                   progressMarkdown = draft.markdown
                   meta = draft
+                  accountMode = 'precompact-hit'
+                  // 预写命中：耗时才从实际提交开始计（不含后台预写耗时）。
+                  accountStartedAt = Date.now()
                 }
               }
               if (!progressMarkdown) {
@@ -590,8 +595,15 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
                 meta = summaryRes
               }
               const finalText = typeof buildDocument === 'function'
-                ? await buildDocument({ session, progressMarkdown, focus: '', enginePath: true })
+                ? await buildDocument({ session, progressMarkdown, focus: '', enginePath: true, agent })
                 : progressMarkdown
+              try {
+                if (typeof onAutoCompactionSummary === 'function') {
+                  onAutoCompactionSummary({ agent, session, shadowedSeqs, mode: accountMode, finalText, progressMarkdown, startedAt: accountStartedAt })
+                }
+              } catch (accountError) {
+                warn(`kt-rewind: 自动压缩账目登记降级: ${accountError && typeof accountError.message === 'string' ? accountError.message : String(accountError)}`)
+              }
               // 注意宿主 frameSummary 会自行包裹 <compacted-summary>，这里只返回正文不重复套标签。
               precompact?.noteCompactionSucceeded?.(sessionId)
               return {

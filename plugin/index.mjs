@@ -38,7 +38,8 @@ import {
   SETTINGS_NS,
   SUBAGENT_MODEL_SYNC_MODES,
   REWIND_MARKER_TEXT,
-  RETRY_MARKER_TEXT, HIDE_RANGE_RECORD_TYPE } from './lib/constants.mjs'
+  RETRY_MARKER_TEXT, HIDE_RANGE_RECORD_TYPE, COMPACT_STATS_RECORD_TYPE } from './lib/constants.mjs'
+import { buildCompactionStats, countSummarizedSteps, measureSummaryTokens, pickTokensBefore, pickTokensAfter } from './lib/compaction-stats.mjs'
 import { badConfig, messageOf, registryUnavailable } from './lib/errors.mjs'
 import { ktRewindDomainSpec } from './lib/domain.mjs'
 import {
@@ -379,6 +380,35 @@ export async function apply(ctx, config = {}) {
     noteActiveSession(session)
     try {
       if (!session || !event || event.type === 'tool/result') return
+      if (event.type === 'user/message' && event.surfaceOp?.op === 'replace' && String(event.data?.source?.kind || '') === 'compact-checkpoint') {
+        const pending = pendingAutoStats.get(String(session.id))
+        if (pending) {
+          pendingAutoStats.delete(String(session.id))
+          // 宿主 append 已同步完成、projection 已更新；微任务中读压缩后同源计量并写账目记录。
+          queueMicrotask(() => {
+            try {
+              const sessionId = String(session.id)
+              let tokensAfter
+              try { tokensAfter = pickTokensAfter(readContextUsage(sessionId)) } catch { /* 计量失败不阻塞 */ }
+              const stats = buildCompactionStats({
+                mode: pending.mode,
+                stepsSummarized: pending.stepsSummarized,
+                tokensBefore: pending.tokensBefore,
+                tokensAfter,
+                summaryTokens: pending.summaryTokens,
+                durationMs: Date.now() - pending.startedAt,
+              })
+              if (stats) {
+                appendPluginRecord(session, COMPACT_STATS_RECORD_TYPE, {
+                  markerSeq: event.seq, startSeq: event.surfaceOp.startSeq, endSeq: event.surfaceOp.endSeq, stats,
+                })
+              }
+            } catch (error) {
+              try { warn(`kt-rewind: 自动压缩账目写入降级: ${messageOf(error)}`) } catch { /* noop */ }
+            }
+          })
+        }
+      }
       if (event.type === 'turn/end') {
         handoffHost.scheduleTurnEndPrebuild?.(session)
         return
@@ -548,7 +578,29 @@ export async function apply(ctx, config = {}) {
   }
 
   // 可选：接管宿主原生压缩（compactReplaceNative 开关打开时生效；关闭时原样走原生摘要）。
-  const compactionOverride = installCompactionOverride({ ctx, getLive, dataDirOf, warn, buildDocument: buildCompactDocument, precompact, precompactTick })
+  /** 自动接管压缩的待提交账目（宿主随后追加 compact-checkpoint replace 时落盘）。 */
+  const pendingAutoStats = new Map()
+  const compactionOverride = installCompactionOverride({
+    ctx, getLive, dataDirOf, warn, buildDocument: buildCompactDocument, precompact, precompactTick,
+    onAutoCompactionSummary: (info) => {
+      try {
+        const session = info?.session
+        if (!session || typeof session.id === 'undefined' || session.id === null) return
+        const sessionId = String(session.id)
+        let tokensBefore
+        try { tokensBefore = pickTokensBefore(readContextUsage(sessionId)) } catch { /* 计量失败不阻塞 */ }
+        pendingAutoStats.set(sessionId, {
+          mode: info.mode === 'precompact-hit' ? 'precompact-hit' : 'auto',
+          stepsSummarized: countSummarizedSteps(sessionEvents(session), info.shadowedSeqs),
+          tokensBefore,
+          summaryTokens: measureSummaryTokens(ctx.get('tokenMeter'), info.finalText),
+          startedAt: Number.isFinite(info.startedAt) ? info.startedAt : Date.now(),
+        })
+      } catch (error) {
+        warn(`kt-rewind: 自动压缩账目登记降级: ${messageOf(error)}`)
+      }
+    },
+  })
 
   // --- 存储领域 'kt-rewind'：惰性解析 + 记忆化（storageDomain 可选；缺失时命令返回结构化错误）。
   /** @type {Promise<any> | undefined} */
@@ -786,6 +838,10 @@ export async function apply(ctx, config = {}) {
     const dataDir = dataDirOf()
     const archiveId = randomUUID()
     const createdAt = Date.now()
+    let tokensBefore
+    if (meta.stats) {
+      try { tokensBefore = pickTokensBefore(await readContextUsage(sessionId)) } catch { /* 计量失败不阻塞 */ }
+    }
     let blob
     try {
       blob = await archive.writeArchiveBlob(dataDir, {
@@ -817,6 +873,28 @@ export async function apply(ctx, config = {}) {
       return { ok: false, error: `追加回退标记失败，未修改会话：${messageOf(error)}` }
     }
     let warning = ''
+    if (meta.stats) {
+      try {
+        const summaryText = markerData.content.map(part => part?.text || '').join('')
+        let tokensAfter
+        try { tokensAfter = pickTokensAfter(await readContextUsage(sessionId)) } catch { /* 计量失败不阻塞 */ }
+        const stats = buildCompactionStats({
+          mode: meta.stats.mode ?? 'manual',
+          stepsSummarized: countSummarizedSteps(events, plan.shadowedSeqs),
+          tokensBefore,
+          tokensAfter,
+          summaryTokens: measureSummaryTokens(ctx.get('tokenMeter'), summaryText),
+          durationMs: Date.now() - (Number.isFinite(meta.stats.startedAt) ? meta.stats.startedAt : createdAt),
+        })
+        if (stats) {
+          appendPluginRecord(session, COMPACT_STATS_RECORD_TYPE, {
+            markerSeq: marker.seq, startSeq: plan.startSeq, endSeq: plan.endSeq, stats,
+          })
+        }
+      } catch (error) {
+        warn(`kt-rewind: 压缩账目写入降级: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
+      }
+    }
     try {
       await archive.appendArchiveEntry(dataDir, {
         id: archiveId,
@@ -1658,7 +1736,7 @@ export async function apply(ctx, config = {}) {
       modelContextWindow: readContextWindowTokens(ctx, session), warn,
     })
     if (!summary.ok) return { kind: 'error', text: `kt-rewind compact: ${summary.error}（未修改会话）` }
-    const docBody = await buildCompactDocument({ session, progressMarkdown: summary.markdown, focus })
+    const docBody = await buildCompactDocument({ session, progressMarkdown: summary.markdown, focus, agent })
     const replacementText = composeCompactReplacement(docBody)
     const commitWork = async () => {
       const busyAgain = busyReason(sessionEvents(session))
@@ -1668,7 +1746,7 @@ export async function apply(ctx, config = {}) {
       if (fresh.startSeq !== plan.startSeq || fresh.endSeq !== plan.endSeq || !sameSeqList(fresh.shadowedSeqs, plan.shadowedSeqs)) {
         return { kind: 'error', text: 'kt-rewind compact: 生成交接文档期间会话可见区间有变化，未修改会话；请重新执行 /kt-rewind compact' }
       }
-      const replaced = await runManualCompactionWithLifecycle(session, fresh, { replacementText, sourceKind: COMPACT_SOURCE_KIND, archiveKind: 'compact' }, { provider: summary.provider, model: summary.model })
+      const replaced = await runManualCompactionWithLifecycle(session, fresh, { replacementText, sourceKind: COMPACT_SOURCE_KIND, archiveKind: 'compact', stats: { mode: 'manual', startedAt: compactStartedAt } }, { provider: summary.provider, model: summary.model })
       if (!replaced.ok) return { kind: 'error', text: `kt-rewind compact: ${replaced.error}` }
       precompact.noteCompactionSucceeded(String(session.id))
       try {
