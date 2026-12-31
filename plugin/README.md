@@ -1,6 +1,6 @@
-# KT Rewind（dsh-kt-rewind）
+# KT Rewind · 上下文窗口管理（dsh-kt-rewind）
 
-DeepSeek Harness（DSH）的纯插件对话上下文工具：原地回退、删消息、压缩、交接与整理老会话。
+DeepSeek Harness（DSH）的上下文窗口管理插件：原地回退与删消息、接管压缩（硬规则保留、证据可取回）、对话交接、整理老会话。只管模型能看到的上下文，不碰工作区文件与 git。
 
 ## 安装与升级
 
