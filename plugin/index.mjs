@@ -424,7 +424,7 @@ export async function apply(ctx, config = {}) {
    * 统一拼接最终进度摘要正文 + 用户硬规则原话区 + 机械实时清单 + 元数据注释（不含外层 <compacted-summary> 包装）。
    * 手动压缩再用 composeCompactReplacement 包装；引擎接管直接把返回值交给宿主 frameSummary。
    */
-  async function buildCompactDocument({ session, progressMarkdown, focus = '' }) {
+  async function buildCompactDocument({ session, progressMarkdown, focus = '', agent }) {
     const { collectHardRulesBlock, collectMechanicalBlocks, renderMetaComment, parseMetaFromText } = await import('./lib/preserve-blocks.mjs')
     const allEvents = sessionEvents(session)
     const bySeq = new Map(allEvents.map(e => [e.seq, e]))
@@ -446,7 +446,18 @@ export async function apply(ctx, config = {}) {
     const mech = collectMechanicalBlocks({ surfaceEvents, prevMechanical })
     const { collectPreservationFromEvents, buildPreservationAppendix } = await import('./lib/preservation.mjs')
     const carried = buildPreservationAppendix({ ...collectPreservationFromEvents(allEvents, session.surface?.nodes || []), agentRules: [] })
-    const parts = [String(progressMarkdown || '').trim(), carried, hardRules.text, mech.text].filter(s => typeof s === 'string' && s.trim() !== '')
+    const { collectLiveStateSnapshot, renderLiveStateBlock, stripLiveStateBlocks } = await import('./lib/live-state.mjs')
+    let liveStateBlock = ''
+    try {
+      const snapshot = await collectLiveStateSnapshot({ ctx, agent, session, warn })
+      liveStateBlock = renderLiveStateBlock(snapshot)
+    } catch (error) {
+      warn(`kt-rewind: live-state 快照采集降级（已跳过）: ${messageOf(error)}`)
+    }
+    // 旧 <live-state> 一律剥除，只保留本次最新采集（覆盖不累积、不残留已结束成员）。
+    const progressClean = stripLiveStateBlocks(String(progressMarkdown || '').trim())
+    const carriedClean = stripLiveStateBlocks(carried)
+    const parts = [progressClean, carriedClean, hardRules.text, liveStateBlock, mech.text].filter(s => typeof s === 'string' && s.trim() !== '')
     const metaText = renderMetaComment({
       ruleSeqs: Array.isArray(hardRules.ruleSeqs) ? hardRules.ruleSeqs : [],
       readFiles: mech.readFiles || [],
@@ -1720,6 +1731,7 @@ export async function apply(ctx, config = {}) {
    * @returns {Promise<{kind: string, text: string}>} 命令结果。
    */
   async function compactWithoutFollowUp(session, agent, focus) {
+    const compactStartedAt = Date.now()
     await drain()
     const busy = busyReason(sessionEvents(session))
     if (busy !== null) return { kind: 'error', text: `kt-rewind compact: 会话正忙（${busy}），无法压缩；请等待当前生成/工具调用结束后再试` }
