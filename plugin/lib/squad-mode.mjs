@@ -13,7 +13,8 @@
 import os from 'node:os'
 import path from 'node:path'
 import { SETTINGS_NS } from './constants.mjs'
-import { SQUAD_PRESET_ID, buildSquadPresetDefinition } from './squad-preset.mjs'
+import { SQUAD_PRESET_ID, VERIFIER_PRESET_ID, buildSquadPresetDefinition } from './squad-preset.mjs'
+import { buildVerifierPresetDefinition, verifierContractText } from './squad-verifier.mjs'
 import {
   ensureSquadStateDir,
   pruneSquadStateDirs,
@@ -25,6 +26,7 @@ const LEAF_TOOLS = new Set(['subagent', 'subagent_fork'])
 const PERSONA_PREFIX_SECTION = 'deployment:persona-prefix'
 const SQUAD_MEMBER_SECTION = 'squad:member'
 const SQUAD_CONTEXT_SECTION = 'squad:context'
+const VERIFIER_CONTRACT_SECTION = 'squad:verifier'
 const DEFAULT_VERIFY_DELAY_MS = 1500
 
 const EXECUTOR_PERSONA = [
@@ -158,7 +160,7 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
 
   let disposed = false
   let mountSeq = 0
-  let activeMount = null // { seq, unregister, ready, closed, verifyTimer }
+  let activeMount = null // { seq, registrations: [{ id, unregister }], ready, closed, verifyTimer }
   let currentScopeService = null
   const brokenBySeq = new Map()
   const handledAgents = new WeakSet()
@@ -226,6 +228,40 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
       const presetId = currentPresetId(ctx, agent)
 
       if (isRoot) {
+        if (presetId === VERIFIER_PRESET_ID) {
+          handledAgents.add(agent)
+          let stateDir = null
+          try {
+            stateDir = ensureSquadStateDir(resolveDataDir(), header.id)
+            activeSquadDirs.add(path.basename(stateDir))
+            while (activeSquadDirs.size > 30) activeSquadDirs.delete(activeSquadDirs.values().next().value)
+            if (hasExplicitDataDir) pruneSquadStateDirs(resolveDataDir(), { exclude: [...activeSquadDirs] })
+          } catch (error) {
+            logWarn(`squad-mode: 创建验证员状态目录失败：${messageOf(error)}`)
+          }
+          if (stateDir) {
+            try {
+              const baseOrder = agent.ctx?.get?.('systemPrompt')?.getSectionOrder?.('DEPLOYMENT_PERSONA_PREFIX') ?? 0
+              addSection(agent, {
+                name: VERIFIER_CONTRACT_SECTION,
+                order: baseOrder,
+                text: verifierContractText(stateDir, squadLedgerCliPath(resolveDataDir())),
+              })
+            } catch (error) {
+              logWarn(`squad-mode: 注入验证员契约失败：${messageOf(error)}`)
+            }
+          }
+          try {
+            const teams = ctx.get('agentTeams')
+            if (teams && typeof teams.setEnabled === 'function') {
+              const already = typeof teams.isEnabled === 'function' ? teams.isEnabled(agent) : false
+              if (already !== true) await teams.setEnabled(agent, true)
+            }
+          } catch (error) {
+            logWarn(`squad-mode: 自动开启 Team 模式失败：${messageOf(error)}`)
+          }
+          return
+        }
         if (presetId !== SQUAD_PRESET_ID) return
         handledAgents.add(agent)
         // 先同步注册环境段与状态目录，再异步开启 Team 模式，避免首轮系统提示组装抢跑。
@@ -282,13 +318,21 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
           logWarn(`squad-mode: 准备小队成员状态目录失败：${messageOf(error)}`)
           try { stateDir = squadStateDir(resolveDataDir(), rootSessionIdOf(agent)) } catch { stateDir = path.join(os.tmpdir(), 'kt-rewind-squad', 'default') }
         }
-        addSection(agent, {
-          name: SQUAD_MEMBER_SECTION,
-          order: baseOrder + 1,
-          text: memberContractText(stateDir, squadLedgerCliPath(resolveDataDir())),
-        })
+        if (presetId === VERIFIER_PRESET_ID) {
+          addSection(agent, {
+            name: VERIFIER_CONTRACT_SECTION,
+            order: baseOrder + 1,
+            text: verifierContractText(stateDir, squadLedgerCliPath(resolveDataDir())),
+          })
+        } else {
+          addSection(agent, {
+            name: SQUAD_MEMBER_SECTION,
+            order: baseOrder + 1,
+            text: memberContractText(stateDir, squadLedgerCliPath(resolveDataDir())),
+          })
+        }
       } catch (error) {
-        logWarn(`squad-mode: 注入小队成员契约失败：${messageOf(error)}`)
+        logWarn(`squad-mode: 注入小队成员/验证员契约失败：${messageOf(error)}`)
       }
     })
   })
@@ -297,17 +341,24 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
     const timer = setTimeout(async () => {
       if (mount.closed || disposed || activeMount !== mount) return
       try {
-        let broken
-        if (typeof service.resolve === 'function') {
-          const resolved = await service.resolve(SQUAD_PRESET_ID)
-          broken = resolved?.broken
-        } else if (typeof service.list === 'function') {
-          const rows = await service.list()
-          broken = (rows || []).find((r) => r?.id === SQUAD_PRESET_ID)?.broken
+        let firstBroken
+        for (const { id } of mount.registrations) {
+          if (mount.closed || disposed || activeMount !== mount) return
+          let broken
+          if (typeof service.resolve === 'function') {
+            const resolved = await service.resolve(id)
+            broken = resolved?.broken
+          } else if (typeof service.list === 'function') {
+            const rows = await service.list()
+            broken = (rows || []).find((r) => r?.id === id)?.broken
+          }
+          if (broken) {
+            firstBroken = firstBroken || broken
+            logWarn(`squad-mode: ${id} 预设已注册但挂载诊断失败（预设列表可见但选中会报 invalid）：\n${broken}`)
+          }
         }
-        if (broken) {
-          brokenBySeq.set(mount.seq, broken)
-          logWarn(`squad-mode: ${SQUAD_PRESET_ID} 预设已注册但挂载诊断失败（预设列表可见但选中会报 invalid）：\n${broken}`)
+        if (firstBroken) {
+          brokenBySeq.set(mount.seq, firstBroken)
         } else {
           brokenBySeq.delete(mount.seq)
         }
@@ -324,13 +375,14 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
     mount.closed = true
     if (mount.verifyTimer) clearTimeout(mount.verifyTimer)
     if (mount.ready) await mount.ready
-    const fn = mount.unregister
-    mount.unregister = null
-    if (typeof fn !== 'function') return
-    try {
-      await fn()
-    } catch (error) {
-      logWarn(`squad-mode: 注销预设 ${SQUAD_PRESET_ID} 失败：${messageOf(error)}`)
+    const registrations = mount.registrations.splice(0)
+    for (const { id, unregister } of registrations) {
+      if (typeof unregister !== 'function') continue
+      try {
+        await unregister()
+      } catch (error) {
+        logWarn(`squad-mode: 注销预设 ${id} 失败：${messageOf(error)}`)
+      }
     }
   }
 
@@ -341,7 +393,7 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
       return null
     }
     const seq = ++mountSeq
-    const mount = { seq, unregister: null, ready: null, closed: false, verifyTimer: null }
+    const mount = { seq, registrations: [], ready: null, closed: false, verifyTimer: null }
 
     mount.ready = (async () => {
       let availableSubagentPresets
@@ -351,6 +403,8 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
           availableSubagentPresets = (rows || [])
             .filter((r) => r && !r.broken && typeof r.id === 'string' && r.id !== SQUAD_PRESET_ID)
             .map((r) => r.id)
+          // verifier 预设由本插件同批注册，名册里此刻还没有它，显式补入可用名单。
+          if (!availableSubagentPresets.includes(VERIFIER_PRESET_ID)) availableSubagentPresets.push(VERIFIER_PRESET_ID)
         }
       } catch {
         availableSubagentPresets = undefined // 名册读取失败时退回默认白名单
@@ -365,23 +419,32 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
       } catch (error) {
         logWarn(`squad-mode: 读取宿主 standard 预设失败，回退内置快照：${messageOf(error)}`)
       }
-      const definition = buildSquadPresetDefinition({ availableSubagentPresets, standardDocument })
-      const unregister = await (typeof registerOverride === 'function'
-        ? registerOverride(service, definition)
-        : service.register(definition))
-
-      if (mount.closed || disposed || activeMount !== mount) {
-        if (typeof unregister === 'function') {
-          try { await unregister() } catch { /* 迟到注销尽力清理 */ }
+      const definitions = [
+        buildSquadPresetDefinition({ availableSubagentPresets, standardDocument }),
+        buildVerifierPresetDefinition({ standardDocument }),
+      ]
+      for (const definition of definitions) {
+        if (mount.closed || disposed || activeMount !== mount) break
+        let unregister
+        try {
+          unregister = await (typeof registerOverride === 'function'
+            ? registerOverride(service, definition)
+            : service.register(definition))
+        } catch (error) {
+          logWarn(`squad-mode: 注入 ${definition.id} 预设失败（若存在同名静态 preset-${definition.id} 或其他插件的 ${definition.id} 请先移除）：${messageOf(error)}`)
+          continue
         }
-        return
+        if (mount.closed || disposed || activeMount !== mount) {
+          if (typeof unregister === 'function') {
+            try { await unregister() } catch { /* 迟到注销尽力清理 */ }
+          }
+          break
+        }
+        if (typeof unregister === 'function') mount.registrations.push({ id: definition.id, unregister })
       }
-      mount.unregister = typeof unregister === 'function' ? unregister : null
-      scheduleVerify(mount, service)
+      if (mount.registrations.length > 0) scheduleVerify(mount, service)
     })().catch((error) => {
-      if (!mount.closed && !disposed) {
-        logWarn(`squad-mode: 注入小队预设失败（若存在同名静态 preset-squad 或其他插件的 squad 请先移除）：${messageOf(error)}`)
-      }
+      if (!mount.closed && !disposed) logWarn(`squad-mode: 注入小队/验证员预设异常：${messageOf(error)}`)
     })
 
     return mount
@@ -426,7 +489,7 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
 
   return {
     get isRegistered() {
-      return Boolean(activeMount && !activeMount.closed && activeMount.unregister)
+      return Boolean(activeMount && !activeMount.closed && activeMount.registrations.length > 0)
     },
     get broken() {
       return activeMount ? brokenBySeq.get(activeMount.seq) : undefined

@@ -125,7 +125,7 @@ describe('buildSquadPresetDefinition', () => {
 
     const subagent = def.plugins.find((p) => p.id === 'tool-subagent')
     assert.equal(subagent.config.agentPreset, 'engineer')
-    assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer', 'writer'])
+    assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer', 'writer', 'verifier'])
     assert.equal(subagent.config.maxDepth, 1)
     // 从宿主 standard 预设派生：新宿主插件保留、fork 被去掉、插件管理被禁、!!js 表达式节点原样保留
     const ids = def.plugins.map((p) => p.id)
@@ -152,6 +152,7 @@ describe('buildSquadPresetDefinition', () => {
     const subagent = def.plugins.find((p) => p.id === 'tool-subagent')
     assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer'])
     assert.equal(def.plugins.find((p) => p.id === 'persona').config.prefix.includes("'writer'"), false)
+    assert.equal(def.plugins.find((p) => p.id === 'persona').config.prefix.includes('`agent_preset` 选 `verifier`'), false)
   })
 
   it('优先从宿主 readDocument("standard") 的 YAML 派生，只叠加小队差异', () => {
@@ -408,7 +409,7 @@ describe('createSquadMode 预设注册生命周期', () => {
     await new Promise((resolve) => setTimeout(resolve, 25))
 
     const subagent = seenDefs[0].plugins.find((p) => p.id === 'tool-subagent')
-    assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer'])
+    assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer', 'verifier'])
     assert.equal(squad.broken, 'tool-subagent failed to load')
     assert.ok(warnings.some((m) => m.includes('tool-subagent failed to load')))
 
@@ -493,8 +494,9 @@ describe('createSquadMode 预设注册生命周期', () => {
       verifyDelayMs: 1,
     })
     await tick()
-    assert.equal(warnings.length, 1)
+    assert.equal(warnings.length, 2, 'squad 与 verifier 两次注册各自独立告警，不互相吞掉')
     assert.match(warnings[0], /Duplicate agent preset: squad/)
+    assert.match(warnings[1], /verifier/)
     await squad.dispose()
   })
 })
