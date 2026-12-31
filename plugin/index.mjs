@@ -65,6 +65,14 @@ import { composeCompactReplacement, planCompact, searchEvidence, buildManualComp
 import { COMPACTION_PRESERVE_FILENAME } from './lib/compaction-host.mjs'
 import { installCompactionOverride, resolveCompactionPolicy, resolveRetainBudgetTokens } from './lib/compaction-engine.mjs'
 import { createPrecompactManager, measureContextTokens, measurePressureSignals, sameSeqList } from './lib/precompact.mjs'
+import {
+  COMPACT_HINT,
+  formatCompactFollowUpFailure,
+  formatCompactThenSent,
+  normalizeThenText,
+  parseCompactArgs,
+  withThenRetryEcho,
+} from './lib/compact-flow.mjs'
 import { pruneOldToolResultsWithDigest } from './lib/tool-prune.mjs'
 import { createTidyHost } from './lib/tidy-host.mjs'
 import { createContextGuard, mountScopedPlugin } from './lib/context-guard.mjs'
@@ -1572,13 +1580,68 @@ export async function apply(ctx, config = {}) {
   }
 
   /**
+   * 压缩提交成功后，经宿主正常 prompt 路径把接续消息作为真实用户消息写入会话并触发一轮；
+   * 不直接 append、不伪造 source（source.kind='user' 由宿主 prompt 路径写入）。
+   * @param {any} session - 会话。
+   * @param {string} thenText - 接续消息。
+   * @returns {Promise<{ok: boolean, error?: string, persisted?: boolean}>} 结果；失败时 persisted 表示消息是否已进入会话。
+   */
+  async function promptCompactFollowUp(session, thenText) {
+    const controller = ctx.get('sessionController')
+    if (!controller || typeof controller.prompt !== 'function') {
+      return { ok: false, error: 'sessionController 服务不可用', persisted: false }
+    }
+    const textOf = (event) => {
+      const content = event?.data?.content
+      if (typeof content === 'string') return content
+      if (!Array.isArray(content)) return ''
+      return content.map(block => typeof block === 'string' ? block : block?.text ?? '').join('')
+    }
+    const beforeUserSeqs = new Set(sessionEvents(session).filter(event => event.type === 'user/message').map(event => event.seq))
+    try {
+      await controller.prompt({
+        requestId: randomUUID(),
+        sessionId: String(session.id),
+        mode: 'queue',
+        content: [{ type: 'text', text: thenText }],
+      }, new AbortController().signal)
+      return { ok: true, persisted: true }
+    } catch (error) {
+      const persisted = sessionEvents(session).some(event => event.type === 'user/message'
+        && !beforeUserSeqs.has(event.seq)
+        && event.data?.source?.kind === 'user'
+        && textOf(event).includes(thenText))
+      return { ok: false, error: messageOf(error), persisted }
+    }
+  }
+
+  /**
+   * /kt-rewind compact [重点] [--then <接续消息>]：按指南文档生成结构化压缩交接文档，替换较早历史（保留最近 2 轮原文），归档旧消息可 undo。
+   * 带 --then 时仅在提交成功后经宿主正常 prompt 路径发送接续消息（不进摘要）；压缩失败不发送并回显原文。
+   * @param {any} session - 会话。
+   * @param {any} agent - agent。
+   * @param {string} focus - 用户指定的压缩重点。
+   * @param {{followUp?: string | null}} [options] - followUp 为接续消息。
+   * @returns {Promise<{kind: string, text: string}>} 命令结果。
+   */
+  async function handleCompact(session, agent, focus, options = {}) {
+    const thenText = normalizeThenText(options.followUp)
+    const outcome = await compactWithoutFollowUp(session, agent, focus)
+    if (outcome.kind !== 'success' || thenText === '') {
+      return { kind: outcome.kind, text: withThenRetryEcho(outcome.text, thenText) }
+    }
+    const follow = await promptCompactFollowUp(session, thenText)
+    if (follow.ok) return { kind: 'success', text: formatCompactThenSent(outcome.text, thenText) }
+    return { kind: 'error', text: formatCompactFollowUpFailure(outcome.text, thenText, follow.error, follow.persisted) }
+  }
+  /**
    * /kt-rewind compact [重点]：按指南文档生成结构化压缩交接文档，替换较早历史（保留最近 2 轮原文），归档旧消息可 undo。
    * @param {any} session - 会话。
    * @param {any} agent - agent。
    * @param {string} focus - 用户指定的压缩重点。
    * @returns {Promise<{kind: string, text: string}>} 命令结果。
    */
-  async function handleCompact(session, agent, focus) {
+  async function compactWithoutFollowUp(session, agent, focus) {
     await drain()
     const busy = busyReason(sessionEvents(session))
     if (busy !== null) return { kind: 'error', text: `kt-rewind compact: 会话正忙（${busy}），无法压缩；请等待当前生成/工具调用结束后再试` }
@@ -1672,7 +1735,11 @@ export async function apply(ctx, config = {}) {
       if (tokens[0] === 'archive') return await handleArchive(session, tokens)
       if (tokens[0] === 'tidy') return await tidyHost.handleCommand(session, agent, tokens.slice(1), invocation.signal ?? new AbortController().signal)
       if (tokens[0] === 'handoff') return await handleHandoff(session, tokens.slice(1).join(' '))
-      if (tokens[0] === 'compact') return await handleCompact(session, agent, tokens.slice(1).join(' '))
+      if (tokens[0] === 'compact') {
+        const parsed = parseCompactArgs(raw.slice('compact'.length))
+        if (!parsed.ok) return { kind: 'error', text: `kt-rewind compact: ${parsed.error}` }
+        return await handleCompact(session, agent, parsed.focus, { followUp: parsed.followUp })
+      }
       if (tokens[0] === 'recall') {
         const rest = tokens.slice(1)
         if (rest.length === 0) return { kind: 'error', text: 'kt-rewind recall: 用法：/kt-rewind recall <seq|关键词>' }
@@ -1688,7 +1755,7 @@ export async function apply(ctx, config = {}) {
         if (!isShortNumber(short)) return { kind: 'error', text: 'kt-rewind: 短号必须是正整数' }
         return await handleRewind(session, agent, short, invocation.signal ?? new AbortController().signal)
       }
-      return { kind: 'error', text: 'kt-rewind: 用法：/kt-rewind [list | <short> | undo | archive clear [--all] | archive list | tidy … | handoff [下一段重点] | compact [重点] | recall <seq|关键词> | selfcheck]' }
+      return { kind: 'error', text: `kt-rewind: 用法：/kt-rewind [list | <short> | undo | archive clear [--all] | archive list | tidy … | handoff [下一段重点] | ${COMPACT_HINT} | recall <seq|关键词> | selfcheck]` }
     } catch (error) {
       return { kind: 'error', text: `kt-rewind: 命令失败：${messageOf(error)}` }
     }
@@ -1697,7 +1764,7 @@ export async function apply(ctx, config = {}) {
   ctx.commands.register({
     name: COMMAND_NAME,
     description: '对话上下文工具：原地回退、撤销回退、归档、压缩交接文档、证据检索、整理老对话、交接为新对话与兼容自检。',
-    input: { hint: '[list | <short> | undo | archive clear [--all] | archive list | tidy … | handoff [下一段重点] | compact [重点] | recall <seq|关键词> | selfcheck]' },
+    input: { hint: `[list | <short> | undo | archive clear [--all] | archive list | tidy … | handoff [下一段重点] | ${COMPACT_HINT} | recall <seq|关键词> | selfcheck]` },
     handler: handleCommand,
   })
 
@@ -1952,6 +2019,12 @@ export async function apply(ctx, config = {}) {
     async tidySavePolicy(policyJson) {
       return tidyHost.savePolicy(policyJson)
     },
+    async compactCancel(sessionId) {
+      return withRemoteSession(sessionId, async (session) => {
+        const result = cancelManualCompaction(session)
+        return result.ok ? { ok: true, text: result.message } : { ok: false, error: result.message }
+      })
+    },
     async tidyCall(opJson) {
       try {
         const op = JSON.parse(String(opJson ?? ''))
@@ -1973,6 +2046,12 @@ export async function apply(ctx, config = {}) {
           if (op.op === 'preserveDocSet') return await setPreserveDocument(op)
           if (op.op === 'handoffDraftStatus') {
             return { ok: true, json: JSON.stringify(handoffHost.handoffDraftStatus(typeof op.sessionId === 'string' ? op.sessionId : '')) }
+          }
+          if (op.op === 'compactCancel') {
+            const session = resolveSession(typeof op.sessionId === 'string' ? op.sessionId : '')
+            if (session === undefined) return { ok: false, error: `找不到会话 ${String(op.sessionId)}` }
+            const result = cancelManualCompaction(session)
+            return result.ok ? { ok: true, json: JSON.stringify(result) } : { ok: false, error: result.message }
           }
         }
       } catch {
