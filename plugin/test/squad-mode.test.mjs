@@ -459,6 +459,15 @@ describe('createSquadMode 释放子代理 systemPrompt 段（热重载不留旧�
 })
 
 describe('createSquadMode 预设注册生命周期', () => {
+  async function waitFor(predicate, timeoutMs = 1000) {
+    const started = Date.now()
+    while (Date.now() - started < timeoutMs) {
+      if (predicate()) return
+      await new Promise((resolve) => setTimeout(resolve, 2))
+    }
+    throw new Error('waitFor timeout')
+  }
+
   function registerCtx(service) {
     const listeners = new Map()
     let cleanup = null
@@ -486,7 +495,7 @@ describe('createSquadMode 预设注册生命周期', () => {
     }
     const { ctx } = registerCtx(service)
     const squad = createSquadMode({ ctx, warn: (m) => warnings.push(m), verifyDelayMs: 5 })
-    await new Promise((resolve) => setTimeout(resolve, 25))
+    await waitFor(() => squad.broken !== undefined)
 
     const subagent = seenDefs[0].plugins.find((p) => p.id === 'tool-subagent')
     assert.deepEqual(subagent.config.allowedAgentPresets, ['engineer', 'verifier'])
@@ -510,7 +519,7 @@ describe('createSquadMode 预设注册生命周期', () => {
     }
     const { ctx } = registerCtx(service)
     const squad = createSquadMode({ ctx, verifyDelayMs: 50 })
-    await new Promise((resolve) => setTimeout(resolve, 15))
+    await waitFor(() => seenDefs.length > 0)
     assert.equal(reads, 1)
     assert.ok(seenDefs[0].plugins.some((p) => p.id === 'live-host-row'), 'must derive from live standard document')
     await squad.dispose()
@@ -524,7 +533,7 @@ describe('createSquadMode 预设注册生命周期', () => {
     }
     const { ctx: ctx2 } = registerCtx(failing)
     const squad2 = createSquadMode({ ctx: ctx2, warn: (m) => warnings.push(m), verifyDelayMs: 50 })
-    await new Promise((resolve) => setTimeout(resolve, 15))
+    await waitFor(() => warnings.some((m) => m.includes('回退内置快照')) && seenDefs2.length > 0)
     assert.ok(warnings.some((m) => m.includes('回退内置快照')))
     assert.ok(seenDefs2[0].plugins.some((p) => p.id === 'tool-schedule'), 'fallback snapshot must provide host standard rows')
     await squad2.dispose()
@@ -573,7 +582,7 @@ describe('createSquadMode 预设注册生命周期', () => {
       warn: (m) => warnings.push(m),
       verifyDelayMs: 1,
     })
-    await tick()
+    await waitFor(() => warnings.length >= 2)
     assert.equal(warnings.length, 2, 'squad 与 verifier 两次注册各自独立告警，不互相吞掉')
     assert.match(warnings[0], /Duplicate agent preset: squad/)
     assert.match(warnings[1], /verifier/)
