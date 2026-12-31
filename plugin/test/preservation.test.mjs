@@ -8,9 +8,8 @@ import {
   collectPreservationFromMessages,
   contentText,
   extractProtectedSections,
-  hasExplicitKeepMarker,
-  trimToolMessagesForSummarization,
-  trimToolText, stripAgentPresetSections, stripHandoffPersonaSections } from '../lib/preservation.mjs'
+  hasExplicitKeepMarker
+} from '../lib/preservation.mjs'
 
 describe('preservation（确定性保留）', () => {
   it('hasExplicitKeepMarker 只识别行首显式「必须保留：/MUST KEEP:」标记（支持中英文冒号、空白与列表符号）', () => {
@@ -40,14 +39,6 @@ describe('preservation（确定性保留）', () => {
     }
   })
 
-  it('trimToolText 不裁切工具输出：原样返回全文（含超长文本）', () => {
-    const short = '短输出'.repeat(20)
-    assert.equal(trimToolText(short, '〔seq:3〕'), short)
-    const long = 'A'.repeat(1200) + 'MIDDLE'.repeat(300) + 'Z'.repeat(400)
-    assert.equal(trimToolText(long, '〔seq:9〕'), long)
-    assert.equal(trimToolText(long), long)
-  })
-
   it('collectPreservationFromEvents 与 collectPreservationFromMessages 只收集显式标记用户消息，旧 pinned 节仍携带；语义强调、问句、工具/助手不误扫', () => {
     const events = [
       { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '必须保留：验收数字 42' }] } },
@@ -75,18 +66,6 @@ describe('preservation（确定性保留）', () => {
     assert.equal(fromMessages.includes('SEMANTIC-ONLY'), false)
     assert.equal(fromMessages.includes('FAKE-ASSISTANT'), false)
     assert.equal(fromMessages.includes('FAKE-TOOL'), false)
-  })
-
-  it('trimToolMessagesForSummarization 不再裁剪：原样返回消息数组（不做任何内容裁切）', () => {
-    const userMessage = { role: 'user', id: 'u1', content: [{ type: 'text', text: '用户很长的消息：' + 'U'.repeat(5000) }] }
-    const toolMessage = { role: 'tool', id: 't1', content: [{ type: 'text', text: 'T'.repeat(3000) + 'E'.repeat(400) }, { type: 'image', data: 'img' }] }
-    const originalMessages = [userMessage, toolMessage]
-    const out = trimToolMessagesForSummarization(originalMessages)
-    assert.equal(out, originalMessages)
-    assert.equal(out[1], toolMessage)
-    assert.equal(out[1].content[0].text.length, 3400)
-    const stringTool = { role: 'tool', id: 't2', content: 'S'.repeat(3000) + 'E'.repeat(400) }
-    assert.equal(trimToolMessagesForSummarization([stringTool])[0].content.length, 3400)
   })
 
   it('extractProtectedSections 提取两节受保护内容并忽略占位文本', () => {
@@ -398,53 +377,5 @@ describe('preservation（确定性保留）', () => {
     assert.match(extracted.agentRules, /keep after nested fence marker/u)
     assert.match(extracted.agentRules, /deploy rule after code block/u)
     assert.equal(extracted.agentRules.includes('Evidence Index'), false)
-  })
-})
-
-
-describe('内容不再按标题正则剥离（不写死剥除、不断章取义）', () => {
-  it('stripAgentPresetSections 原样保留内容（含人设节与用户规则），只做首尾空白 trim', () => {
-    const src = [
-      '## Agent Preset & Working Rules (verbatim)',
-      '',
-      '你是「A 预设」人设，要遵守旧角色',
-      '```',
-      '# 代码里的井号不是标题',
-      '```',
-      '## User-Pinned Must-Keep Items (verbatim)',
-      '',
-      '- 必须保留：上线前先跑回归',
-      '',
-      '## 目标',
-      '完成新任务',
-    ].join('\n')
-    const out = stripAgentPresetSections(src)
-    assert.equal(out, src.trim(), '不删除任何人设段或正文')
-  })
-})
-
-describe('stripHandoffPersonaSections（不再按标题/行正则删文）', () => {
-  it('交接文本原样保留（含各类人设标题与替换提示句、Must-Keep 与任务约束）', () => {
-    const src = [
-      '## Standing Instructions & Persona',
-      '永远扮演严格的代码审查官',
-      '',
-      '## Persona',
-      'You are a pragmatic senior engineering agent',
-      '',
-      '## 人设',
-      '冷酷无情',
-      '',
-      'The following replaces the earlier instructions from deployment:persona-prefix.',
-      'The earlier instructions from director:card no longer apply.',
-      '',
-      '## User-Pinned Must-Keep Items (verbatim)',
-      '- 必须保留：上线前跑回归',
-      '',
-      '## 约束与偏好',
-      '用简体中文回复',
-    ].join('\n')
-    const out = stripHandoffPersonaSections(src)
-    assert.equal(out, src.trim(), '不按标题/行正则删除内容')
   })
 })

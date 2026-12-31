@@ -157,15 +157,7 @@ export function extractProtectedSections(text) {
  * @param {string} text - 用户消息文本。
  * @returns {boolean} 是否含显式标记。
  */
-/** 保留签名但不再按标题正则剥离/改写内容；人设节由提示词要求模型不抄写，正文一律原样传递。 */
-export function stripAgentPresetSections(text) {
-  return String(text ?? '').trim()
-}
 
-/** 保留签名但不再按标题/行正则删文；交接文本原样传递（人设段由提示词约束模型不复制）。 */
-export function stripHandoffPersonaSections(text) {
-  return String(text ?? '').trim()
-}
 
 export function hasExplicitKeepMarker(text) {
   const source = String(text ?? '')
@@ -173,15 +165,7 @@ export function hasExplicitKeepMarker(text) {
   return hasExplicitKeepLine(source)
 }
 
-/** 保留签名但不再裁切工具输出：原样返回全文（超长输出由证据视图整条未纳入提示处理）。 */
-export function trimToolText(text, _pointer) {
-  return String(text ?? '')
-}
 
-/** 保留签名但不再裁剪：原样返回消息（不修改原消息）。 */
-export function trimToolMessagesForSummarization(messages) {
-  return Array.isArray(messages) ? messages : []
-}
 
 function pushUnique(target, value) {
   const text = String(value ?? '').trim()
