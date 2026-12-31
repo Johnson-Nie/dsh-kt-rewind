@@ -11,6 +11,7 @@ import {
   getTaskWorktree,
   installSquadWorktrees,
   listTaskWorktrees,
+  markTaskReview,
   mergeTask,
   provisionTaskWorktree,
   pruneSquadWorktrees,
@@ -352,35 +353,166 @@ test('台账隔离：worktree 内指纹带标记，记录带 worktree 字段；�
   assert.equal(checkReuse({ ledger, cwd: plain, command: 'plain-check' }).reusable, true)
 })
 
-test('prune 沿用 squad-state 保留策略，删除根目录前清理残留 worktree 与分支', () => {
+test('prune 跳过旧小队未合并现场：active/review/rework 保留 worktree、分支、提交与未提交改动并显式告警', () => {
   const { repo, dataDir } = initRepo()
-  const oldRoot = 'root-old'
   const recentRoot = 'root-recent'
-  const oldRec = provisionTaskWorktree({ dataDir, rootSessionId: oldRoot, taskId: 'task-old', writeScopes: ['shared.txt'], repoDir: repo })
   const recentRec = provisionTaskWorktree({ dataDir, rootSessionId: recentRoot, taskId: 'task-recent', writeScopes: ['shared.txt'], repoDir: repo })
-  assert.equal(fs.existsSync(oldRec.worktreePath), true)
-  assert.equal(fs.existsSync(recentRec.worktreePath), true)
-
-  const oldLedger = path.join(squadStateDir(dataDir, oldRoot), 'ledger.jsonl')
-  fs.writeFileSync(oldLedger, '')
+  const recentLedger = path.join(squadStateDir(dataDir, recentRoot), 'ledger.jsonl')
+  fs.writeFileSync(recentLedger, '')
   const oldTime = new Date(Date.now() - 30 * 24 * 3600 * 1000)
-  fs.utimesSync(oldLedger, oldTime, oldTime)
+
+  const fixtures = []
+  for (const status of ['active', 'review', 'rework']) {
+    const root = `root-${status}`
+    const taskId = `task-${status}`
+    const rec = provisionTaskWorktree({ dataDir, rootSessionId: root, taskId, writeScopes: ['shared.txt'], repoDir: repo })
+    if (status === 'review') markTaskReview({ dataDir, rootSessionId: root, taskId })
+    if (status === 'rework') assert.equal(reworkTask({ dataDir, rootSessionId: root, taskId }).status, 'rework')
+    // 未合并分支：一次已提交改动 + 一处未提交改动
+    writeFile(path.join(rec.worktreePath, 'shared.txt'), `committed ${status}\n`)
+    runGit(rec.worktreePath, ['add', 'shared.txt'])
+    runGit(rec.worktreePath, ['commit', '-q', '-m', `member ${status} commit`])
+    writeFile(path.join(rec.worktreePath, 'shared.txt'), `uncommitted ${status}\n`)
+    const head = runGit(rec.worktreePath, ['rev-parse', 'HEAD'])
+    const ledger = path.join(squadStateDir(dataDir, root), 'ledger.jsonl')
+    fs.writeFileSync(ledger, '')
+    fs.utimesSync(ledger, oldTime, oldTime)
+    fixtures.push({ root, taskId, rec, head, status })
+  }
+
+  const warned = []
+  const result = pruneSquadWorktrees({
+    dataDir,
+    keep: 1,
+    maxAgeMs: 14 * 24 * 3600 * 1000,
+    now: Date.now(),
+    warn: (message) => warned.push(message),
+  })
+  assert.deepEqual(result.removed, [])
+  assert.deepEqual(result.cleaned, [])
+  assert.deepEqual(result.skipped.map((s) => s.root).sort(), ['root-active', 'root-review', 'root-rework'])
+  assert.equal(result.warnings.length, 3)
+  assert.deepEqual(warned, result.warnings)
+  for (const fx of fixtures) {
+    const skipped = result.skipped.find((s) => s.root === fx.root)
+    assert.equal(skipped.wouldRemove, true)
+    assert.equal(skipped.tasks.length, 1)
+    assert.equal(skipped.tasks[0].taskId, fx.taskId)
+    assert.equal(skipped.tasks[0].status, fx.status)
+    assert.match(skipped.reason, /未合并|仍有价值现场/)
+    const warning = result.warnings.find((w) => w.includes(fx.root))
+    assert.match(warning, new RegExp(fx.taskId))
+    assert.match(warning, /保留/)
+    // worktree 目录、分支、提交、未提交改动与状态注册表全部保留
+    assert.equal(fs.existsSync(squadStateDir(dataDir, fx.root)), true)
+    assert.equal(fs.existsSync(fx.rec.worktreePath), true)
+    assert.equal(branchExists(repo, `squad/${fx.taskId}`), true)
+    assert.equal(runGit(repo, ['rev-parse', `squad/${fx.taskId}`]), fx.head)
+    assert.equal(runGit(repo, ['log', '-1', '--format=%s', `squad/${fx.taskId}`]), `member ${fx.status} commit`)
+    assert.equal(fs.readFileSync(path.join(fx.rec.worktreePath, 'shared.txt'), 'utf8'), `uncommitted ${fx.status}\n`)
+    assert.equal(worktreeListed(repo, fx.rec.worktreePath), true)
+    assert.equal(getTaskWorktree({ dataDir, rootSessionId: fx.root, taskId: fx.taskId }).status, fx.status)
+  }
+  // 最近根与 exclude 根不被清理
+  assert.equal(fs.existsSync(squadStateDir(dataDir, recentRoot)), true)
+  assert.equal(fs.existsSync(recentRec.worktreePath), true)
+  assert.equal(branchExists(repo, 'squad/task-recent'), true)
+  const excluded = pruneSquadWorktrees({
+    dataDir,
+    keep: 0,
+    maxAgeMs: 0,
+    exclude: [recentRoot, ...fixtures.map((f) => f.root)],
+    now: Date.now() + 1000,
+    warn: () => {},
+  })
+  assert.deepEqual(excluded.removed, [])
+  assert.deepEqual(excluded.skipped, [])
+  assert.equal(fs.existsSync(recentRec.worktreePath), true)
+})
+
+test('prune 跳过 conflict 旧小队：主工作区冲突现场、worktree、分支与注册表全部保留并告警', () => {
+  const { repo, dataDir } = initRepo()
+  const root = 'root-conflict'
+  provisionTaskWorktree({ dataDir, rootSessionId: root, taskId: 'task-a', writeScopes: ['shared.txt'], repoDir: repo })
+  const recB = provisionTaskWorktree({ dataDir, rootSessionId: root, taskId: 'task-b', writeScopes: ['shared.txt'], repoDir: repo })
+  const dirA = wtPath(dataDir, root, 'task-a')
+  writeFile(path.join(dirA, 'shared.txt'), 'from task a\n')
+  writeFile(path.join(recB.worktreePath, 'shared.txt'), 'from task b\n')
+  assert.equal(mergeTask({ dataDir, rootSessionId: root, taskId: 'task-a' }).ok, true)
+  assert.equal(mergeTask({ dataDir, rootSessionId: root, taskId: 'task-b' }).status, 'conflict')
+  const headB = runGit(repo, ['rev-parse', 'squad/task-b'])
+
+  const ledger = path.join(squadStateDir(dataDir, root), 'ledger.jsonl')
+  fs.writeFileSync(ledger, '')
+  const oldTime = new Date(Date.now() - 30 * 24 * 3600 * 1000)
+  fs.utimesSync(ledger, oldTime, oldTime)
+  const warned = []
+  const result = pruneSquadWorktrees({ dataDir, keep: 0, maxAgeMs: 0, now: Date.now(), warn: (m) => warned.push(m) })
+  assert.deepEqual(result.removed, [])
+  assert.equal(result.skipped.length, 1)
+  assert.equal(result.skipped[0].root, root)
+  assert.deepEqual(result.skipped[0].tasks.map((t) => [t.taskId, t.status]), [['task-b', 'conflict']])
+  assert.equal(warned.length, 1)
+  assert.match(warned[0], /task-b:conflict/)
+  // 冲突现场、worktree、分支提交与状态目录均未丢失
+  assert.equal(fs.existsSync(squadStateDir(dataDir, root)), true)
+  assert.equal(fs.existsSync(recB.worktreePath), true)
+  assert.equal(fs.readFileSync(path.join(recB.worktreePath, 'shared.txt'), 'utf8'), 'from task b\n')
+  assert.equal(branchExists(repo, 'squad/task-b'), true)
+  assert.equal(runGit(repo, ['rev-parse', 'squad/task-b']), headB)
+  assert.equal(fs.existsSync(path.join(repo, '.git', 'MERGE_HEAD')), true)
+  assert.match(fs.readFileSync(path.join(repo, 'shared.txt'), 'utf8'), /<<<<<<< /)
+  assert.equal(getTaskWorktree({ dataDir, rootSessionId: root, taskId: 'task-b' }).status, 'conflict')
+})
+
+test('prune 清理已合并/已丢弃旧小队并沿用 squad-state 保留策略', () => {
+  const { repo, dataDir } = initRepo()
+  const closedRoot = 'root-closed'
+  const recentRoot = 'root-recent'
+  const mergedRec = provisionTaskWorktree({ dataDir, rootSessionId: closedRoot, taskId: 'task-merged', writeScopes: ['shared.txt'], repoDir: repo })
+  const discardedRec = provisionTaskWorktree({ dataDir, rootSessionId: closedRoot, taskId: 'task-discarded', writeScopes: ['src/shared.js'], repoDir: repo })
+  const recentRec = provisionTaskWorktree({ dataDir, rootSessionId: recentRoot, taskId: 'task-recent', writeScopes: ['shared.txt'], repoDir: repo })
+  writeFile(path.join(mergedRec.worktreePath, 'shared.txt'), 'merged change\n')
+  const merged = mergeTask({ dataDir, rootSessionId: closedRoot, taskId: 'task-merged' })
+  assert.equal(merged.ok, true)
+  assert.equal(merged.status, 'merged')
+  const discarded = discardTask({ dataDir, rootSessionId: closedRoot, taskId: 'task-discarded' })
+  assert.equal(discarded.ok, true)
+  assert.equal(discarded.status, 'discarded')
+
+  const ledger = path.join(squadStateDir(dataDir, closedRoot), 'ledger.jsonl')
+  fs.writeFileSync(ledger, '')
+  const oldTime = new Date(Date.now() - 30 * 24 * 3600 * 1000)
+  fs.utimesSync(ledger, oldTime, oldTime)
   const recentLedger = path.join(squadStateDir(dataDir, recentRoot), 'ledger.jsonl')
   fs.writeFileSync(recentLedger, '')
 
-  const removed = pruneSquadWorktrees({ dataDir, keep: 1, maxAgeMs: 14 * 24 * 3600 * 1000, now: Date.now() })
-  assert.deepEqual(removed, [oldRoot])
-  assert.equal(fs.existsSync(squadStateDir(dataDir, oldRoot)), false)
-  assert.equal(fs.existsSync(oldRec.worktreePath), false)
-  assert.equal(branchExists(repo, 'squad/task-old'), false)
-  assert.equal(worktreeListed(repo, oldRec.worktreePath), false)
+  const warned = []
+  const result = pruneSquadWorktrees({
+    dataDir,
+    keep: 1,
+    maxAgeMs: 14 * 24 * 3600 * 1000,
+    now: Date.now(),
+    warn: (m) => warned.push(m),
+  })
+  assert.deepEqual(result.removed, [closedRoot])
+  assert.deepEqual(result.skipped, [])
+  assert.deepEqual(result.warnings, [])
+  assert.deepEqual(warned, [])
+  assert.equal(fs.existsSync(squadStateDir(dataDir, closedRoot)), false)
+  assert.equal(fs.existsSync(mergedRec.worktreePath), false)
+  assert.equal(fs.existsSync(discardedRec.worktreePath), false)
+  assert.equal(branchExists(repo, 'squad/task-merged'), false)
+  assert.equal(branchExists(repo, 'squad/task-discarded'), false)
+  assert.equal(worktreeListed(repo, mergedRec.worktreePath), false)
   // 最近根保留，其 worktree 与分支不动
   assert.equal(fs.existsSync(squadStateDir(dataDir, recentRoot)), true)
   assert.equal(fs.existsSync(recentRec.worktreePath), true)
   assert.equal(branchExists(repo, 'squad/task-recent'), true)
   // 活跃根 exclude 时不被清理
-  const removedExcluded = pruneSquadWorktrees({ dataDir, keep: 0, maxAgeMs: 0, exclude: [recentRoot], now: Date.now() + 1000 })
-  assert.deepEqual(removedExcluded, [])
+  const excluded = pruneSquadWorktrees({ dataDir, keep: 0, maxAgeMs: 0, exclude: [recentRoot], now: Date.now() + 1000, warn: () => {} })
+  assert.deepEqual(excluded.removed, [])
+  assert.deepEqual(excluded.skipped, [])
   assert.equal(fs.existsSync(recentRec.worktreePath), true)
 })
 
@@ -450,7 +582,8 @@ test('宿主接线：team_task_create 自动建 worktree 并附 cwd；派单缺 
   assert.equal(fs.existsSync(wtPath(dataDir, 'root-1', 'task-hro')), false)
   assert.equal(branchExists(repo, 'squad/task-hro'), false)
 
-  // 派单门禁：提到写任务却没传 cwd / 传错 cwd 都要被拒；传对 cwd 放行
+  // 派单门禁：有活跃写任务 worktree 时，所有派生工具（subagent/subagent_fork/…）必须显式传 cwd 指向活跃 worktree；
+  // 不再依赖 prompt 是否提到任务号（自然语言绕过无效）。
   const denied = await pre(
     { name: 'subagent', agent: rootAgent, arguments: { prompt: '请完成任务 task-h1 并回报', preset: 'engineer' } },
     async () => ({ kind: 'allow' }),
@@ -458,6 +591,19 @@ test('宿主接线：team_task_create 自动建 worktree 并附 cwd；派单缺 
   assert.equal(denied.kind, 'deny')
   assert.match(denied.reason, /squad\/task-h1/)
   assert.match(denied.reason, new RegExp(expectedDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  const noTaskId = await pre(
+    { name: 'subagent', agent: rootAgent, arguments: { prompt: '把登录功能实现一下并提交', description: '实现登录' } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(noTaskId.kind, 'deny', '不提任务号的写派单也必须要求 cwd')
+  assert.match(noTaskId.reason, /必须显式传 cwd/)
+  assert.match(noTaskId.reason, new RegExp(expectedDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  const noTaskIdAtMain = await pre(
+    { name: 'subagent', agent: rootAgent, arguments: { prompt: '把登录功能实现一下并提交', cwd: repo } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(noTaskIdAtMain.kind, 'deny', '把无任务号的写派单指向主工作区也要被拒')
+  assert.match(noTaskIdAtMain.reason, /不在任何活跃写任务 worktree 内/)
   const wrongCwd = await pre(
     { name: 'subagent', agent: rootAgent, arguments: { prompt: '请完成任务 task-h1 并回报', cwd: repo } },
     async () => ({ kind: 'allow' }),
@@ -468,12 +614,49 @@ test('宿主接线：team_task_create 自动建 worktree 并附 cwd；派单缺 
     async () => ({ kind: 'allow' }),
   )
   assert.equal(allowed.kind, 'allow')
-  // 只读/无任务号的派单不受影响
-  const allowedRo = await pre(
+  // 活跃写任务存在时，只读措辞但未带 worktree cwd 的派单同样被拒（不能用自然语言绕过）
+  const deniedRoWhileWriteActive = await pre(
     { name: 'subagent', agent: rootAgent, arguments: { prompt: '只读核查 task-hro' } },
     async () => ({ kind: 'allow' }),
   )
-  assert.equal(allowedRo.kind, 'allow')
+  assert.equal(deniedRoWhileWriteActive.kind, 'deny')
+  // 受控 fork 同样受门禁约束：宿主 dsh-tool-subagent 的 subagent_fork 共享含 cwd 的参数 schema
+  const forkNoCwd = await pre(
+    { name: 'subagent_fork', agent: rootAgent, arguments: { prompt: '继续把登录功能实现完', description: '续写登录' } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(forkNoCwd.kind, 'deny')
+  assert.match(forkNoCwd.reason, /subagent_fork/)
+  assert.match(forkNoCwd.reason, new RegExp(expectedDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  const forkWrongCwd = await pre(
+    { name: 'subagent_fork', agent: rootAgent, arguments: { prompt: '继续把登录功能实现完', cwd: repo } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(forkWrongCwd.kind, 'deny')
+  const forkAllowed = await pre(
+    { name: 'subagent_fork', agent: rootAgent, arguments: { prompt: '继续把登录功能实现完', cwd: expectedDir } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(forkAllowed.kind, 'allow')
+  // 其他同源派生工具名（宿主 standard 预设可配置的 codex/claude_code 工具）也被覆盖
+  for (const toolName of ['subagent_codex', 'subagent_claude_code']) {
+    const deniedOther = await pre(
+      { name: toolName, agent: rootAgent, arguments: { prompt: '实现并提交' } },
+      async () => ({ kind: 'allow' }),
+    )
+    assert.equal(deniedOther.kind, 'deny')
+    const allowedOther = await pre(
+      { name: toolName, agent: rootAgent, arguments: { prompt: '实现并提交', cwd: expectedDir } },
+      async () => ({ kind: 'allow' }),
+    )
+    assert.equal(allowedOther.kind, 'allow')
+  }
+  // 非派生工具不受影响
+  const ordinaryTool = await pre(
+    { name: 'bash', agent: rootAgent, arguments: { command: 'pwd' } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(ordinaryTool.kind, 'allow')
 
   // 成员会话（cwd=worktree）注入 worktree 契约
   const memberPrompt = {
@@ -511,6 +694,17 @@ test('宿主接线：team_task_create 自动建 worktree 并附 cwd；派单缺 
   assert.equal(mergeJson.status, 'merged')
   assert.equal(fs.readFileSync(path.join(repo, 'shared.txt'), 'utf8'), 'tool merge change\n')
   assert.equal(fs.existsSync(expectedDir), false)
+  // 活跃写任务已合并/清理后：无 cwd 的只读/普通 subagent 与 fork 派发放行，不误伤
+  const roAfterMerge = await pre(
+    { name: 'subagent', agent: rootAgent, arguments: { prompt: '只读核查 task-hro' } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(roAfterMerge.kind, 'allow')
+  const forkAfterMerge = await pre(
+    { name: 'subagent_fork', agent: rootAgent, arguments: { prompt: '只读复审 task-hro' } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(forkAfterMerge.kind, 'allow')
   const listOut = await toolDef.execute({ action: 'list' }, { agent: rootAgent })
   assert.equal(listOut.ok, true)
   assert.equal(JSON.parse(listOut.text).tasks.length, 2)
@@ -527,4 +721,55 @@ test('listTaskWorktrees 返回按创建时间排序的任务记录', () => {
   assert.deepEqual(rows.map((r) => r.taskId), ['task-a', 'task-b', 'task-ro'])
   assert.equal(rows[0].active, true)
   assert.equal(rows[2].active, false)
+})
+
+test('派单门禁：仅只读任务（无活跃写任务 worktree）时放行无 cwd 的 subagent/subagent_fork 派发', async () => {
+  const { repo, dataDir } = initRepo()
+  const handlers = new Map()
+  const rootAgent = {
+    session: { header: { id: 'root-ro', delegationDepth: 0 } },
+    ctx: { get: () => ({ composedPreset: () => 'squad' }) },
+  }
+  const ctx = {
+    on(name, fn) {
+      const list = handlers.get(name) || []
+      list.push(fn)
+      handlers.set(name, list)
+      return () => {}
+    },
+    inject(_deps, cb) { cb({ tools: { register() { return () => {} } } }) },
+    get(service) {
+      if (service === 'agentPresets') return { composedPreset: () => 'squad' }
+      if (service === 'workingDirectory') return { get: () => repo }
+      if (service === 'agents') return { get: (id) => (id === 'root-ro' ? rootAgent : undefined) }
+      return undefined
+    },
+    effect() {},
+  }
+  const host = installSquadWorktrees({ ctx, dataDirOf: () => dataDir, warn: () => {} })
+  const post = handlers.get('tools/post-execute')[0]
+  const pre = handlers.get('tools/pre-execute')[0]
+  // 只读任务 write_scopes 为空：不建 worktree，也不产生活跃写任务
+  await post(
+    { name: 'team_task_create', agent: rootAgent, arguments: { write_scopes: [] } },
+    { isError: false, value: { id: 'task-ro', writeScopes: [] }, content: [{ type: 'text', text: '{}' }] },
+    async () => ({ kind: 'accept' }),
+  )
+  assert.equal(listTaskWorktrees({ dataDir, rootSessionId: 'root-ro' }).some((t) => t.active), false)
+  const sub = await pre(
+    { name: 'subagent', agent: rootAgent, arguments: { prompt: '整理一下调研结论', description: '调研' } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(sub.kind, 'allow')
+  const fork = await pre(
+    { name: 'subagent_fork', agent: rootAgent, arguments: { prompt: '只读复审当前实现', description: '复审' } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(fork.kind, 'allow')
+  const plain = await pre(
+    { name: 'subagent', agent: rootAgent, arguments: { prompt: '运行只读检查', cwd: repo } },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(plain.kind, 'allow')
+  host.dispose()
 })

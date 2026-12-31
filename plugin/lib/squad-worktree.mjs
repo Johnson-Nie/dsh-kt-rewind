@@ -15,11 +15,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { ensureSquadStateDir, pruneSquadStateDirs, squadStateDir } from './squad-state.mjs'
+import { ensureSquadStateDir, pruneSquadStateDirs, squadRootDir, squadStateDir } from './squad-state.mjs'
 import { SQUAD_PRESET_ID } from './squad-preset.mjs'
 
 const WORKTREE_TOOL_NAME = 'squad_worktree'
 const MEMBER_SECTION_NAME = 'squad-worktree:member'
+// 宿主 @deepseek-ai/dsh-tool-subagent 按配置派生出的全部子代理工具名（standard 预设动态 toolName）。
+const DELEGATION_TOOLS = new Set(['subagent', 'subagent_fork', 'subagent_codex', 'subagent_claude_code'])
 
 function messageOf(error) {
   return error instanceof Error ? error.message : String(error)
@@ -112,7 +114,7 @@ function writeScopesText(scopes) {
 }
 
 function worktreeNotice(record) {
-  return `写任务已隔离：分支 ${record.branch}，worktree ${record.worktreePath}。派单给子代理时必须传 cwd="${record.worktreePath}"（subagent 的 cwd 参数）；成员只在 worktree 内修改，主工作区不受影响。成员回报后用 ${WORKTREE_TOOL_NAME} 查看 diffstat，再 merge / rework / discard。`
+  return `写任务已隔离：分支 ${record.branch}，worktree ${record.worktreePath}。派单给子代理（subagent / subagent_fork）时必须传 cwd="${record.worktreePath}"；成员只在 worktree 内修改，主工作区不受影响。成员回报后用 ${WORKTREE_TOOL_NAME} 查看 diffstat，再 merge / rework / discard。`
 }
 
 function degradedNotice(scopes) {
@@ -348,7 +350,7 @@ function branchExists(repoDir, branch) {
 }
 
 function cleanupTaskFiles(record, { force = false } = {}) {
-  const result = { worktreeRemoved: false, branchRemoved: false }
+  const result = { worktreeRemoved: !record.worktreePath, branchRemoved: !record.branch }
   const repoDir = record.repoDir
   if (record.worktreePath) {
     if (fs.existsSync(record.worktreePath)) {
@@ -367,8 +369,8 @@ function cleanupTaskFiles(record, { force = false } = {}) {
     if (!branchExists(repoDir, record.branch)) {
       result.branchRemoved = true
     } else {
-      let del = runGit(repoDir, ['branch', force ? '-D' : '-d', record.branch], { allowFail: true })
-      if (!del.ok && !force) del = runGit(repoDir, ['branch', '-D', record.branch], { allowFail: true })
+      // 未显式 force（正常合并）只允许 -d：未合并分支删除失败就保留并回报，绝不静默 -D。
+      const del = runGit(repoDir, ['branch', force ? '-D' : '-d', record.branch], { allowFail: true })
       result.branchRemoved = del.ok
     }
   }
@@ -630,36 +632,109 @@ export function discardTask({ dataDir, rootSessionId, taskId, now = Date.now() }
   }
 }
 
-/** 清理某个状态目录下登记的所有残留 worktree/分支（供 prune 删除根目录前调用）。 */
+function isClosedWorktreeStatus(status) {
+  return status === 'merged' || status === 'discarded'
+}
+
+/**
+ * 清理某个状态目录下已明确结束（merged/discarded）任务的残留 worktree/分支。
+ * active/review/conflict/rework 等未合并/仍有价值现场一律保留（包括 worktree、分支与状态目录），
+ * 放进 skipped 返回，绝不 force 强删。供 prune 删除根目录前调用。
+ */
 export function cleanupRootWorktrees(stateDir) {
   const registry = loadRegistry(stateDir)
   const cleaned = []
+  const skipped = []
+  const errors = []
+  let changed = false
   for (const record of Object.values(registry.tasks)) {
     if (record.mode !== 'worktree') continue
-    if (record.status === 'merged' || record.status === 'discarded') {
-      if (record.cleanup && record.cleanup.worktreeRemoved && record.cleanup.branchRemoved) continue
+    if (!isClosedWorktreeStatus(record.status)) {
+      skipped.push({
+        taskId: record.taskId,
+        status: record.status,
+        branch: record.branch,
+        worktreePath: record.worktreePath,
+        reason: `任务状态为 ${record.status}（未合并/仍有价值现场），保留 worktree 与分支`,
+      })
+      continue
     }
+    if (record.cleanup && record.cleanup.worktreeRemoved && record.cleanup.branchRemoved) continue
     try {
       const result = cleanupTaskFiles(record, { force: true })
-      cleaned.push({ taskId: record.taskId, ...result })
-    } catch { /* 仓库不可达时忽略，目录删除继续 */ }
+      cleaned.push({ taskId: record.taskId, status: record.status, ...result })
+      record.cleanup = result
+      record.cleanedAt = record.cleanedAt || Date.now()
+      changed = true
+      if (!result.worktreeRemoved || !result.branchRemoved) {
+        errors.push({
+          taskId: record.taskId,
+          status: record.status,
+          ...result,
+          message: `已结束任务清理不完整（worktreeRemoved=${result.worktreeRemoved}, branchRemoved=${result.branchRemoved}）`,
+        })
+      }
+    } catch (error) {
+      errors.push({ taskId: record.taskId, status: record.status, message: `清理失败：${messageOf(error)}` })
+    }
   }
-  return cleaned
+  if (changed) {
+    try { saveRegistry(stateDir, registry) } catch { /* 状态目录可能已不可写；仍把结果返回给调用方 */ }
+  }
+  return { cleaned, skipped, errors }
 }
 
 /**
  * 清理旧小队状态：保留策略沿用 pruneSquadStateDirs（最近 keep 个且不超过 maxAgeMs），
- * 删除根目录前先清理其中登记的残留 worktree 与分支。
+ * 只清理已明确结束（merged/discarded）任务的残留 worktree 与分支。
+ * 仍有未合并/待审/冲突/返工任务（active/review/conflict/rework）的旧根目录整体跳过保留，
+ * 不删 worktree/分支/提交/注册表，并通过返回 { skipped, warnings } 与 warn 告警显式报告。
  */
-export function pruneSquadWorktrees({ dataDir, keep, maxAgeMs, now = Date.now(), exclude = [] } = {}) {
+export function pruneSquadWorktrees({ dataDir, keep, maxAgeMs, now = Date.now(), exclude = [], warn } = {}) {
   if (!dataDir || typeof dataDir !== 'string') throw new Error('pruneSquadWorktrees requires dataDir')
-  return pruneSquadStateDirs(dataDir, {
+  const logWarn = typeof warn === 'function' ? warn : (message) => { try { console.warn(message) } catch { /* ignore */ } }
+  const rootDir = squadRootDir(dataDir)
+  const excluded = new Set(exclude)
+  let rows = []
+  try { rows = fs.readdirSync(rootDir, { withFileTypes: true }) } catch { /* 无小队状态 */ }
+  const dirs = rows.filter((r) => r.isDirectory()).map((r) => {
+    const full = path.join(rootDir, r.name)
+    let mtimeMs = 0
+    try { mtimeMs = fs.statSync(path.join(full, 'ledger.jsonl')).mtimeMs } catch {
+      try { mtimeMs = fs.statSync(full).mtimeMs } catch { mtimeMs = 0 }
+    }
+    return { name: r.name, full, mtimeMs }
+  }).sort((a, b) => b.mtimeMs - a.mtimeMs)
+
+  const protectedRoots = []
+  const cleaned = []
+  const skipped = []
+  const warnings = []
+  dirs.forEach((d, idx) => {
+    if (excluded.has(d.name) || excluded.has(d.full)) return
+    if (!(idx >= keep || now - d.mtimeMs > maxAgeMs)) return
+    const inspection = cleanupRootWorktrees(d.full)
+    for (const entry of inspection.cleaned) cleaned.push({ root: d.name, ...entry })
+    if (inspection.skipped.length > 0 || inspection.errors.length > 0) {
+      protectedRoots.push(d.name)
+      const activeTasks = inspection.skipped
+      const reason = activeTasks.length > 0
+        ? `存在未合并/仍有价值现场的任务（${activeTasks.map((t) => `${t.taskId}:${t.status}`).join('、')}），保留 worktree 与分支`
+        : `已结束任务的残留清理未完成（${inspection.errors.map((e) => `${e.taskId}:${e.message}`).join('；')}），保留状态目录待重试`
+      skipped.push({ root: d.name, reason, tasks: activeTasks, errors: inspection.errors, wouldRemove: true })
+      const warning = `[squad-worktree] prune 跳过旧小队 ${d.name}：${reason}。不删除 worktree/分支/提交；请先 merge 或 discard 该任务，再执行清理。`
+      warnings.push(warning)
+      try { logWarn(warning) } catch { /* ignore */ }
+    }
+  })
+
+  const removed = pruneSquadStateDirs(dataDir, {
     keep,
     maxAgeMs,
     now,
-    exclude,
-    onRemove: ({ full }) => { cleanupRootWorktrees(full) },
+    exclude: [...excluded, ...protectedRoots],
   })
+  return { removed, cleaned, skipped, warnings }
 }
 
 // ---------------------------------------------------------------------------
@@ -759,10 +834,6 @@ function appendContent(decision, result, text) {
   }
 }
 
-function escapeRegExp(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
 /**
  * 安装小队 Worktree 宿主接线。
  * @param {{ctx:any, getLive?:()=>any, warn?:(m:string)=>void, dataDirOf?:()=>string, dataDir?:string}} deps
@@ -830,10 +901,13 @@ export function installSquadWorktrees({ ctx, getLive, warn, dataDirOf, dataDir }
   })
   registerDisposer(removePost)
 
-  // 写任务派单门禁：宿主 subagent 工具已支持 cwd，但参数不可在插件层改写；提到单个活跃写任务却没带正确 cwd 时拒绝并提示重试。
+  // 写任务派单门禁：宿主 subagent/subagent_fork/subagent_codex/subagent_claude_code 都是
+  // @deepseek-ai/dsh-tool-subagent 的派生工具，参数在 pre-execute 前已冻结，cwd 无法由插件代填。
+  // 只要小队还有活跃写任务 worktree，所有派生调用一律要求显式传 cwd 指向某个活跃 worktree；
+  // 不再根据 prompt 是否提到任务号判断（自然语言可绕过）。无活跃写任务时放行只读/普通派发。
   const removePre = ctx.on?.('tools/pre-execute', async (exec, next) => {
     if (disposed) return next()
-    if (exec?.name !== 'subagent' || !isSquadRootAgent(ctx, exec.agent)) return next()
+    if (!DELEGATION_TOOLS.has(exec?.name) || !isSquadRootAgent(ctx, exec.agent)) return next()
     try {
       const rootId = rootSessionIdOf(ctx, exec.agent)
       const data = resolveDataDir()
@@ -842,23 +916,18 @@ export function installSquadWorktrees({ ctx, getLive, warn, dataDirOf, dataDir }
         .filter((t) => t.mode === 'worktree' && t.active && t.worktreePath)
       if (tasks.length === 0) return next()
       const args = exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {}
-      const prompt = typeof args.prompt === 'string' ? args.prompt : ''
-      const mentioned = tasks.filter((t) => new RegExp(`(^|[^A-Za-z0-9_-])${escapeRegExp(t.taskId)}([^A-Za-z0-9_-]|$)`).test(prompt))
-      if (mentioned.length === 0) return next()
-      const requested = typeof args.cwd === 'string' && args.cwd ? args.cwd : null
+      const requested = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : null
       const baseDir = agentWorkspaceDir(ctx, exec.agent) || process.cwd()
       const resolved = requested ? path.resolve(baseDir, requested) : null
-      if (resolved && mentioned.some((t) => isSameOrInside(resolved, t.worktreePath))) return next()
-      if (mentioned.length > 1) {
-        return {
-          kind: 'deny',
-          reason: `[squad-worktree] 派单消息提到了多个有隔离 worktree 的写任务，但 cwd 未指向其中任何任务的 worktree。请把一个写任务单独派给子代理并传它的 cwd：${mentioned.map((t) => `${t.taskId} -> ${t.worktreePath}`).join('；')}。`,
-        }
-      }
-      const task = mentioned[0]
+      if (resolved && tasks.some((t) => isSameOrInside(resolved, t.worktreePath))) return next()
+      const optionsText = tasks.map((t) => `${t.taskId} -> cwd: "${t.worktreePath}"（分支 ${t.branch}）`).join('；')
+      const kindText = exec.name === 'subagent_fork' ? 'subagent_fork（fork 继承父上下文与 cwd，同样受写隔离约束）' : exec.name
+      const head = requested
+        ? `[squad-worktree] ${kindText} 传入的 cwd="${requested}" 不在任何活跃写任务 worktree 内。`
+        : `[squad-worktree] 当前有 ${tasks.length} 个活跃写任务 worktree，派发 ${kindText} 必须显式传 cwd 指向其中一个活跃 worktree（省略会继承主工作区，可写主工作区）。`
       return {
         kind: 'deny',
-        reason: `[squad-worktree] 任务 ${task.taskId} 是写任务，已有隔离 worktree：${task.worktreePath}（分支 ${task.branch}）。派单给子代理时必须传 cwd: "${task.worktreePath}"；不要在主工作区或其他目录派写任务。修正 cwd 后重试。`,
+        reason: `${head} 可用：${optionsText}。不要把写任务或 fork 派到主工作区；等活跃写任务 merge/discard 后再做无 cwd 的只读/普通派发。`,
       }
     } catch (error) {
       try { logWarn(`squad-worktree: 派单门禁异常：${messageOf(error)}`) } catch { /* ignore */ }
@@ -907,7 +976,7 @@ export function installSquadWorktrees({ ctx, getLive, warn, dataDirOf, dataDir }
           const unregister = scope.tools.register(defineTool({
             name: WORKTREE_TOOL_NAME,
             host: 'independent',
-            description: '管理小队任务的隔离 worktree。写任务在 team_task_create 时自动建 worktree（结果里附路径/分支，派单给 subagent 时把该路径作为 cwd 传入）；只读任务不建，非 git 降级并在返回里明示。成员回报后队长用 action=diffstat 看改动，再 action=merge 合并（冲突会保留主工作区现场、worktree 与分支，解决并 git add 后再 merge 继续，或 abort/rework/discard 决策）；action=rework 沿用同一 worktree 与成员会话返工；action=discard 丢弃并清理 worktree 与分支；action=info/list 查状态；action=provision 手动补建。',
+            description: '管理小队任务的隔离 worktree。写任务在 team_task_create 时自动建 worktree（结果里附路径/分支；只要小队有活跃写任务 worktree，派发 subagent / subagent_fork 等子代理都必须把该路径作为 cwd 传入，否则被拒绝）；只读任务不建，非 git 降级并在返回里明示。成员回报后队长用 action=diffstat 看改动，再 action=merge 合并（冲突会保留主工作区现场、worktree 与分支，解决并 git add 后再 merge 继续，或 abort/rework/discard 决策）；action=rework 沿用同一 worktree 与成员会话返工；action=discard 丢弃并清理 worktree 与分支；action=info/list 查状态；action=provision 手动补建。',
             parameters: {
               action: { type: 'string', required: true, enum: ['list', 'info', 'diffstat', 'merge', 'rework', 'abort', 'discard', 'provision'], description: '操作类型。' },
               task_id: { type: 'string', description: '任务 id（info/diffstat/merge/rework/abort/discard/provision 必填）。' },
