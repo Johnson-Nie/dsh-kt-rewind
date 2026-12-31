@@ -149,3 +149,18 @@ describe('squad-ledger 非 git scope 复用端到端', () => {
     assert.equal(checkReuse({ ledger, cwd: dir, command: 'npm test' }).reusable, false, 'scope 内文件改动使指纹失效')
   })
 })
+
+describe('squad-ledger 逗号写法 scope', () => {
+  it('record --scope a,b 后改 a 内文件 check 必须失效', async () => {
+    const { recordEntry, checkReuse, main } = await import('../lib/squad-ledger.mjs')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'squad-comma-'))
+    fs.mkdirSync(path.join(dir, 'a')); fs.mkdirSync(path.join(dir, 'b'))
+    fs.writeFileSync(path.join(dir, 'a', 'x.txt'), '1'); fs.writeFileSync(path.join(dir, 'b', 'y.txt'), '1')
+    const ledger = path.join(dir, 'ledger.jsonl')
+    const orig = process.stdout.write.bind(process.stdout)
+    process.stdout.write = () => true
+    try { await main(['record', '--task', 'T', '--cmd', 'npm test', '--exit', '0', '--cwd', dir, '--scope', 'a,b', '--ledger', ledger]) } finally { process.stdout.write = orig }
+    fs.writeFileSync(path.join(dir, 'a', 'x.txt'), '2')
+    assert.equal(checkReuse({ ledger, cwd: dir, command: 'npm test' }).reusable, false)
+  })
+})

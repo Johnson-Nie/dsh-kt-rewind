@@ -48,8 +48,8 @@ function hashFileOrStat(absPath, relPath) {
 }
 
 function normalizeScope(scope) {
-  const raw = Array.isArray(scope) ? scope : (scope ? String(scope).split(',') : [])
-  return raw.map((s) => String(s).trim().replace(/^\.\//, '')).filter(Boolean)
+  const raw = Array.isArray(scope) ? scope : (scope ? [scope] : [])
+  return raw.flatMap((s) => String(s).split(',')).map((s) => s.trim().replace(/^\.\//, '')).filter(Boolean)
 }
 
 function inScope(relPath, scope) {

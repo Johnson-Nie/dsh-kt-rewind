@@ -1332,7 +1332,7 @@ export async function apply(ctx, config = {}) {
     if (Number.isFinite(merged.pressureTokens)) out.pressureTokens = merged.pressureTokens
     if (Number.isFinite(merged.projectedTokens)) out.projectedTokens = merged.projectedTokens
     if (contextWindow > 0) out.contextWindow = contextWindow
-    if (state.effectiveThresholdTokens > 0) out.effectiveThresholdTokens = state.effectiveThresholdTokens
+    if (state.mode === 'tokens' && state.effectiveThresholdTokens !== undefined) out.effectiveThresholdTokens = state.effectiveThresholdTokens
     if (breakdown && typeof breakdown === 'object') {
       out.contextBreakdown = {
         systemTokens: Number.isFinite(breakdown.systemTokens) ? breakdown.systemTokens : 0,
