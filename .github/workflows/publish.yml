@@ -51,17 +51,15 @@ jobs:
           cache: npm
           cache-dependency-path: plugin/package-lock.json
 
-      # plugin/.npmrc 已设 legacy-peer-deps=true（peer 面向多个 DSH 版本区间），
-      # 因此优先 npm ci。若 lock 与 package.json 不一致导致 npm ci 失败，
-      # 回退 npm install --legacy-peer-deps，避免发布被 stale lock 卡死。
+      # plugin/.npmrc 保留 legacy-peer-deps=true（原因见 docs/npm-package-hygiene.md）。
+      # npm ci 是唯一安装入口：lock 与 package.json 不一致或依赖解析失败时直接失败，
+      # 不再回退 npm install，避免把未提交的依赖解析带进发布流程。
       - name: Install dependencies
         working-directory: plugin
         run: |
-          if npm ci --no-audit --no-fund; then
-            echo "npm ci 成功"
-          else
-            echo "::warning::npm ci 失败（package-lock.json 与 package.json 可能不一致），回退 npm install --legacy-peer-deps"
-            npm install --no-audit --no-fund --legacy-peer-deps
+          if ! npm ci --no-audit --no-fund; then
+            echo "::error::npm ci 失败（通常是 package-lock.json 与 package.json 不一致或依赖解析失败）。请在本地执行：cd plugin && npm install --no-audit --no-fund，检查 git diff 后提交 package-lock.json，再重新触发发布。"
+            exit 1
           fi
 
       - name: Verify package version against tag

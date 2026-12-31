@@ -200,9 +200,10 @@
     "coverage": "node --test --experimental-test-coverage \"test/**/*.test.mjs\"",
     "lint": "oxlint",
     "check:pack": "node scripts/check-pack-budget.mjs",
+    "typecheck": "tsc -p tsconfig.json",
     "prepack": "npm run verify",
     "test:client": "node --test client/*.test.mjs",
-    "verify": "npm test && npm run test:integration && npm run test:client && npm run lint && npm run check:pack"
+    "verify": "npm test && npm run test:integration && npm run test:client && npm run typecheck && npm run lint && npm run check:pack"
   },
   "keywords": [
     "deepseek-harness",
@@ -224,10 +225,6 @@
     "dsh": ">=0.3.0-0 <0.5.0-0 || >=0.4.1-alpha.1 <0.5.0-0"
   },
   "license": "Apache-2.0",
-  "funding": {
-    "type": "individual",
-    "url": "https://github.com/sponsors/PerryLink"
-  },
   "icon": "icon.svg",
   "dshMobileDataServices": [
     {
