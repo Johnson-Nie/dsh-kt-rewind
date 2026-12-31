@@ -1,7 +1,8 @@
 // lib/compat.mjs — 宿主兼容性声明与探测（Q24/Q30）。
 //
-// 只把实际验证过的 DSH 版本列入 SUPPORTED_DSH_VERSIONS：
-// - 版本可读且不在清单：apply 期拒绝加载（warn 后停用），绝不带着未知差异去改会话；
+// SUPPORTED_DSH_VERSIONS 只列实际验证过的宿主版本；运行时门禁按 SUPPORTED_DSH_RANGE 判定：
+// - 版本可读且不在支持区间：apply 期拒绝加载（warn 后停用），绝不带着未知差异去改会话；
+// - 报错文案同时给出当前宿主版本、支持区间与已验证版本，便于用户直接对照；
 // - 版本读不到（独立单测/裁剪环境）：返回 unknown，由服务/API 能力探测兜底；
 // - `/kt-rewind selfcheck` 会显示这一项。
 
@@ -9,13 +10,13 @@ import { createRequire } from 'node:module'
 
 /** 已验证的宿主版本基线（@deepseek-ai/dsh-session 的版本口径）。 */
 export const SUPPORTED_DSH_VERSIONS = Object.freeze(['0.3.0-rc.4', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.1-alpha.1'])
-/** 支持的宿主版本区间（与 package.json peerDependencies / engines.dsh 同源）。 */
+/** 支持的宿主版本区间（与 package.json engines.dsh 同源；peerDependencies 使用同一大版本段）。 */
 export const SUPPORTED_DSH_RANGE = '>=0.3.0-0 <0.5.0-0'
 /** 用于读取宿主版本的口径包。 */
 export const HOST_VERSION_PACKAGE = '@deepseek-ai/dsh-session'
 
 /**
- * 版本是否在已验证清单中。
+ * 版本是否在支持的宿主区间内。
  * @param {unknown} version - 版本字符串。
  * @returns {boolean} 是否支持。
  */
@@ -107,7 +108,7 @@ export function checkHostCompatibility(version) {
     ok: false,
     unknown: false,
     version: value,
-    detail: `dsh-session@${value} 不在支持区间 [${SUPPORTED_DSH_RANGE}]；插件已停用，等待适配`,
+    detail: `当前宿主版本 dsh-session@${value} 不在支持区间 [${SUPPORTED_DSH_RANGE}]（已验证版本：${SUPPORTED_DSH_VERSIONS.join('、')}）；插件已停用，请升级插件或切换到受支持的 DSH 版本`,
   }
 }
 

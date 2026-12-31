@@ -4,6 +4,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   HOST_VERSION_PACKAGE,
+  SUPPORTED_DSH_RANGE,
   SUPPORTED_DSH_VERSIONS,
   checkHostCompatibility,
   isSupportedDshVersion,
@@ -58,5 +59,21 @@ describe('lib/compat.mjs', () => {
     assert.equal(version, '0.4.1-alpha.1')
     assert.equal(checkHostCompatibility(version).ok, true)
     assert.equal(readHostDshVersion('data:text/javascript,export const x = 1'), undefined)
+  })
+
+  it('不兼容宿主告警同时写明当前版本、支持区间、已验证版本与处理办法', () => {
+    for (const version of ['0.5.0-alpha.1', '99.0.0']) {
+      const denied = checkHostCompatibility(version)
+      assert.equal(denied.ok, false)
+      assert.equal(denied.unknown, false)
+      assert.equal(denied.version, version)
+      assert.ok(denied.detail.includes(`dsh-session@${version}`), '应包含当前宿主版本')
+      assert.ok(denied.detail.includes(SUPPORTED_DSH_RANGE), '应包含支持区间')
+      for (const verified of SUPPORTED_DSH_VERSIONS) {
+        assert.ok(denied.detail.includes(verified), `应包含已验证版本 ${verified}`)
+      }
+      assert.match(denied.detail, /插件已停用/u)
+      assert.match(denied.detail, /升级插件或切换到受支持的 DSH 版本/u)
+    }
   })
 })
