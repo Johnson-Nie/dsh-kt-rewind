@@ -31,38 +31,6 @@ export const HANDOFF_MAX_TITLE_CHARS = 120
  * @param {unknown} sourceSessionId - 来源会话 ID（可空）。
  * @returns {string} 提示后缀（以两个换行开头）。
  */
-function truncationMarker(maxBytes, sourceSessionId) {
-  const id = typeof sourceSessionId === 'string' ? sourceSessionId.trim() : ''
-  if (id !== '') return `\n\n（交接正文超过 ${maxBytes} 字节上限，已截断；原文见来源会话 ${id}）`
-  return `\n\n（交接正文超过 ${maxBytes} 字节上限，已截断）`
-}
-
-/**
- * 按 UTF-8 字节上限截断文本；超出时追加提示后缀。超长时尽量保留完整码点。
- * @param {unknown} text - 文本。
- * @param {number} maxBytes - 字节上限（正整数）。
- * @param {{ sourceSessionId?: string }} [options] - 来源会话 ID（写进截断提示，便于回到原文）。
- * @returns {{ text: string, truncated: boolean }} 截断结果。
- */
-export function clampUtf8Bytes(text, maxBytes, options = {}) {
-  const source = String(text ?? '')
-  const encoder = new TextEncoder()
-  const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.trunc(maxBytes) : HANDOFF_DEFAULT_MAX_BYTES
-  if (encoder.encode(source).length <= limit) return { text: source, truncated: false }
-  const marker = truncationMarker(limit, options?.sourceSessionId)
-  const markerBytes = encoder.encode(marker).length
-  const canMark = limit > markerBytes
-  const budget = canMark ? limit - markerBytes : limit
-  let out = ''
-  let used = 0
-  for (const ch of source) {
-    const size = encoder.encode(ch).length
-    if (used + size > budget) break
-    out += ch
-    used += size
-  }
-  return { text: canMark ? `${out}${marker}` : out, truncated: true }
-}
 
 /**
  * 从事件日志的 surfaceOp 折叠出当前 surface 节点 seq 列表（回退/删除/压缩遮蔽的节点不在其中）。
