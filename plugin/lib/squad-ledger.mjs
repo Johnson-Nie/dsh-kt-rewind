@@ -82,7 +82,9 @@ export function computeFingerprint(cwd = process.cwd(), { scope } = {}) {
     let trackedTree = ''
     const pathArgs = scopes.length > 0 ? ['--', ...scopes] : []
     try {
-      trackedTree = head === 'unborn' ? '' : git(abs, ['ls-tree', '-r', 'HEAD', ...pathArgs], { buffer: false })
+      trackedTree = head === 'unborn'
+        ? git(abs, ['ls-files', '--stage', '-z', ...pathArgs], { buffer: false })
+        : git(abs, ['ls-tree', '-r', 'HEAD', ...pathArgs], { buffer: false })
     } catch { trackedTree = '' }
     try {
       diff = git(abs, head === 'unborn' ? ['diff', '--binary', ...pathArgs] : ['diff', 'HEAD', '--binary', ...pathArgs])
@@ -93,7 +95,7 @@ export function computeFingerprint(cwd = process.cwd(), { scope } = {}) {
       untracked = out.split('\0').filter(Boolean).sort().map((rel) => hashFileOrStat(path.join(abs, rel), rel))
     } catch { untracked = [] }
     // 有 scope 时只按 scope 内跟踪树/改动/未跟踪文件算指纹；无 scope 保持整仓 HEAD 指纹。
-    const fingerprint = sha256Hex(JSON.stringify({ v: 1, git: true, head: scopes.length > 0 ? undefined : head, tree: scopes.length > 0 ? trackedTree : undefined, diff: sha256Hex(diff), untracked }))
+    const fingerprint = sha256Hex(JSON.stringify({ v: 1, git: true, head: (scopes.length > 0 || head === 'unborn') ? undefined : head, tree: scopes.length > 0 ? trackedTree : undefined, diff: sha256Hex(diff), untracked }))
     return { fingerprint, git: true, cwd: abs }
   }
 

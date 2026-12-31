@@ -303,21 +303,37 @@ export async function pruneOldToolResultsWithDigest(options = {}) {
   const maxCandidates = Number.isFinite(options.maxCandidates) && options.maxCandidates > 0 ? Math.min(24, Math.floor(options.maxCandidates)) : 8
   const totalTimeoutMs = Number.isFinite(options.totalTimeoutMs) && options.totalTimeoutMs > 0 ? Math.min(30_000, Math.floor(options.totalTimeoutMs)) : 30_000
   const deadline = Date.now() + totalTimeoutMs
+  let digestCalls = 0
+  let digestFailed = 0
+  let usageIn = 0
+  let usageOut = 0
   for (const candidate of candidates.slice(0, maxCandidates)) {
     if (signal?.aborted) break
     const remaining = deadline - Date.now()
     if (remaining <= 0) break
     if (typeof candidate.text !== 'string' || candidate.text === '') continue
     const cleanedText = cleanPromptText(candidate.text, { untrusted: true })
+    let res
     try {
-      const res = await condenseToolText({ seq: candidate.seq, text: cleanedText, signal, timeoutMs: remaining })
+      digestCalls += 1
+      res = await condenseToolText({ seq: candidate.seq, text: cleanedText, signal, timeoutMs: remaining })
+      if (res && res.usage && typeof res.usage === 'object') {
+        usageIn += Number(res.usage.inputTokens) || 0
+        usageOut += Number(res.usage.outputTokens) || 0
+      }
       if (signal?.aborted) break
       if (res && res.ok === true && typeof res.text === 'string' && res.text.trim() !== '') {
         const cleaned = cleanPromptText(res.text.trim(), { untrusted: true }).split('\n').map(part => part.trim()).filter(Boolean).join(' ')
         if (cleaned !== '') digestForSeq.set(candidate.seq, cleaned)
       }
-    } catch { /* 单条失败回退原有占位 */ }
+    } catch { /* 单条失败回退原有占位，统一在下方统计 */ }
+    if (!(res && res.ok === true)) digestFailed += 1
   }
+  try {
+    if (typeof options.warn === 'function' && digestCalls > 0) {
+      options.warn(`kt-rewind: 工具清理一句话压缩统计 calls=${digestCalls} failed=${digestFailed} usage_in=${usageIn} usage_out=${usageOut}`)
+    }
+  } catch { /* 日志失败不影响清理 */ }
   if (signal?.aborted) return emptyResult
   // 应用前重新校验：候选必须仍在当前 surface、原文未变、未被清理占位替换；不一致的整条跳过，避免对已回退/已清理 seq 二次落盘。
   const session = options.session
@@ -340,5 +356,10 @@ export async function pruneOldToolResultsWithDigest(options = {}) {
     return true
   })
   if (validItems.length === 0) return emptyResult
-  return pruneOldToolResults({ ...options, digestForSeq, candidateItemsOverride: validItems })
+  // 重新跑一次候选规划（同步、无 await），只保留当前仍在保护窗外/未豁免/未遮蔽的候选，防止等待期间新事件落入保护窗。
+  const freshPlan = pruneOldToolResults({ ...options, planOnly: true })
+  const freshSeqSet = new Set((Array.isArray(freshPlan.pruneCandidates) ? freshPlan.pruneCandidates : []).map(c => c.seq))
+  const safeItems = validItems.filter(item => freshSeqSet.has(item.seq))
+  if (safeItems.length === 0) return emptyResult
+  return pruneOldToolResults({ ...options, digestForSeq, candidateItemsOverride: safeItems })
 }

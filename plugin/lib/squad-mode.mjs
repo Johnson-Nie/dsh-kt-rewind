@@ -142,6 +142,7 @@ export function isSquadDescendant(ctx, agent, lookupHeader = makeHeaderLookup(ct
  */
 export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDelayMs = DEFAULT_VERIFY_DELAY_MS, dataDirOf, dataDir } = {}) {
   const logWarn = typeof warn === 'function' ? warn : () => {}
+  const activeSquadDirs = new Set()
   const lookupHeader = makeHeaderLookup(ctx)
   const hasExplicitDataDir = typeof dataDirOf === 'function' || (typeof dataDir === 'string' && dataDir.length > 0)
   const resolveDataDir = () => {
@@ -231,7 +232,8 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
         let stateDir = null
         try {
           stateDir = ensureSquadStateDir(resolveDataDir(), header.id)
-          if (hasExplicitDataDir) pruneSquadStateDirs(resolveDataDir(), { exclude: [path.basename(stateDir)] })
+          activeSquadDirs.add(path.basename(stateDir))
+          if (hasExplicitDataDir) pruneSquadStateDirs(resolveDataDir(), { exclude: [...activeSquadDirs] })
         } catch (error) {
           logWarn(`squad-mode: 创建小队状态目录失败：${messageOf(error)}`)
         }

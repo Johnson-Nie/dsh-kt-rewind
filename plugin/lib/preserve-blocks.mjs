@@ -103,6 +103,18 @@ export function collectHardRulesBlock({ allEvents = [], surfaceEvents = [], focu
     if (hasExplicitKeepLine(item.text)) putCandidate(entriesByText, item.text, item.seq, 'rule')
   }
 
+  // 仍挂在 surface 上的旧压缩/交接文档：先按结构承接其中的 <user-hard-rules> 原块（去重靠 entriesByText）。
+  for (const event of surface) {
+    if (!isRealUserEvent(event) && !isCompactSummaryEvent(event)) continue
+    const docText = userTextOf(event)
+    if (!isGeneratedContextText(docText)) continue
+    const open = docText.indexOf('<user-hard-rules>')
+    if (open < 0) continue
+    const close = docText.indexOf('</user-hard-rules>', open)
+    const inner = close > open ? docText.slice(open + '<user-hard-rules>'.length, close) : docText.slice(open + '<user-hard-rules>'.length)
+    const lines = inner.split('\n').map(line => line.trim()).filter(Boolean).filter(line => !line.startsWith('以下为用户亲口'))
+    if (lines.length > 0) putCandidate(entriesByText, lines.join('\n'), null, 'carried')
+  }
   // 仍挂在 surface 上的压缩交接文档里记录的上一轮 ruleSeqs → 回源 allEvents 完整原话。
   const prevRuleSeqs = new Set()
   for (const event of surface) {

@@ -261,13 +261,6 @@ export function collectPreservationFromEvents(events, seqs) {
       const extracted = extractProtectedSections(text)
       if (extracted.agentRules !== undefined) pushUnique(agentRules, extracted.agentRules)
       if (extracted.pinnedItems !== undefined) pushUnique(pinnedSections, extracted.pinnedItems)
-      // 压缩文档/新交接文档的 <user-hard-rules> 块按结构原样承接（链式交接与压缩后交接不丢硬规则）。
-      const open = text.indexOf('<user-hard-rules>')
-      if (open >= 0) {
-        const end = text.indexOf('</user-hard-rules>', open)
-        const inner = end > open ? text.slice(open, end + '</user-hard-rules>'.length).trim() : text.slice(open).trim()
-        if (inner !== '') pushUnique(pinnedSections, inner)
-      }
       continue
     }
     if (sourceKind === 'user' && explicit) {

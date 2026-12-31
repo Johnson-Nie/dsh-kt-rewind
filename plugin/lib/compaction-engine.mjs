@@ -358,7 +358,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         if (typeof arg.id === 'string' && (typeof arg.snapshotEvents === 'function' || arg.surface !== undefined)) { session = arg; break }
       }
       const sessionId = session?.id !== undefined ? String(session.id) : undefined
-      if (sessionId !== undefined) {
+      if (sessionId !== undefined && !activeContextWindows.has(sessionId)) {
         const win = readContextWindow(session)
         if (Number.isFinite(win) && win > 0) activeContextWindows.set(sessionId, win)
       }
@@ -372,7 +372,8 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
             try {
               const llm = ctx.get('llm')
               if (llm && typeof llm.resolveModelInfo === 'function') {
-                const info = await llm.resolveModelInfo(provider, model)
+                const signal = args.find(arg => arg && typeof arg === 'object' && typeof arg.aborted === 'boolean' && typeof arg.addEventListener === 'function')
+                const info = await llm.resolveModelInfo(provider, model, signal)
                 const newWindow = info?.context?.contextWindow
                 if (Number.isFinite(newWindow) && newWindow > 0) activeContextWindows.set(sessionId, newWindow)
               }
@@ -425,7 +426,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         // 触发压缩的会话窗口优先：config getter 无会话参数，用本次 summarize 的 agent.session 作为当前窗口提示，
         // 结束后恢复，避免主/子会话交替 pre-step 时串用另一个会话的 contextWindow。
         const triggerId = agent?.session?.id !== undefined ? String(agent.session.id) : undefined
-        if (triggerId !== undefined && agent?.session !== undefined) {
+        if (triggerId !== undefined && agent?.session !== undefined && !activeContextWindows.has(triggerId)) {
           const win = readContextWindow(agent.session)
           if (Number.isFinite(win) && win > 0) activeContextWindows.set(triggerId, win)
         }
