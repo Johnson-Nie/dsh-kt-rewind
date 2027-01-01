@@ -23,8 +23,14 @@ const COLD_EVENTS = [
   { type: 'turn/end', seq: 5, time: 1005, data: { turn: 1, reason: { kind: 'completed' } } },
 ]
 
+const MODELED_EVENTS = [
+  { type: 'model/selection', seq: 0, time: 900, data: { provider: 'conv-provider', model: 'conv-model', reasoningEffort: 'high' } },
+  ...COLD_EVENTS.map(event => ({ ...event, seq: event.seq + 1 })),
+]
+
 const FIXTURES = {
   'session-cold': { header: { id: 'session-cold', cwd: '/work/cold', agentPreset: 'engineer' }, title: '老对话标题', events: COLD_EVENTS },
+  'session-modeled': { header: { id: 'session-modeled', cwd: '/work/cold', agentPreset: 'engineer' }, title: '带模型记录的对话', events: MODELED_EVENTS },
   'session-sub': { header: { id: 'session-sub', cwd: '/work', agentPreset: 'engineer', origin: 'subagent' }, title: '子代理', events: COLD_EVENTS },
   'session-side': { header: { id: 'session-side', cwd: '/work', agentPreset: 'engineer', origin: 'side' }, title: '侧边', events: COLD_EVENTS },
   'session-empty': { header: { id: 'session-empty', cwd: '/work' }, title: '空会话', events: [] },
@@ -124,7 +130,7 @@ async function makeHarness(t, options = {}) {
     list() {
       return [{
         id: 'ws-1', title: 'Workspace One', path: '/work',
-        sessionIds: ['session-cold', 'session-under-test', 'session-sub', 'session-side', 'session-empty'],
+        sessionIds: ['session-cold', 'session-modeled', 'session-under-test', 'session-sub', 'session-side', 'session-empty'],
         getSessionHeaders: () => Object.values(FIXTURES).map(item => item.header),
       }]
     },
@@ -186,7 +192,24 @@ describe('handoffSession（右击冷会话）', () => {
     // 底稿焦点无关：focus 不进入预写 prompt，而作为 ## 下一步任务 拼入首条消息
     assert.equal(streamOptions.messages[0].content[0].text.includes('下一段对话的重点'), false)
     assert.match(streamOptions.messages[0].content[0].text, /老问题：请实现功能 X/u)
-    assert.equal(h.llm.calls[0].config.maxTokens, 3072)
+    assert.equal(h.llm.calls[0].config.maxTokens, 32768)
+  })
+
+  it('摘要跟随来源对话的模型，不落到全局默认模型；新会话仍沿用来源模型', async (t) => {
+    const h = await makeHarness(t)
+    h.agentDefaultModel.selection = { provider: 'global-default-p', model: 'global-default-m' }
+    const result = await h.app.root.get('ktRewind').handoffSession('session-modeled', '')
+    assert.equal(result.ok, true, result.error)
+    assert.equal(h.llm.calls[0].kind, 'prepareCall')
+    assert.equal(h.llm.calls[0].config.provider, 'conv-provider')
+    assert.equal(h.llm.calls[0].config.model, 'conv-model')
+    assert.equal(h.llm.calls[0].config.maxTokens, 32768)
+    const streamOptions = h.llm.calls.find(call => call.kind === 'stream').options
+    assert.equal(streamOptions.provider, 'conv-provider')
+    assert.equal(streamOptions.model, 'conv-model')
+    const selectCall = h.sessionController.calls.find(call => call.kind === 'selectModel')
+    assert.equal(selectCall.request.provider, 'conv-provider')
+    assert.equal(selectCall.request.model, 'conv-model')
   })
 
   it('模型失败降级为最近对话节选并在 warning 说明', async (t) => {
@@ -991,5 +1014,80 @@ describe('交接成功路径与链式交接：硬规则块与 pinned 不丢不�
     assert.equal(secondText.split('## User-Pinned Must-Keep Items (verbatim)').length - 1, 1)
     assert.equal(secondText.split('上线前先跑回归').length - 1, 2, 'pinned 原话在硬规则块与 pinned 节各一次，不累积重复')
     assert.equal(secondText.includes('第一轮交接任务'), false, 'pinned 区没有把上一轮下一步任务吞进来')
+  })
+})
+
+describe('#28：慢模型等待、摘要输入瘦身与降级原因可见', () => {
+  it('交接摘要默认等待上限放宽到 120 秒（不切模型）', async () => {
+    const { HANDOFF_SUMMARY_MAX_WAIT_MS } = await import('../lib/handoff-host.mjs')
+    assert.equal(HANDOFF_SUMMARY_MAX_WAIT_MS, 120_000)
+  })
+
+  it('摘要输入瘦身：工具结果原文不进模型输入，助手结论与工具调用目的保留', async (t) => {
+    const h = await makeHarness(t)
+    const raw = 'ls output\n' + 'v'.repeat(400) + 'RAW_TOOL_INPUT_SECRET' + 'w'.repeat(20_000)
+    runTurn(h.app.session, {
+      turn: 1, includeSystem: true,
+      userText: '请审查这次改动并给出结论',
+      assistantText: '审查结论：核心逻辑正确，保留入口函数。VERDICT_KEEP_IN_PROMPT',
+      toolTexts: [raw],
+    })
+    const result = await h.app.root.get('ktRewind').handoffSession('session-under-test', '')
+    assert.equal(result.ok, true, result.error)
+    assert.equal(result.warning, undefined)
+    const stream = h.llm.calls.find(call => call.kind === 'stream')
+    assert.ok(stream, '摘要模型应被成功调用')
+    const serialized = JSON.stringify(stream.options.messages)
+    assert.equal(serialized.includes('RAW_TOOL_INPUT_SECRET'), false, '工具原文不得送入摘要模型')
+    assert.equal(serialized.includes('w'.repeat(300)), false, '长工具输出不得送入摘要模型')
+    assert.ok(serialized.includes('VERDICT_KEEP_IN_PROMPT'), '助手结论保留')
+    assert.match(serialized, /\[Tool result\]/u)
+    assert.ok(serialized.length < raw.length, `摘要输入应明显小于原始工具输出（输入 ${serialized.length}，原始 ${raw.length}）`)
+  })
+
+  it('降级首条文档把失败原因写给用户：超时与 max_tokens 都能区分', async (t) => {
+    for (const [fault, expected] of [['timeout', '模型响应超时'], ['max_tokens', '模型输出达到长度上限']]) {
+      const h = await makeHarness(t, { config: { handoffSummaryMaxWaitMs: 150 } })
+      h.llm.prepareCall = async (config) => ({
+        config: { provider: config.provider, model: config.model, maxTokens: config.maxTokens },
+        stream: () => (async () => {
+          if (fault === 'timeout') {
+            await new Promise(resolve => setTimeout(resolve, 300))
+            throw new Error('aborted')
+          }
+          const text = '## 目标\n旧版 6 节骨架\n## 下一步\n继续'
+          return [
+            { type: 'block-start', index: 0, blockType: 'text' },
+            { type: 'text-delta', index: 0, text },
+            { type: 'block-end', index: 0, block: { type: 'text', text } },
+            { type: 'finish', reason: { kind: 'max-tokens' } },
+          ]
+        })(),
+      })
+      runTurn(h.app.session, { turn: 1, includeSystem: true, userText: '写清降级原因', assistantText: '降级也保留结论' })
+      const result = await h.app.root.get('ktRewind').handoffSession('session-under-test', '')
+      assert.equal(result.ok, true, result.error)
+      const text = promptRequest(h.sessionController, 0).content[0].text
+      assert.match(text, new RegExp(`自动摘要不可用：${expected}`, 'u'), `首条交接文档应写明原因：${expected}`)
+      assert.match(result.warning, new RegExp(expected, 'u'))
+    }
+  })
+
+  it('降级节选不搬运工具结果原文，但保留助手结论与 seq 指针', async (t) => {
+    const h = await makeHarness(t, { llmFail: true })
+    const raw = '{"big":"' + 'q'.repeat(400) + 'FALLBACK_RAW_SECRET' + 'p'.repeat(1200) + '"}'
+    runTurn(h.app.session, {
+      turn: 1, includeSystem: true,
+      userText: '请给最终审查结论',
+      assistantText: '审查结论：方案可行。FALLBACK_CONCLUSION_KEEP',
+      toolTexts: [raw],
+    })
+    const result = await h.app.root.get('ktRewind').handoffSession('session-under-test', '')
+    assert.equal(result.ok, true, result.error)
+    const text = promptRequest(h.sessionController, 0).content[0].text
+    assert.equal(text.includes('FALLBACK_RAW_SECRET'), false, '降级节选不得出现工具结果原文')
+    assert.equal(text.includes('p'.repeat(300)), false, '降级节选不得出现大段 JSON')
+    assert.ok(text.includes('FALLBACK_CONCLUSION_KEEP'), '助手结论完整保留')
+    assert.match(text, /〔seq:\d+〕/u)
   })
 })

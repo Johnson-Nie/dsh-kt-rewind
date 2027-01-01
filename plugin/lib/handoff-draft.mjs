@@ -134,7 +134,13 @@ export function createHandoffDraftManager({
             return { ok: true, markdown: normalized.markdown }
           }
           s.failCount += 1
-          return { ok: false, error: String(normalized?.error || '交接底稿为空') }
+          return {
+            ok: false,
+            error: String(normalized?.error || '交接底稿为空'),
+            ...(typeof normalized?.category === 'string' ? { category: normalized.category } : {}),
+            ...(Number.isFinite(normalized?.attempts) ? { attempts: normalized.attempts } : {}),
+            ...(Number.isFinite(normalized?.elapsedMs) ? { elapsedMs: normalized.elapsedMs } : {}),
+          }
         },
         (error) => {
           if (!controller.signal.aborted && s.epoch === epochAtStart && s.inflight === record) {
@@ -154,7 +160,7 @@ export function createHandoffDraftManager({
     return { started: true, status: 'preparing' }
   }
 
-  async function ensureAndWait({ sessionId, key, generate, waitMs = 55_000 }) {
+  async function ensureAndWait({ sessionId, key, generate, waitMs = 120_000 }) {
     const hit = peek(sessionId, key)
     if (hit) return { ok: true, markdown: hit.markdown, fromDraft: true }
 
@@ -178,7 +184,13 @@ export function createHandoffDraftManager({
       if (res?.ok === true && typeof res.markdown === 'string') {
         return { ok: true, markdown: res.markdown, fromDraft: true }
       }
-      return { ok: false, error: String(res?.error || '交接底稿生成失败') }
+      return {
+        ok: false,
+        error: String(res?.error || '交接底稿生成失败'),
+        ...(typeof res?.category === 'string' ? { category: res.category } : {}),
+        ...(Number.isFinite(res?.attempts) ? { attempts: res.attempts } : {}),
+        ...(Number.isFinite(res?.elapsedMs) ? { elapsedMs: res.elapsedMs } : {}),
+      }
     } finally {
       clearTimeout(timer)
     }

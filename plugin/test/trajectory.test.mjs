@@ -304,3 +304,46 @@ describe('A′ 出口共享工具', () => {
     assert.equal(dialogue.split('[Tool call] bash').length - 1, 1, '对话视图不重复展示同一调用')
   })
 })
+
+describe('#28：摘要输入瘦身与降级节选过滤', () => {
+  it('slimTools：摘要输入不带工具输出原文，只留用户/助手正文、工具调用目的与一句话结论', () => {
+    const raw = 'header line\n' + 'x'.repeat(300) + 'RAW_TOOL_SECRET_MARKER' + 'y'.repeat(5000)
+    const events = [
+      user(1, '请审查这版改动并给结论'),
+      assistant(2, '审查结论：保留 A 函数，删除 B 分支。FINAL_VERDICT_MARKER', [{ id: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'cat huge.log ' + 'z'.repeat(400) }) }]),
+      toolResult(3, raw, 'c1'),
+      assistant(4, '已给出结论'),
+    ]
+    const traj = projectTrajectory(events, { surfaceSeqs: events.map(event => event.seq) })
+    const slim = renderDialogueView(traj, { slimTools: true, maxTotalChars: 60_000 })
+    assert.equal(slim.includes('RAW_TOOL_SECRET_MARKER'), false, '工具结果原文不进入摘要输入')
+    assert.equal(slim.includes('y'.repeat(200)), false, '长工具输出不得带出')
+    assert.equal(slim.includes('z'.repeat(200)), false, '工具调用参数只保留一句话目的')
+    assert.ok(slim.includes('〔seq:2〕 助手：审查结论：保留 A 函数，删除 B 分支。FINAL_VERDICT_MARKER'), '助手结论完整保留')
+    assert.match(slim, /〔seq:3〕 \[Tool result\]/u, '工具结果保留 seq 指针与一句话结论')
+    assert.match(slim, /原文 \d+ 字符已省略/u)
+    assert.ok(slim.includes('[Tool call] bash('), '工具调用保留名称与截短目的')
+    assert.ok(Array.from(slim).length < 1200, `瘦身后输入应远小于原始工具输出，实际 ${Array.from(slim).length}`)
+  })
+
+  it('降级节选：不出现工具结果原文/大 JSON，优先完整保留助手审查结论段', () => {
+    const raw = '{"json":"' + 'j'.repeat(300) + 'RAW_JSON_SECRET_MARKER' + 'k'.repeat(1200) + '"}'
+    const conclusion = '审查结论：保留方案 A，根因是缓存失效；' + '细节结论。'.repeat(60) + 'FINAL_VERDICT_MARKER'
+    const events = [
+      user(1, '请做完整审查'),
+      assistant(2, conclusion),
+      toolResult(3, raw),
+      user(4, '继续补充些无关内容'),
+      assistant(5, '好的，补充完成'),
+    ]
+    for (let i = 0; i < 40; i += 1) {
+      events.push(user(100 + i * 2, `后续闲聊 ${i}`), assistant(101 + i * 2, `收到 ${i}`))
+    }
+    const traj = projectTrajectory(events, { surfaceSeqs: events.map(event => event.seq) })
+    const excerpt = renderFallbackExcerpt(traj, 1500)
+    assert.ok(excerpt.includes(conclusion), '助手审查结论段必须完整保留')
+    assert.match(excerpt, /〔seq:2〕 助手：审查结论/u, '结论带原会话 seq 指针')
+    assert.equal(excerpt.includes('RAW_JSON_SECRET_MARKER'), false, '不得出现工具结果原文')
+    assert.equal(excerpt.includes('j'.repeat(200)), false, '不得出现大 JSON 正文')
+  })
+})

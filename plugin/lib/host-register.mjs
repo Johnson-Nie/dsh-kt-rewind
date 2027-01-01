@@ -85,8 +85,9 @@ export async function registerHostSurface(deps) {
       scope.tools.register(defineTool({
         name: RECALL_TOOL_NAME,
         host: 'independent',
-        description: 'Read-only evidence retrieval for this conversation. Search original user/assistant messages, tool calls and tool results by exact event seq or keyword terms, including messages hidden by /kt-rewind compact or rewind (they stay in the append-only log). After context compaction, use this when a handoff document cites 〔seq:N〕 or when you need to verify an exact file path, command, error, number, identifier or user constraint. Results are redacted and truncated; at least one of seq or query is required.',
+        description: 'Read-only evidence retrieval for this conversation or the original conversation named by a handoff source session id. Search original user/assistant messages, tool calls and tool results by exact event seq or keyword terms, including messages hidden by /kt-rewind compact or rewind (they stay in the append-only log). After context compaction or handoff, use this when the document cites 〔seq:N〕 or when you need to verify an exact file path, command, error, number, identifier or user constraint; pass session_id from the handoff header to search the original conversation. Results are redacted and truncated; at least one of seq or query is required.',
         parameters: {
+          session_id: { type: 'string', description: 'Optional source conversation id, e.g. the "来源会话 ID" printed in a handoff document. Omit to search the current conversation.' },
           seq: { type: 'integer', description: 'Exact original event seq, e.g. the N from 〔seq:N〕 in a compaction handoff document.' },
           query: { type: 'string', description: 'Keyword text to search; whitespace-separated terms must all match (case-insensitive).' },
           limit: { type: 'integer', description: 'Max hits for query (1-8, default 3).' },
@@ -114,15 +115,34 @@ export async function registerHostSurface(deps) {
         async execute(args, exec) {
           const session = exec?.agent?.session
           if (session === undefined || session === null) throw new Error('kt_recall 需要一个活动会话')
-          const query = { surfaceSeqs: surfaceNodesOf(session) }
+          const requestedId = typeof args?.session_id === 'string' ? args.session_id.trim() : ''
+          const currentId = String(session.id ?? exec?.agent?.id ?? '')
+          let events
+          let surfaceSeqs
+          let scopePrefix = ''
+          if (requestedId !== '' && requestedId !== currentId) {
+            let source
+            try {
+              source = await handoffHost.resolveSource(requestedId)
+            } catch (error) {
+              throw new Error(`无法读取原会话 ${requestedId}：${messageOf(error)}`)
+            }
+            events = source.events
+            scopePrefix = `原会话 ${requestedId}：\n`
+          } else {
+            events = sessionEvents(session)
+            surfaceSeqs = surfaceNodesOf(session)
+          }
+          const query = {}
+          if (surfaceSeqs !== undefined) query.surfaceSeqs = surfaceSeqs
           if (Number.isInteger(args?.seq)) query.seq = args.seq
           if (typeof args?.query === 'string' && args.query.trim() !== '') query.query = args.query
           if (Number.isInteger(args?.limit)) query.limit = args.limit
           if (Number.isInteger(args?.offset) && args.offset >= 0) query.offset = args.offset
           if (Number.isInteger(args?.maxChars)) query.maxChars = Math.min(8000, Math.max(100, args.maxChars))
-          const result = searchEvidence(sessionEvents(session), query)
+          const result = searchEvidence(events, query)
           if (!result.ok) throw new Error(result.error)
-          return { total: result.total, text: renderRecallHits(result) }
+          return { total: result.total, text: `${scopePrefix}${renderRecallHits(result)}` }
         },
       }))
     } catch (error) {

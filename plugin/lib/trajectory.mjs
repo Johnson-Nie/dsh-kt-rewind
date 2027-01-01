@@ -6,8 +6,10 @@
 import { MARKER_SOURCE_KIND } from './constants.mjs'
 import { isToolCallBlock, toolResultCallId } from './truncation-plan.mjs'
 
-const FALLBACK_TAIL_SUBSTANTIVE = 8
 const FALLBACK_MAX_TOOL_CALLS = 4
+const SLIM_TOOL_ARGS_CHARS = 140
+const SLIM_TOOL_CONCLUSION_CHARS = 140
+const CONCLUSION_PATTERN = /结论|总结|根因|综上|最终|验收|审查|评审|核查|verdict|conclusion|summary|root cause|findings/iu
 const ERROR_FIX_PATTERN = /(?:error|fail|exception|崩溃|失败|错误|报错|修复|fixed|passed|通过|resolved|succeeded)/iu
 
 /** 唯一 7 段进度摘要标题（交接与压缩共用）。 */
@@ -450,7 +452,40 @@ export function renderEvidenceView(trajectory, options = {}) {
   return blocks.join('\n\n')
 }
 
-function renderDialogueEntry(entry) {
+function oneLineClipped(text, limit) {
+  const flat = String(text ?? '').replace(/\s+/gu, ' ').trim()
+  if (flat === '') return ''
+  const chars = Array.from(flat)
+  return chars.length <= limit ? flat : `${chars.slice(0, Math.max(1, limit - 1)).join('')}…`
+}
+
+/** 工具结果只取一句话结论：优先错误/修复行，否则首行，压成单行并限长。 */
+function briefToolConclusion(text, limit = SLIM_TOOL_CONCLUSION_CHARS) {
+  const lines = String(text ?? '').split(/\r?\n/u).map(line => line.trim()).filter(line => line !== '')
+  if (lines.length === 0) return ''
+  return oneLineClipped(lines.find(line => ERROR_FIX_PATTERN.test(line)) ?? lines[0], limit)
+}
+
+function renderSlimDialogueEntry(entry, options = {}) {
+  const prefix = entry.pointer
+  if (entry.kind === 'user') return `${prefix} 用户：${entry.text}`
+  if (entry.kind === 'assistant') return `${prefix} 助手：${entry.text}`
+  if (entry.kind === 'tool-call') {
+    const name = entry.tool?.name ?? 'tool'
+    const args = oneLineClipped(entry.tool?.argsSummary ?? entry.tool?.args ?? '', SLIM_TOOL_ARGS_CHARS)
+    return `${prefix} [Tool call] ${name}${args === '' ? '' : `(${args})`}`
+  }
+  if (entry.kind === 'tool-result') {
+    const total = Array.from(String(entry.text ?? '')).length
+    const conclusion = briefToolConclusion(entry.text)
+    const recallHint = options.recallHint === false ? '' : '；原文可按 seq 用 kt_recall 回读'
+    return `${prefix} [Tool result]${conclusion === '' ? '' : ` ${conclusion}`}（原文 ${total} 字符已省略${recallHint}）`
+  }
+  return ''
+}
+
+function renderDialogueEntry(entry, options = {}) {
+  if (options.slimTools === true) return renderSlimDialogueEntry(entry, options)
   const prefix = entry.pointer
   if (entry.kind === 'user') return `${prefix} 用户：${entry.text}`
   if (entry.kind === 'assistant') return `${prefix} 助手：${entry.text}`
@@ -465,7 +500,7 @@ function renderDialogueEntry(entry) {
 export function renderDialogueView(trajectory, options = {}) {
   if (!trajectory || !Array.isArray(trajectory.entries) || trajectory.entries.length === 0) return ''
   const parts = trajectory.entries
-    .map(entry => renderDialogueEntry(entry))
+    .map(entry => renderDialogueEntry(entry, options))
     .filter(part => part !== '')
   const maxTotalChars = Number.isFinite(options.maxTotalChars) && options.maxTotalChars > 0 ? options.maxTotalChars : undefined
   if (maxTotalChars === undefined) return parts.join('\n\n')
@@ -495,7 +530,7 @@ export function renderDialogueView(trajectory, options = {}) {
   return `${marker}${selected.join('\n\n')}`
 }
 
-/** 按「有效正文密度优先 + 尾部保留」选出降级节选条目，禁止纯 tool-call 灌满预算。 */
+/** 降级节选：只留用户/助手正文和工具一句话结论，优先完整保留助手结论段，禁止纯 tool-call 灌满预算。 */
 export function renderFallbackExcerpt(trajectory, maxChars = 6000, options = {}) {
   const budget = Math.max(400, Math.floor(Number(maxChars) || 6000))
   const entries = trajectory && Array.isArray(trajectory.entries) ? trajectory.entries : []
@@ -503,55 +538,52 @@ export function renderFallbackExcerpt(trajectory, maxChars = 6000, options = {})
   const recallSuffix = options.recallHint === false ? '，仅作原会话追溯标识' : '，可用 kt_recall 按 seq 回读'
   const markerFor = (count) => (count > 0 ? `（更早的对话已省略：${count} 条消息超出预算未纳入${recallSuffix}）` : '')
   const markerCost = Array.from(markerFor(entries.length)).length + 1
-  const costOf = (entry) => Array.from(renderDialogueEntry(entry)).length + 2
-  const scoreOf = (entry) => {
-    if (entry.kind === 'user') return 5
-    if (entry.kind === 'assistant') return 4
-    if (entry.kind === 'tool-result') return ERROR_FIX_PATTERN.test(entry.text) ? 3.5 : 1.4
-    return 0.2
+  const renderOptions = { slimTools: true, recallHint: options.recallHint !== false }
+  const rendered = new Map()
+  const renderedOf = (entry) => {
+    if (!rendered.has(entry.order)) rendered.set(entry.order, renderDialogueEntry(entry, renderOptions))
+    return rendered.get(entry.order)
   }
-  const substantive = entries.filter(entry => entry.confidence === 'substantive')
+  const costOf = (entry) => Array.from(renderedOf(entry)).length + 2
+  const substantive = entries.filter(entry => entry.confidence === 'substantive' && renderedOf(entry) !== '')
   const selected = new Map()
-  let used = markerCost
+  let used = 0
   const pick = (entry) => {
+    if (selected.has(entry.order)) return true
+    if (renderedOf(entry) === '') return false
     const cost = costOf(entry)
     if (used + cost > budget - markerCost) return false
     selected.set(entry.order, entry)
     used += cost
     return true
   }
-  // 最近至少 3 条有效正文预留预算，再尽量扩展到尾部 8 条，按原始顺序输出。
-  for (const entry of substantive.slice(-Math.min(3, substantive.length))) pick(entry)
-  const tail = substantive.slice(-FALLBACK_TAIL_SUBSTANTIVE)
-  for (const entry of tail) pick(entry)
-  // 高价值错误/修复工具结论优先补齐。
-  const signalResults = entries.filter(entry => entry.kind === 'tool-result' && ERROR_FIX_PATTERN.test(entry.text))
-  for (let index = signalResults.length - 1; index >= 0; index -= 1) pick(signalResults[index])
-  // 其余条目按密度分与靠近尾部的顺序贪心补齐；纯 tool-call 受独立小预算约束。
-  let toolCallUsed = 0
-  let toolCallCount = 0
-  const maxToolCalls = substantive.length === 0 ? 2 : FALLBACK_MAX_TOOL_CALLS
-  const candidates = entries
-    .filter(entry => !selected.has(entry.order))
-    .map(entry => ({ entry, score: scoreOf(entry), distance: entries.length - entry.order }))
-    .sort((a, b) => (b.score - a.score) || (a.distance - b.distance))
-  for (const { entry } of candidates) {
-    if (entry.kind === 'tool-call') {
-      if (toolCallCount >= maxToolCalls) continue
-      const cost = costOf(entry)
-      if (toolCallUsed + cost > Math.floor(budget * 0.2)) continue
-      if (pick(entry)) {
-        toolCallUsed += cost
-        toolCallCount += 1
-      }
-      continue
-    }
-    pick(entry)
+  const newestFirst = (a, b) => b.order - a.order
+  const assistantEntries = substantive.filter(entry => entry.kind === 'assistant' && entry.text.trim() !== '')
+  const userEntries = substantive.filter(entry => entry.kind === 'user' && entry.text.trim() !== '')
+  // 1) 助手结论段最优先，且整条保留。
+  for (const entry of assistantEntries.filter(entry => CONCLUSION_PATTERN.test(entry.text)).sort(newestFirst)) pick(entry)
+  // 2) 最近一条助手正文（通常是本轮收尾）保底。
+  const latestAssistant = [...assistantEntries].sort(newestFirst)[0]
+  if (latestAssistant !== undefined) pick(latestAssistant)
+  // 3) 用户正文按最近优先补齐。
+  for (const entry of [...userEntries].sort(newestFirst)) pick(entry)
+  // 4) 其余助手正文与剩余用户正文按最近优先补齐。
+  for (const entry of [...assistantEntries, ...userEntries].sort(newestFirst)) pick(entry)
+  // 5) 工具结果/调用只以一句话结论小预算补齐，绝不带入原文。
+  const maxToolEntries = substantive.length === 0 ? 2 : FALLBACK_MAX_TOOL_CALLS
+  const toolEntries = entries
+    .filter(entry => (entry.kind === 'tool-result' || entry.kind === 'tool-call') && renderedOf(entry) !== '')
+    .map(entry => ({ entry, priority: entry.kind === 'tool-result' && ERROR_FIX_PATTERN.test(entry.text) ? 2 : 1 }))
+    .sort((a, b) => (b.priority - a.priority) || newestFirst(a.entry, b.entry))
+  let toolPicked = 0
+  for (const { entry } of toolEntries) {
+    if (toolPicked >= maxToolEntries) break
+    if (pick(entry)) toolPicked += 1
   }
   const omitted = entries.length - selected.size
   if (selected.size === 0) return markerFor(omitted)
   const ordered = [...selected.values()].sort((a, b) => a.order - b.order)
-  const lines = ordered.map(entry => renderDialogueEntry(entry))
+  const lines = ordered.map(entry => renderedOf(entry))
   const prefix = ordered[0].order > 0 || omitted > 0 ? `${markerFor(omitted)}\n` : ''
   const text = `${prefix}${lines.join('\n\n')}`
   return text

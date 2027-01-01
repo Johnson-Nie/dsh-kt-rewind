@@ -14,6 +14,7 @@ import {
 } from './compaction.mjs'
 import { SAFE_SUMMARY_MAX_TOKENS } from './compaction-engine.mjs'
 import { MARKER_SOURCE_KIND } from './constants.mjs'
+import { conversationModelOf } from './conversation-model.mjs'
 import { messageOf } from './errors.mjs'
 import { currentSurfaceSeqs } from './handoff.mjs'
 import { stripSummaryPreservedExtras } from './preservation.mjs'
@@ -149,27 +150,6 @@ export function buildEngineCompactionInstruction(guide) {
   ].join('\n')
 }
 
-/**
- * 从完整事件日志里取最近一条助手消息记录的 provider/model。
- * @param {any} agent - agent。
- * @returns {{provider: string, model: string} | undefined} 路由。
- */
-function answeredRouteOf(agent) {
-  try {
-    const events = typeof agent?.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
-    for (let index = events.length - 1; index >= 0; index -= 1) {
-      const event = events[index]
-      if (event?.type !== 'assistant/message') continue
-      const source = event.data?.message?.source
-      const route = completeRouteOf(source?.provider, source?.model)
-      if (route !== undefined) return route
-    }
-  } catch {
-    // 事件快照不可用时继续走后续回退
-  }
-  return undefined
-}
-
 function completeRouteOf(provider, model) {
   return typeof provider === 'string' && provider !== '' && typeof model === 'string' && model !== ''
     ? { provider, model }
@@ -181,12 +161,11 @@ function completeRouteOf(provider, model) {
  * @param {any} ctx - 插件上下文。
  * @param {any} engine - 原生压缩引擎实例。
  * @param {any} agent - agent（可空）。
+ * @param {{session?: any, events?: readonly any[], agent?: any}} [source] - 无 live agent 时用于识别被压缩对话模型的来源。
  * @returns {{provider: string, model: string, maxTokens: number} | undefined} 策略。
  */
-export function resolveEnginePolicy(ctx, engine, agent) {
+export function resolveEnginePolicy(ctx, engine, agent, source = {}) {
   const config = engine?.config ?? {}
-  let header
-  try { header = agent?.session?.requestHeader?.() } catch { header = undefined }
   let defaultSelection
   try {
     const defaults = ctx.get('agentDefaultModel')
@@ -194,9 +173,12 @@ export function resolveEnginePolicy(ctx, engine, agent) {
   } catch {
     defaultSelection = undefined
   }
-  const conversationRoute = answeredRouteOf(agent)
-    ?? completeRouteOf(header?.config?.provider, header?.config?.model)
-    ?? completeRouteOf(agent?.options?.provider, agent?.options?.model)
+  const conversationModel = conversationModelOf({
+    agent: agent ?? source.agent,
+    session: source.session ?? agent?.session,
+    events: source.events,
+  })
+  const conversationRoute = completeRouteOf(conversationModel?.provider, conversationModel?.model)
     ?? completeRouteOf(defaultSelection?.provider, defaultSelection?.model)
   const override = conversationRoute !== undefined && Array.isArray(config.modelPolicies)
     ? config.modelPolicies.find(policy => policy !== null && typeof policy === 'object'
@@ -251,16 +233,30 @@ function findCompactionEngine(ctx) {
 }
 
 /**
- * 手动/引擎共用的摘要路由解析：引擎 policy（含 summarizationProvider/modelPolicies）优先，否则 agentDefaultModel + 4096；上限一律 <= SAFE_SUMMARY_MAX_TOKENS（32768）。
+ * 手动/引擎共用的摘要路由解析：引擎 policy（含 summarizationProvider/modelPolicies）优先，
+ * 否则跟随被压缩对话自己的模型，再退回 agentDefaultModel + 4096；上限一律 <= SAFE_SUMMARY_MAX_TOKENS（32768）。
  * @param {any} ctx - 插件上下文。
+ * @param {{agent?: any, session?: any, events?: readonly any[], sessionId?: string}} [source] - 被压缩对话的来源。
  * @returns {{provider?: string, model?: string, maxTokens?: number, error?: string}} 选择或错误。
  */
-function resolveSummarySelection(ctx) {
+function resolveSummarySelection(ctx, source = {}) {
+  let { agent, session } = source
+  if (agent === undefined && session === undefined && typeof source.sessionId === 'string' && source.sessionId !== '') {
+    try { agent = ctx.get?.('agents')?.get?.(source.sessionId) } catch { agent = undefined }
+    if (agent === undefined) {
+      try { session = ctx.get?.('sessions')?.get?.(source.sessionId) } catch { session = undefined }
+    }
+  }
+  const events = source.events
   let engine
   try { engine = findCompactionEngine(ctx) } catch { engine = undefined }
-  const policy = engine === undefined ? undefined : resolveEnginePolicy(ctx, engine, undefined)
+  const policy = engine === undefined ? undefined : resolveEnginePolicy(ctx, engine, agent, { session, events })
   if (policy !== undefined) {
     return { provider: policy.provider, model: policy.model, maxTokens: Math.min(policy.maxTokens, SAFE_SUMMARY_MAX_TOKENS) }
+  }
+  const conversationModel = conversationModelOf({ agent, session, events })
+  if (conversationModel !== undefined) {
+    return { provider: conversationModel.provider, model: conversationModel.model, maxTokens: DEFAULT_SUMMARY_MAX_TOKENS }
   }
   let defaults
   try { defaults = ctx.get('agentDefaultModel') } catch { defaults = undefined }
@@ -466,11 +462,11 @@ export async function condenseToolOutputOnce({ llm, selection, seq, text, timeou
  * @param {any} ctx
  * @param {{seq: number, text: string, timeoutMs?: number, sessionId?: string, signal?: AbortSignal}} input
  */
-export async function condenseToolOutputForCtx(ctx, { seq, text, timeoutMs = 30_000, sessionId, signal, modelContextWindow } = {}) {
+export async function condenseToolOutputForCtx(ctx, { seq, text, timeoutMs = 30_000, sessionId, signal, modelContextWindow, session, agent } = {}) {
   try {
     const llm = getService(ctx, 'llm')
     if (!isLlmLike(llm)) return { ok: false, error: 'LLM 服务不可用' }
-    const selection = resolveSummarySelection(ctx)
+    const selection = resolveSummarySelection(ctx, { session, agent, sessionId })
     if (selection.error) return { ok: false, error: selection.error }
     const maxInputTokens = Number.isFinite(modelContextWindow) && modelContextWindow > 0 ? Math.max(256, Math.floor(modelContextWindow * 0.5)) : 30_000
     return await condenseToolOutputOnce({ llm, selection, seq, text, timeoutMs: Math.min(timeoutMs, 30_000), sessionId, signal, maxInputTokens })
@@ -635,7 +631,7 @@ async function executeSummaryKernel({
  * @returns {Promise<{ok: true, markdown: string, passes: number, provider: string, model: string, usage: {inputTokens: number, outputTokens: number}} | {ok: false, error: string}>}
  */
 export async function runProgressSummary({
-  ctx, dataDir, sessionId, session, events, plan, focus = '', previousSummary,
+  ctx, dataDir, sessionId, session, agent, events, plan, focus = '', previousSummary,
   timeoutMs = SUMMARY_TIMEOUT_MS, batchTokens = DEFAULT_BATCH_TOKENS, modelContextWindow,
   warn = () => {}, signal,
 }) {
@@ -645,7 +641,7 @@ export async function runProgressSummary({
     if (!guideResult.ok) return { ok: false, error: guideResult.error }
     const llm = getService(ctx, 'llm')
     if (!isLlmLike(llm)) return { ok: false, error: 'LLM 服务不可用' }
-    const selection = resolveSummarySelection(ctx)
+    const selection = resolveSummarySelection(ctx, { agent, session, events, sessionId })
     if (selection.error) return { ok: false, error: selection.error }
     const core = await executeSummaryKernel({
       guide: guideResult.guide, events, plan, focus, previousSummary,

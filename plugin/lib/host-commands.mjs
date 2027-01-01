@@ -332,7 +332,7 @@ export function createHostCommands(deps) {
     try {
       const { runProgressSummary } = await import('./compaction-host.mjs')
       const summary = await runProgressSummary({
-        ctx, dataDir: dataDirOf(), sessionId, session, events, plan,
+        ctx, dataDir: dataDirOf(), sessionId, session, agent, events, plan,
         focus, timeoutMs: 180_000, batchTokens: getLive().compactSummaryBatchTokens,
         modelContextWindow: readContextWindowTokens(ctx, session), warn, signal,
       })
@@ -365,7 +365,7 @@ export function createHostCommands(deps) {
             session, tokenMeter: compactionOverride.getTokenMeter(), warn,
             keepRecent: live.toolPruneKeepRecent, keepTokens: live.toolPruneKeepTokens,
             minPruneTokens: live.toolPruneMinPruneTokens, modelContextWindow: readContextWindowTokens(ctx, session),
-            condenseToolText: async ({ seq, text, signal, timeoutMs }) => (await import('./compaction-host.mjs')).condenseToolOutputForCtx(ctx, { seq, text, sessionId: String(session.id ?? ''), signal, timeoutMs: timeoutMs ?? 30_000, modelContextWindow: readContextWindowTokens(ctx, session) }),
+            condenseToolText: async ({ seq, text, signal, timeoutMs }) => (await import('./compaction-host.mjs')).condenseToolOutputForCtx(ctx, { seq, text, sessionId: String(session.id ?? ''), session, agent, signal, timeoutMs: timeoutMs ?? 30_000, modelContextWindow: readContextWindowTokens(ctx, session) }),
             totalTimeoutMs: 30_000,
             maxCandidates: 8,
           })

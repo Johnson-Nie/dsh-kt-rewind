@@ -8,7 +8,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
+import { SAFE_SUMMARY_MAX_TOKENS } from './compaction-engine.mjs'
 import { HANDOFF_RECORD_TYPE } from './constants.mjs'
+import { conversationModelOf } from './conversation-model.mjs'
 import { messageOf } from './errors.mjs'
 import { createHandoffDraftManager, keyForSurfaceSeqs } from './handoff-draft.mjs'
 import {
@@ -31,11 +33,31 @@ import { callSummaryModelOnce, classifySummaryFailure } from './compaction-host.
 
 const PREBUILD_TIMEOUT_MS = 120_000
 const HANDOFF_FAILURE_RECORD_TYPE = 'plugin:kt-rewind/handoff-summary-failure'
-const HANDOFF_SUMMARY_MAX_WAIT_MS = 55_000
+export const HANDOFF_SUMMARY_MAX_WAIT_MS = 120_000
 const HANDOFF_SUMMARY_MAX_ATTEMPTS = 2
+const HANDOFF_FALLBACK_MAX_CHARS = 12_000
 
 const RETRYABLE_SUMMARY_CATEGORIES = new Set(['skeleton_failed', 'timeout', 'empty_summary', 'tool_call', 'max_tokens', 'model_failed'])
 const HANDOFF_SUMMARY_MIN_RETRY_MS = 10
+
+const HANDOFF_FAILURE_LABELS = {
+  timeout: '模型响应超时',
+  max_tokens: '模型输出达到长度上限',
+  empty_summary: '模型返回空摘要',
+  tool_call: '模型试图调用工具',
+  skeleton_failed: '摘要缺少必需段落',
+  auth_config: '鉴权或配置错误',
+  model_failed: '模型调用失败',
+  aborted: '摘要调用已取消',
+}
+
+/** 把内部失败类别翻译成用户能看懂的一句话原因。 */
+function handoffFailureLabel(result) {
+  if (result?.timeout === true && typeof result?.category !== 'string') return '等待摘要结果超时'
+  if (typeof result?.category === 'string' && HANDOFF_FAILURE_LABELS[result.category] !== undefined) return HANDOFF_FAILURE_LABELS[result.category]
+  const error = typeof result?.error === 'string' ? result.error.trim() : ''
+  return error !== '' ? error : '摘要生成失败'
+}
 
 function isRetryableHandoffError(reason, signal) {
   return RETRYABLE_SUMMARY_CATEGORIES.has(classifySummaryFailure(reason, signal))
@@ -162,26 +184,10 @@ export function createHandoffHost(deps) {
     return undefined
   }
 
-  /** 当前会话的模型/推理等级（live Agent → 日志 model/selection → 默认模型）。 */
-  function currentModelOf({ agent, events }) {
-    try {
-      const selected = agent?.model?.current?.()
-      if (selected && typeof selected.provider === 'string' && typeof selected.model === 'string') {
-        return { provider: selected.provider, model: selected.model, ...(typeof selected.reasoningEffort === 'string' && selected.reasoningEffort !== '' ? { reasoningEffort: selected.reasoningEffort } : {}) }
-      }
-    } catch { /* fallthrough */ }
-    for (let index = (events?.length ?? 0) - 1; index >= 0; index -= 1) {
-      const event = events[index]
-      if (event?.type === 'model/selection' && typeof event.data?.provider === 'string' && typeof event.data?.model === 'string') {
-        return { provider: event.data.provider, model: event.data.model, ...(typeof event.data.reasoningEffort === 'string' && event.data.reasoningEffort !== '' ? { reasoningEffort: event.data.reasoningEffort } : {}) }
-      }
-      if (event?.type === 'assistant/message') {
-        const source = event.data?.message?.source
-        if (typeof source?.provider === 'string' && typeof source?.model === 'string') {
-          return { provider: source.provider, model: source.model }
-        }
-      }
-    }
+  /** 当前会话的模型/推理等级（live Agent → 日志 model/selection / 最近助手来源 → header → 默认模型）。 */
+  function currentModelOf({ agent, events, session }) {
+    const conversation = conversationModelOf({ agent, events, session })
+    if (conversation !== undefined) return conversation
     try {
       const fallback = ctx.get?.('agentDefaultModel')?.currentSelection?.()
       if (fallback && typeof fallback.provider === 'string' && typeof fallback.model === 'string') {
@@ -325,18 +331,12 @@ export function createHandoffHost(deps) {
     return { header, events, title, sessionId: id }
   }
 
-  /** 保守路由：交接仍解析 agentDefaultModel.currentSelection()，不改模型路由与成本。 */
-  function resolveHandoffSelection(maxTokens = 3072) {
+  /** 交接摘要跟随来源对话自己的模型；来源无模型记录时才退回全局默认模型。 */
+  function resolveHandoffSelection(source, sessionId, maxTokens = SAFE_SUMMARY_MAX_TOKENS) {
     const llm = ctx.get('llm')
-    const defaults = ctx.get('agentDefaultModel')
     if (llm === undefined || typeof llm.prepareCall !== 'function') throw new Error('LLM 服务不可用')
-    if (defaults === undefined || typeof defaults.currentSelection !== 'function') throw new Error('默认模型未配置（provider/model 为空）')
-    const selection = defaults.currentSelection()
-    if (selection === null || typeof selection !== 'object'
-      || typeof selection.provider !== 'string' || selection.provider === ''
-      || typeof selection.model !== 'string' || selection.model === '') {
-      throw new Error('默认模型未配置（provider/model 为空）')
-    }
+    const selection = currentModelOf({ agent: liveAgentOf(String(sessionId ?? '')), events: source?.events })
+    if (selection === undefined) throw new Error('模型未配置（来源对话与默认模型都没有 provider/model）')
     return { llm, selection: { ...selection, maxTokens } }
   }
 
@@ -353,6 +353,7 @@ export function createHandoffHost(deps) {
       const transcript = renderDialogueView(trajectory, {
         maxTotalChars: HANDOFF_MAX_INPUT_CHARS,
         recallHint: false,
+        slimTools: true,
       })
       if (transcript.trim() === '') return { ok: false, error: '来源会话没有可交接的对话内容' }
       const material = buildHandoffSourceMaterial(events, { surfaceSeqs })
@@ -370,6 +371,7 @@ export function createHandoffHost(deps) {
         precompactSummary,
       })
       const deadline = started + summaryMaxWaitMs
+      let attemptedModel = 'unknown'
       while (attempts < HANDOFF_SUMMARY_MAX_ATTEMPTS) {
         // 剩余预算只够几毫秒时不再开新尝试：定时器/时钟毫秒抖动会让“已耗尽”的预算看起来还剩 0–1ms，
         // 导致超时用例在全量并发下偶发发出第 2 次调用。保留 ≥10ms 才重试（M-1 的 120ms 瞬态重试仍有 ~30ms 预算）。
@@ -377,7 +379,8 @@ export function createHandoffHost(deps) {
         if (remaining < HANDOFF_SUMMARY_MIN_RETRY_MS) break
         attempts += 1
         try {
-          const { llm, selection } = resolveHandoffSelection(3072)
+          const { llm, selection } = resolveHandoffSelection(source, sessionId)
+          attemptedModel = `${selection.provider}/${selection.model}`
           const result = await callSummaryModelOnce({
             llm,
             selection,
@@ -404,25 +407,24 @@ export function createHandoffHost(deps) {
         }
         if (!isRetryableHandoffError(lastError, signal)) break
       }
-      let model = 'unknown'
-      try {
-        const selection = ctx.get?.('agentDefaultModel')?.currentSelection?.()
-        if (typeof selection?.provider === 'string' && typeof selection?.model === 'string') {
-          model = `${selection.provider}/${selection.model}`
-        }
-      } catch { /* 模型信息缺失不影响降级交付 */ }
       recordHandoffSummaryFailure({
         sourceId: sessionId,
         reason: lastCategory,
         attempts,
         elapsedMs: Date.now() - started,
         signal,
-        model,
+        model: attemptedModel,
       })
       try { warn(`kt-rewind: 交接摘要失败 category=${lastCategory} attempts=${attempts}`) } catch { /* 日志失败不影响降级 */ }
-      return { ok: false, error: lastError || '交接摘要不可用' }
+      return {
+        ok: false,
+        error: lastError || '交接摘要不可用',
+        category: lastCategory,
+        attempts,
+        elapsedMs: Date.now() - started,
+      }
     } catch (error) {
-      return { ok: false, error: messageOf(error) }
+      return { ok: false, error: messageOf(error), category: 'model_failed' }
     }
   }
 
@@ -903,15 +905,16 @@ export function createHandoffHost(deps) {
       const baseResult = await draftManager.ensureAndWait({
         sessionId,
         key: draftKey,
-        generate: (signal) => buildBase({ source, sessionId, signal, timeoutMs: 50_000 }),
-        waitMs: 55_000,
+        generate: (signal) => buildBase({ source, sessionId, signal, timeoutMs: summaryMaxWaitMs }),
+        waitMs: summaryMaxWaitMs + 1_000,
       })
       if (baseResult.ok) {
         handoffText = redactSecrets(baseResult.markdown.trim())
       } else {
-        const reason = baseResult.timeout ? '预写摘要超时' : (baseResult.error || '摘要生成失败')
-        warning = `自动摘要失败，已降级为最近对话节选（${reason}）`
-        handoffText = buildFallbackHandoff({ title: sourceTitle, trajectory, focus, maxChars: 6_000, preservationAppendix }).trim()
+        const reason = handoffFailureLabel(baseResult)
+        const detail = typeof baseResult.error === 'string' ? baseResult.error.trim() : ''
+        warning = `自动摘要失败，已降级为最近对话节选（${reason}${detail !== '' && detail !== reason ? `：${detail}` : ''}）`
+        handoffText = buildFallbackHandoff({ title: sourceTitle, trajectory, focus, maxChars: HANDOFF_FALLBACK_MAX_CHARS, preservationAppendix, failureReason: reason }).trim()
       }
       // 引擎兜底：模型漏写的确定性保留项（规则/用户点名项）与硬规则块补在最前面，成功/降级路径同样生效。
       const missingPreservation = buildPreservationAppendix(preservation, { existingText: handoffText })

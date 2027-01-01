@@ -166,6 +166,13 @@ describe('prompt / fallback / first message / title', () => {
     assert.equal((fallback.match(/（调用工具/gu) ?? []).length, 0)
   })
 
+  it('#28：降级交接首条文档写明失败原因（超时/长度上限等），不再只说自动摘要不可用', () => {
+    const events = [user('用户原问题', 1), assistant('助手结论', 2)]
+    const fallback = buildFallbackHandoff({ title: 'T', trajectory: projectTrajectory(events), failureReason: '模型响应超时' })
+    assert.match(fallback, /^# 交接（自动摘要不可用：模型响应超时，以下为最近对话节选）/u)
+    assert.match(fallback, /用户原问题/u)
+  })
+
   it('首条消息：交接 + 下一步任务；仅 task 也可；保留全文不按字节截断；脱敏', () => {
     const full = composeHandoffFirstMessage({ handoff: '## 目标\n完成功能', task: '继续跑测试', maxBytes: 4096 })
     assert.equal(full.truncated, false)

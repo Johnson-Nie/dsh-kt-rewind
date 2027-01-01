@@ -83,7 +83,7 @@ export function buildHandoffSummaryPrompt(input) {
     '',
     SUMMARY_SPEC_TEXT,
     '',
-    'RULES: Only facts, decisions, and open items from the transcript; preserve deterministically preserved items verbatim; cite useful 〔seq:N〕 source markers where helpful (note: kt_recall only indexes the current session, not the old handoff source); compress tool activity into purpose + decisive result; never include secrets, thinking traces, or raw tool output.',
+    'RULES: Only facts, decisions, and open items from the transcript; preserve deterministically preserved items verbatim; cite useful 〔seq:N〕 source markers where helpful (in a handoff the successor can pass the old source id as kt_recall session_id to read the original conversation); compress tool activity into purpose + decisive result; never include secrets, thinking traces, or raw tool output.',
   ].join('\n')
   const focus = typeof input?.focus === 'string' ? input.focus.trim() : ''
   const title = typeof input?.title === 'string' ? input.title.trim() : ''
@@ -157,7 +157,7 @@ export function buildHandoffBasePrompt({ title, transcript, priorSummaries, firs
     '',
     SUMMARY_SPEC_TEXT,
     '',
-    'RULES: Only facts, decisions, and open items from the material; keep every decision-relevant fact, constraint, error/fix and open item complete (prefer concise wording over dropping facts; no fixed character cap); if material carries an omission/not-included notice, state that item as not read/included honestly; never write or copy agent persona/persona rules; Next Steps lists objective pending work only (the next user task is appended separately by the outer layer); merge still-valid information from prior summaries instead of copying verbatim; cite useful 〔seq:N〕 source markers where helpful (note: kt_recall only indexes the current session, not the old handoff source); never include secrets, thinking traces, or raw tool output.',
+    'RULES: Only facts, decisions, and open items from the material; keep every decision-relevant fact, constraint, error/fix and open item complete (prefer concise wording over dropping facts; no fixed character cap); if material carries an omission/not-included notice, state that item as not read/included honestly; never write or copy agent persona/persona rules; Next Steps lists objective pending work only (the next user task is appended separately by the outer layer); merge still-valid information from prior summaries instead of copying verbatim; cite useful 〔seq:N〕 source markers where helpful (in a handoff the successor can pass the old source id as kt_recall session_id to read the original conversation); never include secrets, thinking traces, or raw tool output.',
   ].join('\n')
   const cleanTitle = typeof title === 'string' && title.trim() !== '' ? cleanPromptText(title.trim()) : '（无）'
   const parts = [`原标题：${cleanTitle}`]
@@ -235,14 +235,18 @@ export function buildFallbackHandoff(input) {
   const title = typeof input?.title === 'string' && input.title.trim() !== '' ? input.title.trim() : '（无）'
   const focus = typeof input?.focus === 'string' ? input.focus.trim() : ''
   const preserved = typeof input?.preservationAppendix === 'string' ? input.preservationAppendix.trim() : ''
+  const failureReason = typeof input?.failureReason === 'string' ? cleanPromptText(input.failureReason.trim()) : ''
+  const header = failureReason === ''
+    ? '# 交接（自动摘要不可用，以下为最近对话节选）'
+    : `# 交接（自动摘要不可用：${failureReason}，以下为最近对话节选）`
   const lines = [
-    '# 交接（自动摘要不可用，以下为最近对话节选）',
+    header,
     '',
     `原标题：${cleanPromptText(title)}`,
   ]
   if (focus !== '') lines.push(`下一段对话的重点：${cleanPromptText(focus)}`)
   if (preserved !== '') lines.push('', cleanPromptText(preserved))
-  const excerpt = renderFallbackExcerpt(input.trajectory, maxChars, { recallHint: false })
+  const excerpt = renderFallbackExcerpt(input.trajectory, maxChars)
   lines.push('', '## 最近对话节选', '', excerpt)
   return lines.join('\n')
 }

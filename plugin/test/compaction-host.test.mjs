@@ -9,6 +9,7 @@ import { executeCommand, mountPlugin, runTurn } from './helpers/ctx-harness.mjs'
 import {
   COMPACTION_PRESERVE_FILENAME,
   buildEngineCompactionInstruction,
+  condenseToolOutputForCtx,
   runProgressSummary,
   summarizeEngineWithGuide,
 } from '../lib/compaction-host.mjs'
@@ -55,7 +56,7 @@ async function makeApp(t, options = {}) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-compact-host-'))
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
   const llm = makeLlm(options)
-  const agentDefaultModel = { currentSelection: () => ({ provider: 'test-provider', model: 'test-model' }) }
+  const agentDefaultModel = { currentSelection: () => (options.defaultModel ?? { provider: 'test-provider', model: 'test-model' }) }
   const tools = { registrations: [], register(tool) { this.registrations.push(tool); return () => {} } }
   const app = await mountPlugin({
     config: {
@@ -342,6 +343,73 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
     const promptText = streamOptions.messages.at(-1).content[0].text
     assert.ok(promptText.includes('<parent-context>'), '手动压缩调用链必须传 session 以注入父上下文')
     assert.ok(promptText.includes('[parent seq:501]'))
+  })
+
+  it('/kt-rewind compact 摘要跟随被压缩会话的模型，而不是全局默认模型', async (t) => {
+    const { app, llm } = await makeApp(t, { defaultModel: { provider: 'global-p', model: 'global-m' } })
+    runFourTurns(app)
+    const result = await executeCommand(app.root, app.agent, '/kt-rewind compact')
+    assert.equal(result.kind, 'success', result.text)
+    const streamOptions = llm.calls.filter(call => call.kind === 'stream')[0].options
+    assert.equal(streamOptions.provider, 'test-provider')
+    assert.equal(streamOptions.model, 'test-model')
+  })
+
+  it('摘要路由跟随被压缩对话的模型（含推理等级），不落到全局默认模型', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-kernel-route-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const convAssistant = seq => ({
+      type: 'assistant/message', seq,
+      data: { message: { role: 'assistant', content: [{ type: 'text', text: '已处理' }], source: { kind: 'model', provider: 'p-conv', model: 'm-conv', reasoningEffort: 'high' } } },
+    })
+    for (const engineConfig of [undefined, { maxTokens: 65536 }]) {
+      const llm = makeKernelLlm(async () => ({ text: SEVEN_MD }))
+      const ctx = makeKernelCtx(llm, { engineConfig })
+      const events = [kUser(2, '需求'), convAssistant(3)]
+      const res = await runProgressSummary({
+        ctx, dataDir, sessionId: 'sess-route-1', events, plan: { shadowedSeqs: [2, 3] },
+      })
+      assert.equal(res.ok, true, res.error)
+      assert.equal(res.provider, 'p-conv')
+      assert.equal(res.model, 'm-conv')
+      const opt = llm.streamCalls[0]
+      assert.equal(opt.provider, 'p-conv')
+      assert.equal(opt.model, 'm-conv')
+    }
+  })
+
+  it('会话内切换模型后，摘要取最近一条 model/selection 而非更早的助手来源', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-kernel-switch-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const llm = makeKernelLlm(async () => ({ text: SEVEN_MD }))
+    const ctx = makeKernelCtx(llm)
+    const events = [
+      kUser(2, '需求'),
+      { type: 'model/selection', seq: 3, data: { provider: 'p-old', model: 'm-old' } },
+      { type: 'assistant/message', seq: 4, data: { message: { role: 'assistant', content: [{ type: 'text', text: '旧模型回复' }], source: { kind: 'model', provider: 'p-old', model: 'm-old' } } } },
+      { type: 'model/selection', seq: 5, data: { provider: 'p-new', model: 'm-new' } },
+    ]
+    const res = await runProgressSummary({
+      ctx, dataDir, sessionId: 'sess-switch', events, plan: { shadowedSeqs: [2, 4] },
+    })
+    assert.equal(res.ok, true, res.error)
+    assert.equal(res.provider, 'p-new')
+    assert.equal(res.model, 'm-new')
+    assert.equal(llm.streamCalls[0].provider, 'p-new')
+    assert.equal(llm.streamCalls[0].model, 'm-new')
+  })
+
+  it('工具输出压缩跟随会话的模型，不落到全局默认模型', async () => {
+    const llm = makeKernelLlm(async () => ({ text: '结论：保留关键路径' }))
+    const ctx = makeKernelCtx(llm)
+    const session = {
+      id: 'sess-condense',
+      snapshotEvents: () => [{ type: 'model/selection', seq: 1, data: { provider: 'p-cond', model: 'm-cond' } }],
+    }
+    const res = await condenseToolOutputForCtx(ctx, { seq: 9, text: '工具输出'.repeat(100), sessionId: 'sess-condense', session, timeoutMs: 5000 })
+    assert.equal(res.ok, true, res.error)
+    assert.equal(llm.streamCalls[0].provider, 'p-cond')
+    assert.equal(llm.streamCalls[0].model, 'm-cond')
   })
 
   it('F5: 空增量短路时旧 6 段摘要不得绕过 7 段骨架校验', async (t) => {
@@ -791,5 +859,38 @@ describe('summarizeEngineWithGuide（兼容包装：内部走共享内核）', (
     assert.ok(instruction.includes('OUTPUT REQUIREMENTS:'))
     assert.ok(instruction.includes('Do not call any tool'))
     assert.equal(instruction.includes('Deterministically preserved items:\n- foo'), false)
+  })
+})
+
+describe('kt_recall 跨会话回查原交接会话', () => {
+  it('带 session_id 可检索原会话原始证据与按 seq 回读；当前会话仍照常查', async (t) => {
+    const { app, tools } = await makeApp(t)
+    const other = await app.makeSession()
+    const original = runTurn(other.session, {
+      turn: 1, includeSystem: true,
+      userText: '原会话问题：最终到底选哪个方案？',
+      assistantText: '原会话结论：最终选方案 B，不选方案 A。ORIGINAL_VERDICT_B',
+      toolTexts: ['原会话工具证据：ORIGINAL_TOOL_EVIDENCE'],
+    })
+    runTurn(app.session, {
+      turn: 1, includeSystem: true,
+      userText: '这是交接后的新会话问题',
+      assistantText: '新会话回答',
+    })
+    const recallTool = tools.registrations.find(item => item.name === 'kt_recall')
+    assert.ok(recallTool !== undefined)
+    assert.ok(recallTool.parameters?.properties?.session_id, 'kt_recall 应暴露 session_id 参数')
+    const byQuery = await recallTool.execute({ query: '方案 B', session_id: other.session.id }, { agent: app.agent })
+    assert.ok(byQuery.total >= 1)
+    assert.match(byQuery.text, /ORIGINAL_VERDICT_B/u)
+    assert.match(byQuery.text, new RegExp(`原会话 ${other.session.id}`, 'u'))
+    const bySeq = await recallTool.execute({ seq: original.userEvent.seq, session_id: other.session.id }, { agent: app.agent })
+    assert.match(bySeq.text, /最终到底选哪个方案/u)
+    const toolEvidence = await recallTool.execute({ query: 'ORIGINAL_TOOL_EVIDENCE', session_id: other.session.id }, { agent: app.agent })
+    assert.ok(toolEvidence.total >= 1)
+    assert.match(toolEvidence.text, /ORIGINAL_TOOL_EVIDENCE/u)
+    const current = await recallTool.execute({ query: '新会话回答' }, { agent: app.agent })
+    assert.ok(current.total >= 1)
+    assert.equal(current.text.includes('ORIGINAL_VERDICT_B'), false, '默认仍只查当前会话')
   })
 })
