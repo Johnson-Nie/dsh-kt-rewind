@@ -177,6 +177,11 @@
         return !snapshot || typeof snapshot !== 'object' || snapshot.version !== 1 || !Array.isArray(snapshot.members) || !snapshot.board || typeof snapshot.board !== 'object' || !Array.isArray(snapshot.board.tasks) || !Array.isArray(snapshot.ledger)
       }
 
+      /** 投影/主动查询返回的快照是否可安全渲染（version 1 + 三栏数组齐全）。 */
+      function squadSnapshotUsable(snapshot) {
+        return !squadIsEmptySnapshot(snapshot)
+      }
+
       /**
        * 从 client sessions 列表状态中选出带 squad 投影的会话。
        * 优先当前会话（preferredSessionId 命中且有 squad），否则取最近更新的一份快照。

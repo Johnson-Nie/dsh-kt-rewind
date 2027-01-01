@@ -6,6 +6,7 @@
     PACKAGE: PACKAGE,
     PROJECTION_KEY: PROJECTION_KEY,
     pickSquadSession: pickSquadSession,
+    squadSnapshotUsable: squadSnapshotUsable,
     buildSquadBoardViewModel: buildSquadBoardViewModel,
     formatSquadRelativeTime: formatSquadRelativeTime,
     squadMonitorBadgeOf: squadMonitorBadgeOf,
