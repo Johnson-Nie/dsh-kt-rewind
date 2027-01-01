@@ -31,6 +31,7 @@ import {
   squadStateDir,
 } from './squad-state.mjs'
 import { pruneSquadWorktrees } from './squad-worktree.mjs'
+import { currentPresetOfSession } from './session-preset.mjs'
 
 const LEAF_TOOLS = new Set(['subagent', 'subagent_fork'])
 const PERSONA_PREFIX_SECTION = 'deployment:persona-prefix'
@@ -115,17 +116,17 @@ function makeHeaderLookup(ctx) {
     try {
       const agents = ctx.get('agents')
       const direct = agents?.get?.(sessionId)
-      if (direct?.session?.header) return direct.session.header
+      if (direct?.session?.header) return direct.session
       if (typeof agents?.list === 'function') {
         for (const a of agents.list()) {
-          if (a?.session?.header?.id === sessionId) return a.session.header
+          if (a?.session?.header?.id === sessionId) return a.session
         }
       }
     } catch { /* try sessions fallback */ }
     try {
       const sessions = ctx.get('sessions')
       const s = sessions?.get?.(sessionId)
-      if (s?.header) return s.header
+      if (s?.header) return s
     } catch { /* ignore */ }
     return undefined
   }
@@ -134,7 +135,7 @@ function makeHeaderLookup(ctx) {
 /**
  * 判断一个调用者是否属于「小队家族子代理」（不可再派 subagent 的叶子节点）：
  * - 非根代理本身继承了 squad；或
- * - 沿 parentSession 向上追溯，祖先 session 的 header.agentPreset === 'squad'。
+ * - 沿 parentSession 向上追溯，祖先 session 当前预设（选择事件优先，#26）=== 'squad'。
  * 注意：普通 engineer 根会话派出的子代理（父 session 预设为 engineer）不属于小队家族，不拦截。
  */
 export function isSquadDescendant(ctx, agent, lookupHeader = makeHeaderLookup(ctx)) {
@@ -148,9 +149,11 @@ export function isSquadDescendant(ctx, agent, lookupHeader = makeHeaderLookup(ct
   const seen = new Set()
   for (let hop = 0; pid && !seen.has(pid) && hop < 16; hop++) {
     seen.add(pid)
-    const ph = lookupHeader(pid)
-    if (!ph) break
-    if (ph.agentPreset === SQUAD_PRESET_ID) return true
+    const ancestor = lookupHeader(pid)
+    if (!ancestor) break
+    // lookupHeader 现返回 session；兼容注入的旧式 header-only 返回。
+    const ph = ancestor.header ?? ancestor
+    if (currentPresetOfSession(ancestor.header ? ancestor : { header: ancestor }) === SQUAD_PRESET_ID) return true
     pid = ph.parentSession
   }
   return false
@@ -259,9 +262,9 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
     while (pid && !seen.has(pid) && seen.size < 32) {
       seen.add(pid)
       id = pid
-      const ph = lookupHeader(pid)
-      if (!ph) break
-      pid = ph.parentSession
+      const ancestor = lookupHeader(pid)
+      if (!ancestor) break
+      pid = (ancestor.header ?? ancestor).parentSession
     }
     return id
   }

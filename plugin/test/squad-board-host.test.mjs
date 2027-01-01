@@ -460,6 +460,40 @@ describe('squad-board getLiveSnapshot 主动查询（根/子会话/最近回退/
     brokenHost.dispose()
   })
 
+  it('#26 回归：standard 创建后切 squad（header 不变、只记选择事件）能判定为小队根；切回 standard 返回 null', async () => {
+    const events = [
+      { seq: 1, time: NOW - 9000, type: 'turn/start', data: {} },
+      { seq: 5, time: NOW - 8000, type: 'agent-preset/selected', data: { agentPreset: 'squad' } },
+      { seq: 6, time: NOW - 1000, type: 'team/task', data: { task: { id: 'task-1', revision: 1, subject: '建文件', description: '', status: 'in_progress', ownerId: 'child-a', ownerName: '小北', blockedBy: [], writeScopes: [] } } },
+    ]
+    const root = fakeSession({ id: 'root-ui', header: { agentPreset: 'standard', createdAt: NOW - 10_000 }, events, running: true, title: 'UI 切预设的小队' })
+    const child = fakeSession({ id: 'child-a', header: { parentSession: 'root-ui', agentPreset: 'engineer' }, events: [{ seq: 1, time: NOW - 500, type: 'turn/start', data: {} }], running: true })
+    const all = new Map([
+      ['root-ui', { id: 'root-ui', session: root, running: true }],
+      ['child-a', { id: 'child-a', session: child, running: true }],
+    ])
+    const ctx = {
+      get(name) {
+        if (name === 'agents') return { list: () => [...all.values()], get: id => all.get(id) }
+        if (name === 'sessions') return { get: id => all.get(id)?.session, list: () => [...all.values()].map(item => item.session) }
+        return undefined
+      },
+      on() { return () => {} },
+    }
+    const host = createSquadBoardHost({ ctx, pollMs: 0, now: () => NOW, warn: () => {}, appendRecord: (session, type, data) => ({ type, data }) })
+    try {
+      const snapshot = host.getLiveSnapshot('root-ui')
+      assert.equal(snapshot?.rootSessionId, 'root-ui')
+      assert.deepEqual(snapshot.board.tasks.map(t => t.id), ["task-1"])
+      assert.equal(host.getLiveSnapshot('child-a')?.rootSessionId, 'root-ui')
+      // 切回 standard：最后一条选择事件为准，不再是小队根。
+      events.push({ seq: 7, time: NOW, type: 'agent-preset/selected', data: { agentPreset: 'standard' } })
+      assert.equal(host.getLiveSnapshot('root-ui'), null)
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('session/event 以 {global:true} 订阅；单参 event.session 与两参 (session,event) 都能把子会话活动映射回 squad 根并刷新', async () => {
     const dataDir = await fs.mkdtemp(path.join(process.env.TMPDIR || '/tmp', 'kt-rewind-squad-global-'))
     try {

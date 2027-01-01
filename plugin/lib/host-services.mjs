@@ -11,6 +11,7 @@ import { createToolStatusController } from './tool-status.mjs'
 import { installDirectorRecovery } from './director-recovery.mjs'
 import { installSquadWorktrees } from './squad-worktree.mjs'
 import { messageOf } from './errors.mjs'
+import { currentPresetOfSession } from './session-preset.mjs'
 
 export function createHostServices(deps) {
   const { ctx, dataDirOf, getLive, getPrecompact, logger, warn } = deps
@@ -150,7 +151,7 @@ export function createHostServices(deps) {
       const rootAgent = findLiveAgent(rootSessionId)
       const rootHeader = rootAgent?.session?.header
       if (!rootAgent || !rootHeader) return { ok: false, error: '找不到小队队长会话' }
-      if (rootHeader.agentPreset !== 'squad' || rootHeader.parentSession) {
+      if (currentPresetOfSession(rootAgent.session) !== 'squad' || rootHeader.parentSession) {
         return { ok: false, error: '只有小队根会话可以向成员发送直连消息' }
       }
       if (targetAgentId === '') return { ok: false, error: '缺少成员目标' }
