@@ -7,7 +7,7 @@
 - 发布 workflow 在推送 `v*` tag 时读取本文件对应版本节生成 GitHub Release；缺少版本节时回退为该 tag 的提交列表并在 CI 告警，不阻断发布。
 - 本文件仅在仓库保留，不随 npm 包发布；npm 页面通过 [README](README.md) 的外链查看。
 
-## Unreleased
+## 0.5.0 — 2027-01-01
 
 ### 新增
 

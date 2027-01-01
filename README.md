@@ -44,7 +44,7 @@ Bug 与功能建议请提 [GitHub Issue](https://github.com/Johnson-Nie/dsh-kt-r
 
 | 路径 | 内容 |
 |---|---|
-| `plugin/` | 插件本体（宿主 `index.mjs` + `lib/`，客户端 `client/index.js`，测试 `test/`、`client/*.test.mjs`） |
+| `plugin/` | 插件本体（宿主 `index.mjs` + `lib/` 按域拆分的模块群，客户端源码分片 `client/src/` 构建为 `client/index.js`，测试 `test/`、`client/*.test.mjs`） |
 | `vacuum/` | Go CLI `kt-rewind-vacuum`（`inspect` / `vacuum` / `tidy-scan` / `tidy-purge-trash`） |
 | `scripts/` | 隔离测试 profile（`create-test-profile.sh` / `install-plugin.sh` / `launch-test-profile.sh`）与 Go 构建安装（`build-vacuum.sh`） |
 | `docs/` | 规格、契约、ADR、测试记录/矩阵 |
