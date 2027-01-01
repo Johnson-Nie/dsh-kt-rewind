@@ -86,13 +86,13 @@ function makeFakeTeamWorld(dataDir) {
       if (name === 'sessions') return { list: () => [root, childA, childB, childC, childD], get: id => all.get(id)?.session }
       return undefined
     },
-    on(name, callback) {
-      handlers.set(name, callback)
-      return () => { if (handlers.get(name) === callback) handlers.delete(name) }
+    on(name, callback, options) {
+      handlers.set(name, { callback, options })
+      return () => { if (handlers.get(name)?.callback === callback) handlers.delete(name) }
     },
-    emit(name, ...args) { handlers.get(name)?.(...args) },
+    emit(name, ...args) { handlers.get(name)?.callback(...args) },
   }
-  return { ctx, root, childA, childB, childC, childD, agentA, agentB, dataDir }
+  return { ctx, root, childA, childB, childC, childD, agentA, agentB, dataDir, handlers }
 }
 
 describe('squad-board 宿主采集器（服务优先 + 事件回退）', () => {
@@ -271,6 +271,237 @@ describe('squad-board 真实 Session / 投影集成', () => {
     } finally {
       host?.dispose()
       await app.dispose()
+    }
+  })
+
+  it('真实会话已追加 team/task + subagent/catalog 事件与台账：squadBoardGet 返回完整 JSON 并补写 projection，完成后同步更新', async () => {
+    const app = await mountPlugin()
+    try {
+      const root = await createLiveSession(app.root, 'squad-root-q', { cwd: '/work/proj', agentPreset: 'squad' })
+      await createLiveSession(app.root, 'squad-child-q', { cwd: '/work/proj', parentSession: 'squad-root-q', agentPreset: 'verifier' })
+      root.append('team/task', { task: { id: 'task-q1', revision: 1, subject: '实机任务进行中', description: '验证主动查询', status: 'in_progress', ownerId: 'squad-child-q', ownerName: '验证员', blockedBy: [], writeScopes: ['client/src'] } })
+      root.append('subagent/catalog', { version: 1, childId: 'squad-child-q', childCreatedAt: NOW - 1000, mode: 'subagent', label: '验证', name: '验证员' })
+      await writeLedger(app.dataDir, 'squad-root-q', [
+        ledgerEntry('q-1', 0, { command: 'npm run test:unit', actor: '验证员', ts: new Date(NOW - 5000).toISOString() }),
+        ledgerEntry('q-2', 1, { command: 'npm run lint', actor: '验证员', ts: new Date(NOW - 1000).toISOString() }),
+      ])
+      const remote = app.root.get('ktRewind')
+
+      const raw = await remote.tidyCall(JSON.stringify({ op: 'squadBoardGet', sessionId: 'squad-root-q' }))
+      assert.equal(raw.ok, true)
+      const data = JSON.parse(raw.json)
+      assert.ok(data.snapshot, '显式根会话应返回完整快照')
+      const snapshot = data.snapshot
+      assert.equal(snapshot.rootSessionId, 'squad-root-q')
+      assert.deepEqual(snapshot.board.tasks.map(t => [t.id, t.status, t.ownerId, t.subject]), [
+        ['task-q1', 'in_progress', 'squad-child-q', '实机任务进行中'],
+      ])
+      assert.deepEqual(snapshot.members.map(m => [m.id, m.role, m.preset, m.name]), [
+        ['squad-root-q', 'lead', 'squad', '队长'],
+        ['squad-child-q', 'member', 'verifier', '验证员'],
+      ])
+      assert.deepEqual(snapshot.ledger.map(e => [e.id, e.passed, e.actor]), [
+        ['q-2', false, '验证员'],
+        ['q-1', true, '验证员'],
+      ])
+
+      // 主动查询刷新时把 squad 快照写回会话日志/projection，面板无需等列表推送。
+      const projected = app.root.sessionProjections.snapshot(root).values['kt-rewind']?.squad
+      assert.equal(projected.rootSessionId, 'squad-root-q')
+      assert.equal(projected.board.tasks[0].status, 'in_progress')
+      assert.equal(root.snapshotEvents().filter(event => event.type === SQUAD_RECORD_TYPE).length >= 1, true)
+
+      // 传入小队子会话 id → 沿 parentSession 上溯到根。
+      const childRaw = await remote.tidyCall(JSON.stringify({ op: 'squadBoardGet', sessionId: 'squad-child-q' }))
+      assert.equal(childRaw.ok, true)
+      assert.equal(JSON.parse(childRaw.json).snapshot.rootSessionId, 'squad-root-q')
+      // 未传 sessionId / 传非小队会话 id → 回退到最近活动的 squad 根。
+      const fallbackRaw = await remote.tidyCall(JSON.stringify({ op: 'squadBoardGet' }))
+      assert.equal(JSON.parse(fallbackRaw.json).snapshot.rootSessionId, 'squad-root-q')
+      const nonSquadRaw = await remote.tidyCall(JSON.stringify({ op: 'squadBoardGet', sessionId: String(app.session.id) }))
+      assert.equal(JSON.parse(nonSquadRaw.json).snapshot.rootSessionId, 'squad-root-q')
+
+      // 任务完成 → 再次查询立即看到 completed；认领成员状态随之变为 done。
+      root.append('team/task', { task: { id: 'task-q1', revision: 2, subject: '实机任务进行中', description: '验证主动查询', status: 'completed', ownerId: 'squad-child-q', ownerName: '验证员', blockedBy: [], writeScopes: ['client/src'] } })
+      const completedRaw = await remote.tidyCall(JSON.stringify({ op: 'squadBoardGet', sessionId: 'squad-root-q' }))
+      const completed = JSON.parse(completedRaw.json).snapshot
+      assert.equal(completed.board.tasks[0].status, 'completed')
+      assert.equal(completed.board.completed, 1)
+      assert.equal(completed.board.inProgress, 0)
+      assert.equal(completed.members.find(m => m.id === 'squad-child-q').status, 'done')
+      assert.equal(app.root.sessionProjections.snapshot(root).values['kt-rewind'].squad.board.tasks[0].status, 'completed')
+
+      // 台账写入新验证记录（无会话事件）→ 查询触发 refresh 拾取并追加。
+      await fs.appendFile(squadLedgerPath(app.dataDir, 'squad-root-q'), JSON.stringify(ledgerEntry('q-3', 0, { command: 'npm run verify', actor: '验证员', ts: new Date(NOW).toISOString() })) + '\n')
+      const latestRaw = await remote.tidyCall(JSON.stringify({ op: 'squadBoardGet', sessionId: 'squad-root-q' }))
+      const latest = JSON.parse(latestRaw.json).snapshot
+      assert.deepEqual(latest.ledger.map(e => [e.id, e.passed]), [['q-3', true], ['q-2', false], ['q-1', true]])
+    } finally {
+      await app.dispose()
+    }
+  })
+
+  it('无小队运行：squadBoardGet 返回 {ok:true,json:"{\\"snapshot\\":null}"} 且不写记录', async () => {
+    const app = await mountPlugin()
+    try {
+      const remote = app.root.get('ktRewind')
+      const withId = await remote.tidyCall(JSON.stringify({ op: 'squadBoardGet', sessionId: String(app.session.id) }))
+      assert.deepEqual(withId, { ok: true, json: '{"snapshot":null}' })
+      const withoutId = await remote.tidyCall(JSON.stringify({ op: 'squadBoardGet' }))
+      assert.deepEqual(withoutId, { ok: true, json: '{"snapshot":null}' })
+    } finally {
+      await app.dispose()
+    }
+  })
+})
+
+describe('squad-board getLiveSnapshot 主动查询（根/子会话/最近回退/无小队）', () => {
+  it('显式根即时返回成员/任务/台账并因新台账追加投影记录；子会话 id 映射回根', async () => {
+    const dataDir = await fs.mkdtemp(path.join(process.env.TMPDIR || '/tmp', 'kt-rewind-squad-query-'))
+    try {
+      await writeLedger(dataDir, 'root-1', [ledgerEntry('l-1', 0)])
+      const world = makeFakeTeamWorld(dataDir)
+      const records = []
+      const host = createSquadBoardHost({
+        ctx: world.ctx,
+        dataDirOf: () => dataDir,
+        pollMs: 0,
+        refreshDelayMs: 5,
+        minAppendIntervalMs: 0,
+        now: () => NOW,
+        warn: () => {},
+        appendRecord: (session, type, data) => { records.push({ sessionId: session.id, type, data }); return { type, data } },
+      })
+      try {
+        // 启动即 discoverRoots + tick 写入首份；
+        assert.equal(records.length, 1)
+        assert.equal(records[0].sessionId, 'root-1')
+        const snapshot = host.getLiveSnapshot('root-1')
+        assert.ok(snapshot)
+        assert.equal(snapshot.rootSessionId, 'root-1')
+        assert.deepEqual(snapshot.board.tasks.map(t => t.id), ['task-1', 'task-2', 'task-3'])
+        assert.equal(snapshot.members.length, 5)
+        assert.deepEqual(snapshot.ledger.map(e => e.id), ['l-1'])
+        assert.equal(records.length, 1, '内容未变不重复追加')
+
+        // 台账文件新增记录后主动查询会 refresh 并追加写入，面板可立即看到。
+        await fs.appendFile(squadLedgerPath(dataDir, 'root-1'), JSON.stringify(ledgerEntry('l-2', 1, { command: 'npm run lint', ts: new Date(NOW).toISOString() })) + '\n')
+        const refreshed = host.getLiveSnapshot('root-1')
+        assert.deepEqual(refreshed.ledger.map(e => [e.id, e.passed]), [['l-2', false], ['l-1', true]])
+        assert.equal(records.length, 2)
+        assert.equal(records[1].type, SQUAD_RECORD_TYPE)
+        assert.deepEqual(records[1].data, refreshed)
+
+        // 传子会话 id 沿 parentSession 找到根，返回同一根快照且不额外追加。
+        for (const childId of ['child-a', 'child-b', 'child-c', 'child-d']) {
+          const viaChild = host.getLiveSnapshot(childId)
+          assert.equal(viaChild.rootSessionId, 'root-1')
+          assert.deepEqual(viaChild.board.tasks.map(t => t.id), ['task-1', 'task-2', 'task-3'])
+        }
+        assert.equal(records.length, 2)
+        // 对象形式入参与未知 id 兼容。
+        assert.equal(host.getLiveSnapshot({ sessionId: 'child-a' }).rootSessionId, 'root-1')
+        assert.equal(host.getLiveSnapshot('missing-session').rootSessionId, 'root-1')
+        assert.equal(records.length, 2)
+      } finally {
+        host.dispose()
+      }
+    } finally {
+      await fs.rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('无参/非 squad 当前 id 回退到最近活动的 squad 根；对象 parentSession 可上溯；无小队返回 null 不抛异常', async () => {
+    const rootOld = fakeSession({ id: 'root-old', header: { agentPreset: 'squad', createdAt: NOW - 50_000 }, events: [{ seq: 1, time: NOW - 10_000, type: 'turn/start', data: {} }], title: '旧队' })
+    const rootNew = fakeSession({ id: 'root-new', header: { agentPreset: 'squad', createdAt: NOW - 9000 }, events: [{ seq: 1, time: NOW - 1000, type: 'turn/start', data: {} }], title: '新队' })
+    const plain = fakeSession({ id: 'plain', header: {}, events: [{ seq: 1, time: NOW - 500, type: 'turn/start', data: {} }] })
+    const childObj = fakeSession({ id: 'child-obj', header: { agentPreset: 'worker', parentSession: { id: 'root-old' } }, events: [{ seq: 1, time: NOW - 400, type: 'turn/start', data: {} }] })
+    const all = new Map([
+      ['root-old', { id: 'root-old', session: rootOld, running: false }],
+      ['root-new', { id: 'root-new', session: rootNew, running: false }],
+      ['plain', { id: 'plain', session: plain, running: true }],
+      ['child-obj', { id: 'child-obj', session: childObj, running: false }],
+    ])
+    const ctx = {
+      get(name) {
+        if (name === 'agents') return { list: () => [...all.values()], get: id => all.get(id) }
+        if (name === 'sessions') return { get: id => all.get(id)?.session, list: () => [...all.values()].map(item => item.session) }
+        return undefined
+      },
+      on() { return () => {} },
+    }
+    const records = []
+    const host = createSquadBoardHost({ ctx, pollMs: 0, now: () => NOW, warn: () => {}, appendRecord: (session, type, data) => { records.push({ sessionId: session.id, type, data }); return { type, data } } })
+    try {
+      // 启动立即扫描两个 squad 根并各写入一份快照。
+      assert.deepEqual(records.map(r => r.sessionId).sort(), ['root-new', 'root-old'])
+      assert.equal(host.getLiveSnapshot().rootSessionId, 'root-new')
+      assert.equal(host.getLiveSnapshot(undefined).rootSessionId, 'root-new')
+      assert.equal(host.getLiveSnapshot('').rootSessionId, 'root-new')
+      assert.equal(host.getLiveSnapshot('plain').rootSessionId, 'root-new')
+      // 显式旧根仍优先返回旧根。
+      assert.equal(host.getLiveSnapshot('root-old').rootSessionId, 'root-old')
+      // 子会话 header.parentSession 为对象时也能上溯。
+      assert.equal(host.getLiveSnapshot('child-obj').rootSessionId, 'root-old')
+      assert.equal(host.getLiveSnapshot('no-such-id').rootSessionId, 'root-new')
+      assert.equal(records.length, 2)
+    } finally {
+      host.dispose()
+    }
+
+    // 无小队/服务异常：返回 null 且绝不抛异常。
+    const emptyHost = createSquadBoardHost({ ctx: { get: () => undefined, on: () => () => {} }, pollMs: 0, appendRecord: () => { throw new Error('不应写入') } })
+    assert.equal(emptyHost.getLiveSnapshot(), null)
+    assert.equal(emptyHost.getLiveSnapshot('plain'), null)
+    emptyHost.dispose()
+    assert.equal(emptyHost.getLiveSnapshot('plain'), null)
+    const brokenHost = createSquadBoardHost({ ctx: { get() { throw new Error('service offline') }, on() { return () => {} } }, pollMs: 0, appendRecord: () => {} })
+    assert.equal(brokenHost.getLiveSnapshot('root-1'), null)
+    brokenHost.dispose()
+  })
+
+  it('session/event 以 {global:true} 订阅；单参 event.session 与两参 (session,event) 都能把子会话活动映射回 squad 根并刷新', async () => {
+    const dataDir = await fs.mkdtemp(path.join(process.env.TMPDIR || '/tmp', 'kt-rewind-squad-global-'))
+    try {
+      const world = makeFakeTeamWorld(dataDir)
+      const records = []
+      const host = createSquadBoardHost({
+        ctx: world.ctx,
+        dataDirOf: () => dataDir,
+        pollMs: 0,
+        refreshDelayMs: 5,
+        minAppendIntervalMs: 0,
+        now: () => NOW,
+        warn: () => {},
+        appendRecord: (session, type, data) => { records.push({ sessionId: session.id, type, data }); return { type, data } },
+      })
+      try {
+        const subscription = world.handlers.get('session/event')
+        assert.ok(subscription && typeof subscription.callback === 'function')
+        assert.equal(subscription.options?.global, true, 'session/event 应申请全局订阅以收到子会话事件')
+        assert.equal(records.length, 1)
+        // 子会话单参事件（global 派发 event.session）→ 找到根，刷新成员活动时间/状态并追加。
+        world.agentA.running = false
+        world.childA.running = false
+        world.childA.events.push({ seq: 2, time: NOW, type: 'turn/end', data: {} })
+        world.ctx.emit('session/event', { session: world.childA, type: 'turn/end', seq: 2, time: NOW, data: {} })
+        await new Promise(resolve => setTimeout(resolve, 30))
+        assert.equal(records.length, 2)
+        assert.equal(records[1].sessionId, 'root-1')
+        assert.equal(records[1].data.members.find(m => m.id === 'child-a').status, 'waiting')
+        assert.equal(records[1].data.members.find(m => m.id === 'child-a').recentAt, NOW)
+        // 两参 (session,event) 同样生效（root 自身任务板事件）。
+        world.root.events.push({ seq: 11, time: NOW + 1, type: 'team/task', data: { task: { id: 'task-5', revision: 1, subject: '全局事件新增任务', status: 'pending', blockedBy: [], writeScopes: [] } } })
+        world.ctx.emit('session/event', world.root, { type: 'team/task', seq: 11, time: NOW + 1, data: {} })
+        await new Promise(resolve => setTimeout(resolve, 30))
+        assert.equal(records.length, 3)
+        assert.equal(records[2].sessionId, 'root-1')
+        assert.equal(records[2].data.board.tasks.some(t => t.id === 'task-5'), true)
+      } finally {
+        host.dispose()
+      }
+    } finally {
+      await fs.rm(dataDir, { recursive: true, force: true })
     }
   })
 })

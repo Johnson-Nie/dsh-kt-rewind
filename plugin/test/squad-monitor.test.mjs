@@ -6,7 +6,7 @@ import { createSquadMonitor, isQuotaError, summarizeQuotaError } from '../lib/sq
 const MIN = 60_000
 const BASE = Date.UTC(2027, 0, 1, 0, 0, 0)
 
-function makeMonitorFixture({ tasks = [], config = {}, presetOf } = {}) {
+function makeMonitorFixture({ tasks = [], config = {}, presetOf, now } = {}) {
   const listeners = new Map()
   const nudges = []
   const rootCtx = { tag: 'root' }
@@ -75,7 +75,7 @@ function makeMonitorFixture({ tasks = [], config = {}, presetOf } = {}) {
     squadMonitorIntervalMinutes: 1,
     ...config,
   }
-  const monitor = createSquadMonitor({ ctx, getLive: () => fullConfig })
+  const monitor = createSquadMonitor({ ctx, getLive: () => fullConfig, ...(typeof now === 'function' ? { now } : {}) })
   const emit = (event, ...args) => { for (const fn of (listeners.get(event) || []).slice()) fn(...args) }
   return { ctx, root, teams, tasks, nudges, members, makeMember, monitor, emit, fullConfig }
 }
@@ -231,7 +231,8 @@ describe('Monitor：provider 配额暂停', () => {
   })
 
   it('事件接入：agent/error 事件触发配额暂停，session/event 触发活动记录', async () => {
-    const f = makeMonitorFixture()
+    // 事件默认时刻固定为 BASE，避免墙钟晚于 BASE+5min 时把后续会话活动判成早于 paused（测试不再随系统时间失效）。
+    const f = makeMonitorFixture({ now: () => BASE })
     f.makeMember('m1', 'worker-1')
     f.tasks.push({ id: 't1', subject: 'A', description: '', status: 'in_progress', ownerId: 'm1', ownerName: 'worker-1', revision: 1, updatedAt: BASE })
     f.emit('agent/error', { agent: f.members[0], turn: 1, step: 1, error: Object.assign(new Error('rate_limit_error: too many requests'), { status: 429 }) })

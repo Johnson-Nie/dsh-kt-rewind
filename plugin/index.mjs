@@ -155,7 +155,7 @@ export async function apply(ctx, config = {}) {
   const dataDirOf = () => archive.resolveDataDir(getLive().dataDir)
 
   // 宿主运行时按职责分模块组装（各模块行为与原 apply 闭包内同段代码一致，绑定/顺序不变）。
-  const { handoffHost, tidyHost, contextGuardGet, contextGuardAction, toolStatus, squadDirectSend } = createHostServices({
+  const { handoffHost, tidyHost, contextGuardGet, contextGuardAction, toolStatus, squadDirectSend, squadBoardHost } = createHostServices({
     ctx, dataDirOf, getLive, getPrecompact: () => precompact, logger, warn,
   })
   const { precompact, buildCompactDocument, compactionOverride, readContextUsage, contextPanelInfo } = createHostPrecompact({
@@ -179,7 +179,7 @@ export async function apply(ctx, config = {}) {
   await registerHostSurface({
     appendHideRangeRecord, archiveAndReplace, cancelManualCompaction, compactionSettingsInfo, contextGuardAction, contextGuardGet,
     contextPanelInfo, contextUsageInfo, ctx, drain, handleCommand, handleHandoff, handoffHost, performTruncation, performUndo, recordsFor,
-    renderRecallHits, schedule, setCompactionSettings, setPreserveDocument, squadDirectSend, tidyHost, toolStatus, warn,
+    renderRecallHits, schedule, setCompactionSettings, setPreserveDocument, squadBoardHost, squadDirectSend, tidyHost, toolStatus, warn,
   })
 
   return undefined

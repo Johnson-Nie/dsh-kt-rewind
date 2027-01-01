@@ -124,6 +124,58 @@ export function createSquadBoardHost(options = {}) {
     return id === undefined || id === null ? '' : String(id)
   }
 
+  /**
+   * 取父会话 id：DSH 正常为字符串，也兼容对象引用与 parentId / parentSessionId 变体。
+   * @param {any} session
+   * @returns {string}
+   */
+  function parentSessionIdOf(session) {
+    const header = session?.header ?? {}
+    const raw = header.parentSession ?? header.parentId ?? header.parentSessionId ?? session?.parentSession
+    if (typeof raw === 'string') return raw
+    if (raw && typeof raw === 'object') {
+      const nested = raw.id ?? raw.sessionId ?? raw.session?.id ?? raw.rootSessionId
+      if (typeof nested === 'string' || typeof nested === 'number') return String(nested)
+    }
+    return ''
+  }
+
+  /** @param {any} session @returns {boolean} */
+  function isSquadRootSession(session) {
+    if (!session || typeof session !== 'object') return false
+    const header = session.header ?? {}
+    return header.agentPreset === 'squad' && parentSessionIdOf(session) === ''
+  }
+
+  /** @param {any} session @returns {number} */
+  function activityTimeOf(session) {
+    const events = eventsOf(session)
+    const last = lastEventTime(events)
+    if (last !== null) return last
+    const raw = session?.header?.createdAt ?? session?.createdAt
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return Math.trunc(raw)
+    if (typeof raw === 'string' && raw !== '') {
+      const parsed = Date.parse(raw)
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed
+    }
+    return 0
+  }
+
+  /** liveInventory 中的全部会话对象（agents.session 优先，sessions 列表去重补充）。 */
+  function inventorySessions() {
+    const { agents, sessions } = liveInventory(ctx)
+    const byId = new Map()
+    const add = (session) => {
+      if (!session || typeof session !== 'object') return
+      const id = sessionIdOf(session)
+      if (id !== '' && !byId.has(id)) byId.set(id, session)
+    }
+    for (const agent of agents) add(sessionOfAgent(agent))
+    for (const session of sessions) add(session)
+    for (const rootId of roots.keys()) add(findSession(rootId))
+    return [...byId.values()]
+  }
+
   /** @param {string} sessionId @returns {any} */
   function findAgent(sessionId) {
     if (sessionId === '') return undefined
@@ -250,8 +302,7 @@ export function createSquadBoardHost(options = {}) {
   function refresh(rootSession) {
     if (disposed || !rootSession) return null
     const rootId = sessionIdOf(rootSession)
-    const header = rootSession.header ?? {}
-    if (rootId === '' || header.agentPreset !== 'squad' || header.parentSession) return null
+    if (rootId === '' || !isSquadRootSession(rootSession)) return null
     register(rootId)
     const entry = roots.get(rootId)
     const events = eventsOf(rootSession)
@@ -325,13 +376,10 @@ export function createSquadBoardHost(options = {}) {
     const { agents, sessions } = liveInventory(ctx)
     for (const agent of agents) {
       const session = sessionOfAgent(agent)
-      if (!session) continue
-      const header = session.header ?? {}
-      if (header.agentPreset === 'squad' && !header.parentSession) register(sessionIdOf(session))
+      if (session && isSquadRootSession(session)) register(sessionIdOf(session))
     }
     for (const session of sessions) {
-      const header = session?.header ?? {}
-      if (header.agentPreset === 'squad' && !header.parentSession) register(sessionIdOf(session))
+      if (isSquadRootSession(session)) register(sessionIdOf(session))
     }
   }
 
@@ -345,46 +393,108 @@ export function createSquadBoardHost(options = {}) {
     }
   }
 
-  /** @param {any} session */
-  function onSessionEvent(session) {
-    if (disposed || !session) return
+  /** @param {any} sessionOrEvent @param {any} [maybeEvent] */
+  function onSessionEvent(sessionOrEvent, maybeEvent) {
+    if (disposed || !sessionOrEvent) return
     try {
-      const header = session.header ?? {}
+      // 兼容宿主两种派发：ctx.on('session/event', {global:true}) 的 (session,event) 或单参 event（带 .session）。
+      const session = (maybeEvent === undefined && sessionOrEvent.session && typeof sessionOrEvent.session === 'object' && !sessionOrEvent.header)
+        ? sessionOrEvent.session
+        : sessionOrEvent
+      if (!session) return
       const sid = sessionIdOf(session)
-      if (header.agentPreset === 'squad' && !header.parentSession) {
+      if (isSquadRootSession(session)) {
         register(sid)
         schedule(sid)
         return
       }
-      let parentId = typeof header.parentSession === 'string' ? header.parentSession : (typeof header.parentId === 'string' ? header.parentId : '')
+      let parentId = parentSessionIdOf(session)
       for (let depth = 0; depth < 4 && parentId !== ''; depth += 1) {
         const parent = findSession(parentId)
         if (!parent) break
-        const parentHeader = parent.header ?? {}
-        if (parentHeader.agentPreset === 'squad' && !parentHeader.parentSession) {
+        if (isSquadRootSession(parent)) {
           const rootId = sessionIdOf(parent)
           register(rootId)
           schedule(rootId)
           break
         }
-        const next = parentHeader.parentSession ?? parentHeader.parentId
-        parentId = typeof next === 'string' ? next : ''
+        parentId = parentSessionIdOf(parent)
       }
     } catch { /* 绝不干扰会话事件提交 */ }
   }
 
   // 启动：订阅会话事件 + 轮询。
   try {
-    const off = ctx?.on?.('session/event', onSessionEvent)
+    let off
+    try {
+      off = ctx?.on?.('session/event', onSessionEvent, { global: true })
+    } catch {
+      off = ctx?.on?.('session/event', onSessionEvent)
+    }
     if (typeof off === 'function') unsubscribers.push(off)
   } catch { /* ctx.on 缺失（测试假 ctx） */ }
   if (pollMs > 0) {
     pollTimer = timers.setInterval(tick, pollMs)
     if (pollTimer && typeof pollTimer.unref === 'function') pollTimer.unref()
   }
+  // 启动后立即发现已存在的小队根并刷新一次，不等首个轮询周期。
+  try {
+    discoverRoots()
+    tick()
+  } catch { /* 启动扫描失败不阻塞宿主 */ }
+
+  /**
+   * 主动查询当前根会话快照（面板打开/轮询用）。查询本身绝不抛异常。
+   * - 显式 sessionId 是 squad 根 → 直接刷新返回；
+   * - 显式 sessionId 是 squad 子会话 → 沿 parentSession 上溯到根；
+   * - 未传 / 非小队 / 找不到 → 回退 liveInventory 中最近活动的 squad 根；
+   * - 无小队 → null。
+   * @param {string | { sessionId?: string, rootSessionId?: string } | undefined} sessionIdOrOp
+   * @returns {ReturnType<typeof buildSquadSnapshot> | null}
+   */
+  function getLiveSnapshot(sessionIdOrOp) {
+    try {
+      if (disposed) return null
+      let explicit = ''
+      if (typeof sessionIdOrOp === 'string') explicit = sessionIdOrOp.trim()
+      else if (sessionIdOrOp && typeof sessionIdOrOp === 'object') {
+        const raw = sessionIdOrOp.sessionId ?? sessionIdOrOp.rootSessionId ?? ''
+        explicit = typeof raw === 'string' ? raw.trim() : ''
+      }
+      if (explicit !== '') {
+        let current = findSession(explicit)
+        const seen = new Set()
+        for (let depth = 0; depth < 8 && current; depth += 1) {
+          const id = sessionIdOf(current)
+          if (id === '' || seen.has(id)) break
+          seen.add(id)
+          if (isSquadRootSession(current)) {
+            const snapshot = refresh(current)
+            if (snapshot) return snapshot
+            break
+          }
+          const parentId = parentSessionIdOf(current)
+          if (parentId === '') break
+          current = findSession(parentId)
+        }
+      }
+      const candidates = inventorySessions()
+        .filter(isSquadRootSession)
+        .map(session => ({ session, at: activityTimeOf(session) }))
+        .sort((a, b) => b.at - a.at)
+      for (const candidate of candidates) {
+        const snapshot = refresh(candidate.session)
+        if (snapshot) return snapshot
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
 
   return {
     refresh,
+    getLiveSnapshot,
     refreshRoot(rootId) {
       const id = typeof rootId === 'string' ? rootId : ''
       if (id === '') return null

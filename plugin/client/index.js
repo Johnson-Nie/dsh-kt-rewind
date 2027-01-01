@@ -2188,6 +2188,11 @@
         return !snapshot || typeof snapshot !== 'object' || snapshot.version !== 1 || !Array.isArray(snapshot.members) || !snapshot.board || typeof snapshot.board !== 'object' || !Array.isArray(snapshot.board.tasks) || !Array.isArray(snapshot.ledger)
       }
 
+      /** 投影/主动查询返回的快照是否可安全渲染（version 1 + 三栏数组齐全）。 */
+      function squadSnapshotUsable(snapshot) {
+        return !squadIsEmptySnapshot(snapshot)
+      }
+
       /**
        * 从 client sessions 列表状态中选出带 squad 投影的会话。
        * 优先当前会话（preferredSessionId 命中且有 squad），否则取最近更新的一份快照。
@@ -2880,6 +2885,7 @@
     PACKAGE: PACKAGE,
     PROJECTION_KEY: PROJECTION_KEY,
     pickSquadSession: pickSquadSession,
+    squadSnapshotUsable: squadSnapshotUsable,
     buildSquadBoardViewModel: buildSquadBoardViewModel,
     formatSquadRelativeTime: formatSquadRelativeTime,
     squadMonitorBadgeOf: squadMonitorBadgeOf,
@@ -9066,8 +9072,11 @@
       // ============================================================================
       // client/src/33b-squad-board.js — 设置页「小队」三栏面板（成员 / 任务 / 台账证据）
       // 由 scripts/build-client.mjs 按清单顺序拼接进 client/index.js；请勿单独加载或手改生成物。
-      // 仅订阅 sessions 列表里的 squad 投影；唯一写操作是成员行直连消息（#10），不提供 pause/kill/改派等 steering。
+      // 打开时主动查询根会话 squad 状态（每 3s，仅面板存活期间），同时订阅 sessions 列表投影兜底；
+      // 唯一写操作是成员行直连消息（#10），不提供 pause/kill/改派等 steering。
       // ============================================================================
+
+      var SQUAD_BOARD_POLL_MS = 3000
 
       function sendSquadDirectMessage(payload) {
         return callTidy('tidyCall', [JSON.stringify(payload)]).then(function (raw) {
@@ -9148,16 +9157,77 @@
       function SquadBoardPanel() {
         var listState = useSquadBoardListState()
         var picked = pickSquadSession(listState, runtime._activeSessionId)
+        var queryPair = useState({ status: 'loading', snapshot: null, error: '' })
+        var query = queryPair[0]
+        var setQuery = queryPair[1]
+        var pollRef = useRef(null)
         var messagePair = useState(squadDirectIdleState(''))
         var messageState = messagePair[0]
         var setMessageState = messagePair[1]
-        var vm = buildSquadBoardViewModel(picked ? picked.snapshot : null, {
+        var querySnapshot = squadSnapshotUsable(query && query.snapshot) ? query.snapshot : null
+        var vm = buildSquadBoardViewModel(querySnapshot || (picked ? picked.snapshot : null), {
           now: Date.now(),
-          sessionTitle: picked ? picked.title : '',
+          sessionTitle: querySnapshot ? (querySnapshot.rootTitle || '') : (picked ? picked.title : ''),
         })
         var sessionId = vm.header.sessionId
+        useEffect(function () {
+          var cancelled = false
+          var inFlight = false
+          function pollNow() {
+            if (cancelled || inFlight) return
+            inFlight = true
+            var payload = { op: 'squadBoardGet' }
+            var activeId = runtime._activeSessionId
+            if (activeId) payload.sessionId = String(activeId)
+            var request
+            try {
+              request = callTidy('tidyCall', [JSON.stringify(payload)])
+            } catch (caught) {
+              request = Promise.reject(caught)
+            }
+            Promise.resolve(request).then(function (raw) {
+              if (cancelled) return
+              var parsed = parseTidyInner(raw)
+              if (!parsed.ok) {
+                var reason = parsed.error || '读取失败'
+                setQuery(function (previous) {
+                  return { status: 'error', snapshot: previous && squadSnapshotUsable(previous.snapshot) ? previous.snapshot : null, error: reason }
+                })
+                return
+              }
+              var data = parsed.data && typeof parsed.data === 'object' ? parsed.data : {}
+              var snapshot = data.snapshot && typeof data.snapshot === 'object' ? data.snapshot : null
+              setQuery({ status: 'ok', snapshot: snapshot, error: '' })
+            }, function (caught) {
+              if (cancelled) return
+              var reason = formatRemoteError(caught)
+              setQuery(function (previous) {
+                return { status: 'error', snapshot: previous && squadSnapshotUsable(previous.snapshot) ? previous.snapshot : null, error: reason }
+              })
+            }).then(function () { inFlight = false })
+          }
+          pollRef.current = pollNow
+          pollNow()
+          var timer = setInterval(pollNow, SQUAD_BOARD_POLL_MS)
+          return function () {
+            cancelled = true
+            if (pollRef.current === pollNow) pollRef.current = null
+            if (timer !== undefined && timer !== null) clearInterval(timer)
+          }
+        }, [])
         useEffect(function () { setMessageState(squadDirectIdleState('')) }, [sessionId])
         if (!vm.hasSquad) {
+          if (query.status === 'loading') {
+            return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-loading': 'true' },
+              createElement('div', { className: 'kt-r-empty' },
+                createElement('div', { className: 'kt-r-empty-desc' }, '正在读取小队状态…')))
+          }
+          if (query.status === 'error') {
+            return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-unavailable': 'true' },
+              createElement('div', { className: 'kt-r-empty' },
+                createElement('div', { className: 'kt-r-empty-title' }, '小队状态暂时不可用'),
+                createElement('div', { className: 'kt-r-empty-desc' }, '正在自动重试')))
+          }
           return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-empty': 'true' },
             createElement('div', { className: 'kt-r-empty' },
               createElement('div', { className: 'kt-r-empty-title' }, vm.emptyTitle),
@@ -9173,6 +9243,7 @@
             setMessageState(squadDirectSending(messageState))
             submitSquadDirectMessage(messageState, vm.header.sessionId, sendSquadDirectMessage).then(function (outcome) {
               setMessageState(outcome.state)
+              if (outcome && outcome.sent === true && typeof pollRef.current === 'function') pollRef.current()
             })
           },
         }
@@ -9187,6 +9258,12 @@
             renderSquadMembersColumn(createElement, vm, ui),
             renderSquadTasksColumn(vm),
             renderSquadLedgerColumn(vm)))
+      }
+
+      // 测试接缝：client 测试用假 React Hooks 挂载真实面板组件，验证挂载查询/轮询/卸载清理；生产不读取。
+      if (typeof globalScope !== 'undefined' && globalScope) {
+        globalScope.__ktRewindUiInternals = globalScope.__ktRewindUiInternals || {}
+        globalScope.__ktRewindUiInternals.SquadBoardPanel = SquadBoardPanel
       }
 
       // ============================================================================
