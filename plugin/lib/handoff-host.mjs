@@ -145,7 +145,7 @@ export function createHandoffHost(deps) {
     try { return ctx.get?.('agentTeams') } catch { return undefined }
   }
 
-  /** 当前会话的 agent 预设（live 记录 → header → 日志里的 agent-preset/selected）。 */
+  /** 当前会话的 agent 预设（live 记录 → 日志里的 agent-preset/selected → header；header 是创建时预设，切预设不更新，#26）。 */
   function currentPresetOf({ session, header, events }) {
     const service = presetServiceOf()
     if (session && service && typeof service.presetForSession === 'function') {
@@ -154,11 +154,11 @@ export function createHandoffHost(deps) {
         if (typeof preset === 'string' && preset !== '') return preset
       } catch { /* fallthrough */ }
     }
-    if (typeof header?.agentPreset === 'string' && header.agentPreset !== '') return header.agentPreset
     for (let index = (events?.length ?? 0) - 1; index >= 0; index -= 1) {
       const event = events[index]
       if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string' && event.data.agentPreset !== '') return event.data.agentPreset
     }
+    if (typeof header?.agentPreset === 'string' && header.agentPreset !== '') return header.agentPreset
     return undefined
   }
 

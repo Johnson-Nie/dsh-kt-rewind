@@ -10,6 +10,7 @@ import { SQUAD_RECORD_TYPE } from './constants.mjs'
 import { buildSquadSnapshot, foldCatalogEntries, foldTeamTasks } from './squad-board.mjs'
 import { readLedger } from './squad-ledger.mjs'
 import { squadLedgerPath } from './squad-state.mjs'
+import { currentPresetOfSession, eventsOfSession } from './session-preset.mjs'
 
 /** @param {any} value @returns {string} */
 function modelText(value) {
@@ -20,11 +21,7 @@ function modelText(value) {
 
 /** @param {any} session @returns {any[]} */
 function eventsOf(session) {
-  if (!session || typeof session !== 'object') return []
-  try {
-    if (typeof session.snapshotEvents === 'function') return session.snapshotEvents() ?? []
-  } catch { /* fall through */ }
-  return Array.isArray(session.events) ? session.events : []
+  return eventsOfSession(session)
 }
 
 /** @param {any[]} events @returns {number | null} */
@@ -143,8 +140,7 @@ export function createSquadBoardHost(options = {}) {
   /** @param {any} session @returns {boolean} */
   function isSquadRootSession(session) {
     if (!session || typeof session !== 'object') return false
-    const header = session.header ?? {}
-    return header.agentPreset === 'squad' && parentSessionIdOf(session) === ''
+    return currentPresetOfSession(session) === 'squad' && parentSessionIdOf(session) === ''
   }
 
   /** @param {any} session @returns {number} */
@@ -241,15 +237,7 @@ export function createSquadBoardHost(options = {}) {
 
   /** @param {any} session @param {any[]} events @param {string} fallback @returns {string} */
   function readPreset(session, events, fallback) {
-    const headerPreset = session?.header?.agentPreset
-    if (typeof headerPreset === 'string' && headerPreset !== '') return headerPreset
-    for (let index = events.length - 1; index >= 0; index -= 1) {
-      const event = events[index]
-      if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string' && event.data.agentPreset !== '') {
-        return event.data.agentPreset
-      }
-    }
-    return fallback
+    return currentPresetOfSession(session, events, fallback)
   }
 
   /** @param {any} session @param {string[]} keys @returns {Record<string, any>} */
