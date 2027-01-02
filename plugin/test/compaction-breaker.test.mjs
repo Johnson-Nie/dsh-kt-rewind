@@ -116,3 +116,24 @@ describe('#42 压缩熔断纯状态机', () => {
     }
   })
 })
+
+describe('#5 breaker 状态目录缺失时不污染进程 cwd', () => {
+  it('saveBreakerState(undefined/"") 为 no-op 不建目录文件，load 返回 idle 默认状态', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-breaker-cwd-'))
+    const prev = process.cwd()
+    try {
+      process.chdir(dir)
+      const state = usage(submitted(), 120000).state
+      saveBreakerState(undefined, 'sess-A', state)
+      saveBreakerState('', 'sess-A', state)
+      saveBreakerState(null, 'sess-A', state)
+      assert.deepEqual(await fs.readdir(dir), [], 'cwd 不应出现 undefined/ 或 compaction-breaker.json')
+      assert.equal(loadBreakerState(undefined, 'sess-A').phase, 'idle')
+      assert.equal(loadBreakerState('', 'sess-A').phase, 'idle')
+      assert.equal(loadBreakerState(null, 'sess-A').phase, 'idle')
+    } finally {
+      process.chdir(prev)
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+})
