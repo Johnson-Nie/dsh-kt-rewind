@@ -191,9 +191,10 @@ function withTimeout(promise, timeoutMs) {
  *   warn?: (message: string) => void,
  *   leadTokens?: number,
  *   maxConsecutiveFailures?: number,
+ *   isAutoCompactionSuspended?: (sessionId: string) => boolean,
  * }} deps - 依赖。
  */
-export function createPrecompactManager({ getLive, generate, leadTokens = 60_000, maxConsecutiveFailures = 2 }) {
+export function createPrecompactManager({ getLive, generate, leadTokens = 60_000, maxConsecutiveFailures = 2, isAutoCompactionSuspended }) {
   /** @type {Map<string, { epoch: number, cooldown: boolean, failCount: number, runSeq: number, draft: any, inflight: any }>} */
   const states = new Map()
 
@@ -268,6 +269,8 @@ export function createPrecompactManager({ getLive, generate, leadTokens = 60_000
   function maybeStart({ sessionId, contextTokens, triggerTokens, modelContextWindow, batchTokens = 80_000, shadowedSeqs, modelKey }) {
     const live = liveConfig()
     if (live.precompactBackground === false || live.compactReplaceNative !== true) return { started: false, reason: 'disabled' }
+    // #42：自动压缩熔断挂起期间不再预写/触发摘要；手动压缩复位后由状态机自动放行。
+    if (typeof isAutoCompactionSuspended === 'function' && isAutoCompactionSuspended(String(sessionId)) === true) return { started: false, reason: 'breaker-suspended' }
     const s = stateOf(sessionId)
     if (s.cooldown) return { started: false, reason: 'cooldown' }
     if (s.failCount >= maxConsecutiveFailures) return { started: false, reason: 'max-failures' }

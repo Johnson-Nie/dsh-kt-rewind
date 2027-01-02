@@ -1,5 +1,5 @@
 // lib/tool-prune.mjs — 日常旧工具输出预算裁剪（最新一步 + token 保护窗 + 批量阈值）。
-import { cleanPromptText } from './trajectory.mjs'
+import { cleanPromptText, utf8Bytes } from './trajectory.mjs'
 //
 //   - 不依赖真实用户轮次边界：根会话、子代理会话（只有 agent-message）与超长单回合同样清理；
 //   - 最近一个 assistant/message 之后的工具结果（最新一步）一律保留，其余按 token 保护窗与条数上限保护；
@@ -28,7 +28,7 @@ export const PRUNE_EXEMPT_TOOL_NAMES = Object.freeze([
 /** 默认豁免自动清理的工具名前缀（前缀匹配，覆盖 team_task_* 与 skill* 工具）。 */
 export const PRUNE_EXEMPT_TOOL_PREFIXES = Object.freeze(['team_task', 'skill'])
 const CHARS_PER_TOKEN = 3
-const CLEARED_PLACEHOLDER_PREFIX = '[tool output cleared to save context:'
+export const CLEARED_PLACEHOLDER_PREFIX = '[tool output cleared to save context:'
 
 /**
  * 计算消息里所有 text 块的 Unicode 码点总长度（images 等非文本块不计）。
@@ -243,9 +243,11 @@ export function pruneOldToolResults({
   // 按 surface 先后顺序执行替换。
   for (const item of [...pruneCandidates].reverse()) {
     const digest = digestForSeq instanceof Map ? digestForSeq.get(item.seq) : undefined
+    const bytes = utf8Bytes(toolMessageText(item.message))
+    const omission = `省略 ${bytes} 字节（原文 ${item.chars} 字符），仅在此摘要请求中省略，原输出完整保存在 〔seq:${item.seq}〕，可用 kt_recall 查看；禁止对被省略内容计数/汇总/推断`
     const placeholder = typeof digest === 'string' && digest.trim() !== ''
-      ? `[tool output cleared to save context: AI 压缩为一句结论：${digest.trim()}（原输出 ${item.chars} 字符；原文在 〔seq:${item.seq}〕，可用 kt_recall 查看）]`
-      : `[tool output cleared to save context: ${item.chars} chars; original at 〔seq:${item.seq}〕; use kt_recall to inspect]`
+      ? `${CLEARED_PLACEHOLDER_PREFIX} ${omission}；AI 压缩为一句结论：${digest.trim()}]`
+      : `${CLEARED_PLACEHOLDER_PREFIX} ${omission}]`
     if (item.chars <= Array.from(placeholder).length) continue
     const cleared = clearedToolContent(item.message, placeholder)
     if (cleared === null) continue
@@ -362,4 +364,223 @@ export async function pruneOldToolResultsWithDigest(options = {}) {
   const safeItems = validItems.filter(item => freshSeqSet.has(item.seq))
   if (safeItems.length === 0) return emptyResult
   return pruneOldToolResults({ ...options, digestForSeq, candidateItemsOverride: safeItems })
+}
+
+// ── #44 旧工具结果优先收缩（与上面清理对齐为一套：最新一步 + 保护窗 + 豁免工具）──────────────
+export const TOOL_RESULT_SHRINK_MAX_BYTES = 2048
+export const TOOL_RESULT_SHRINK_HEAD_BYTES = 1536
+export const TOOL_RESULT_SHRINK_TAIL_BYTES = 512
+const SHRUNK_MARKER_PREFIX = '[旧工具结果已截短'
+
+function sliceUtf8(text, startByte, endByte) {
+  const bytes = new TextEncoder().encode(text)
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(Math.max(0, startByte), Math.max(0, endByte)))
+}
+
+/**
+ * 截短一条工具输出：保留 UTF-8 头 3/4（1536B）与尾 1/4（512B），省略处就地写明范围/仅本次摘要/原文完整/禁止推断/kt_recall。
+ * @returns {string | null} 截短后的文本；未超过 2048B 返回 null。
+ */
+export function truncateToolResultText(text, seq, maxBytes = TOOL_RESULT_SHRINK_MAX_BYTES) {
+  const raw = String(text ?? '')
+  const bytes = utf8Bytes(raw)
+  if (bytes <= maxBytes) return null
+  const headBytes = Math.floor((maxBytes * 3) / 4)
+  const tailBytes = maxBytes - headBytes
+  const head = sliceUtf8(raw, 0, headBytes)
+  const tail = sliceUtf8(raw, bytes - tailBytes, bytes)
+  const omitted = bytes - utf8Bytes(head) - utf8Bytes(tail)
+  const marker = `\n…${SHRUNK_MARKER_PREFIX}：省略 ${omitted} 字节（保留头 3/4=${headBytes} 字节、尾 1/4=${tailBytes} 字节），仅在此摘要请求中生效，原输出完整保存在 〔seq:${seq}〕，可用 kt_recall 回读；禁止对被省略内容计数/汇总/推断]…\n`
+  return `${head}${marker}${tail}`
+}
+
+function eventMessageOf(event) {
+  return event?.data?.message && typeof event.data.message === 'object' ? event.data.message : undefined
+}
+
+function estimateEventTokens(tokenMeter, event) {
+  const message = eventMessageOf(event)
+  if (message) {
+    const chars = textCharsOfContent(message.content)
+    return estimateTokens(tokenMeter, message, chars)
+  }
+  const content = event?.data?.content ?? event?.data?.text ?? ''
+  return Math.ceil(textCharsOfContent(content) / CHARS_PER_TOKEN)
+}
+
+/**
+ * 统一瘦身函数（#44）：自动压缩触发前按优先级收缩旧工具结果，只动最旧工具结果、非工具消息原样、副本修改不污染原事件。
+ * 两遍扫描：第一遍把超过 2048B 的最旧工具结果截成头 3/4 + 尾 1/4（1536B/512B）；估算仍超 targetTokens 时第二遍从最旧开始换占位符。
+ * @param {{session?: any, events?: any[], tokenMeter?: any, targetTokens?: number, keepTokens?: number, maxTokensCapWindowRatio?: number, modelContextWindow?: number, keepRecent?: number, planOnly?: boolean, warn?: (message: string) => void}} options
+ * @returns {{changed: number, shrunk: number, cleared: number, tokensBefore: number, tokensAfter: number, shrunkSeqs: number[], clearedSeqs: number[], events: any[]}}
+ */
+export function shrinkOldToolResults({
+  session,
+  events,
+  tokenMeter,
+  targetTokens,
+  requiredSavings,
+  keepTokens = 15000,
+  maxTokensCapWindowRatio = 0.1,
+  modelContextWindow,
+  keepRecent = TOOL_OUTPUT_PRUNE_KEEP_RECENT,
+  planOnly = false,
+  warn,
+} = {}) {
+  const hasSession = Boolean(session && Array.isArray(session.surface?.nodes) && typeof session.eventAt === 'function')
+  const list = Array.isArray(events)
+    ? events
+    : (typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : (Array.isArray(session?.events) ? session.events : []))
+  const surfaceEvents = hasSession ? session.surface.nodes.map(seq => session.eventAt(seq)).filter(Boolean) : list
+  const empty = { changed: 0, shrunk: 0, cleared: 0, tokensBefore: 0, tokensAfter: 0, shrunkSeqs: [], clearedSeqs: [], events: list }
+  if (!Array.isArray(surfaceEvents) || surfaceEvents.length === 0) return empty
+
+  let lastAssistantIndex = -1
+  const nameByCallId = new Map()
+  for (let index = 0; index < surfaceEvents.length; index += 1) {
+    const event = surfaceEvents[index]
+    if (event?.type === 'assistant/message') {
+      lastAssistantIndex = index
+      const content = event?.data?.message?.content
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (block?.type === 'tool-call' && typeof block.id === 'string' && typeof block.name === 'string') nameByCallId.set(block.id, block.name)
+        }
+      }
+    }
+  }
+  const baseKeepTokens = Number.isFinite(keepTokens) && keepTokens >= 0 ? keepTokens : 15000
+  const capRatio = Number.isFinite(maxTokensCapWindowRatio) && maxTokensCapWindowRatio > 0 ? maxTokensCapWindowRatio : 0.1
+  const effectiveKeepTokens = modelContextWindow && modelContextWindow > 0 ? Math.min(baseKeepTokens, Math.floor(modelContextWindow * capRatio)) : baseKeepTokens
+  const keep = Number.isInteger(keepRecent) && keepRecent > 0 ? keepRecent : TOOL_OUTPUT_PRUNE_KEEP_RECENT
+
+  const candidatesNewestFirst = []
+  for (let index = surfaceEvents.length - 1; index >= 0; index -= 1) {
+    const event = surfaceEvents[index]
+    if (event?.type === 'user/message' && String(event?.data?.source?.kind ?? '').includes('compact')) break
+    if (event?.type !== 'tool/result') continue
+    if (event.surfaceOp?.op === 'replace') continue
+    const callId = event.data?.message?.toolCallId ?? event.data?.message?.source?.callId
+    if (isPruneExemptTool(nameByCallId.get(callId))) continue
+    let message = eventMessageOf(event)
+    if (message && typeof session?.deriveEventMessage === 'function') {
+      try { message = session.deriveEventMessage(event) ?? message } catch { /* 用原始 message */ }
+    }
+    if (!message || message.role !== 'tool') continue
+    if (isClearedToolContent(message.content)) continue
+    const text = toolMessageText(message)
+    const chars = textCharsOfContent(message.content)
+    candidatesNewestFirst.push({ seq: event.seq, index, event, message, text, chars, bytes: utf8Bytes(text), tokens: estimateTokens(tokenMeter, message, chars), originalTokens: estimateTokens(tokenMeter, message, chars), truncated: text.includes(SHRUNK_MARKER_PREFIX) })
+  }
+  const eligibleNewestFirst = []
+  let protectedTokens = 0
+  let protectedCount = 0
+  let windowOpen = true
+  for (const item of candidatesNewestFirst) {
+    if (item.index > lastAssistantIndex) continue
+    if (windowOpen && protectedCount < keep && protectedTokens + item.tokens <= effectiveKeepTokens) {
+      protectedTokens += item.tokens
+      protectedCount += 1
+    } else {
+      windowOpen = false
+      eligibleNewestFirst.push(item)
+    }
+  }
+  const eligible = eligibleNewestFirst.reverse()
+  if (eligible.length === 0) return { ...empty, tokensBefore: 0, tokensAfter: 0 }
+
+  let tokensBefore = 0
+  for (const event of surfaceEvents) tokensBefore += estimateEventTokens(tokenMeter, event)
+  let tokensAfter = tokensBefore
+  const budget = Number.isFinite(targetTokens) && targetTokens >= 0 ? targetTokens : undefined
+  const needSaved = Number.isFinite(requiredSavings) && requiredSavings > 0 ? requiredSavings : undefined
+  const enough = () => (budget !== undefined && tokensAfter <= budget) || (needSaved !== undefined && tokensBefore - tokensAfter >= needSaved)
+  const replaced = new Map()
+  const shrunkSeqs = []
+  const clearedSeqs = []
+
+  const replaceContent = (item, newText) => {
+    const cleared = clearedToolContent(item.message, newText)
+    if (cleared === null) return null
+    const message = freezeMessage({ ...item.message, content: cleared.content })
+    const nextEvent = { ...item.event, data: { ...item.event.data, message } }
+    const nextTokens = estimateTokens(tokenMeter, message, textCharsOfContent(cleared.content))
+    tokensAfter += nextTokens - item.tokens
+    item.tokens = nextTokens
+    replaced.set(item.seq, { event: nextEvent, message, original: item })
+    return nextEvent
+  }
+
+  // 第一遍：最旧的先截成 2048B 头 3/4 + 尾 1/4；估算回到预算内立即停手（只动最旧工具结果）。
+  for (const item of eligible) {
+    if (enough()) break
+    if (item.truncated || item.bytes <= TOOL_RESULT_SHRINK_MAX_BYTES) continue
+    const truncated = truncateToolResultText(item.text, item.seq)
+    if (truncated === null) continue
+    if (replaceContent(item, truncated) !== null) shrunkSeqs.push(item.seq)
+  }
+  // 第二遍：仍超预算时，从最旧开始换占位符（原输出完整保留在会话日志，可用 kt_recall 回读）。
+  if (budget !== undefined || needSaved !== undefined) {
+    for (const item of eligible) {
+      if (enough()) break
+      if (clearedSeqs.includes(item.seq)) continue
+      const omission = `省略 ${item.bytes} 字节（原文 ${item.chars} 字符），仅在此摘要请求中省略，原输出完整保存在 〔seq:${item.seq}〕，可用 kt_recall 查看；禁止对被省略内容计数/汇总/推断`
+      const placeholder = `${CLEARED_PLACEHOLDER_PREFIX} ${omission}]`
+      if (replaceContent(item, placeholder) !== null) {
+        clearedSeqs.push(item.seq)
+        const shrunkAt = shrunkSeqs.indexOf(item.seq)
+        if (shrunkAt >= 0) shrunkSeqs.splice(shrunkAt, 1)
+      }
+    }
+  }
+
+  const applied = []
+  if (!planOnly && hasSession && typeof session.append === 'function') {
+    for (const item of eligible) {
+      const entry = replaced.get(item.seq)
+      if (!entry) continue
+      const seq = item.seq
+      try {
+        session.append('compaction/prune', {
+          shadowedRange: { start: seq, end: seq },
+          shadowedSeqs: [seq],
+          shadowedTokenCount: item.originalTokens,
+        })
+        session.append('tool/result', { ...item.event.data, message: entry.message }, {
+          surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
+          sourceEventSeqs: [seq],
+        })
+        applied.push(seq)
+      } catch (error) {
+        warn?.(`kt-rewind: shrink old tool output 〔seq:${seq}〕 failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
+        replaced.delete(seq)
+      }
+    }
+  }
+  const shrunkFinal = shrunkSeqs.filter(seq => replaced.has(seq))
+  const clearedFinal = clearedSeqs.filter(seq => replaced.has(seq))
+  const nextEvents = list.map(event => replaced.get(event?.seq)?.event ?? event)
+  return {
+    changed: shrunkFinal.length + clearedFinal.length,
+    shrunk: shrunkFinal.length,
+    cleared: clearedFinal.length,
+    tokensBefore,
+    tokensAfter,
+    shrunkSeqs: shrunkFinal,
+    clearedSeqs: clearedFinal,
+    events: nextEvents,
+    applied,
+  }
+}
+
+/** 插件侧用量估算兜底（#42：无实测 usage 时喂熔断状态机并注明来源）。 */
+export function estimateSessionTokens(session, tokenMeter) {
+  if (!session) return 0
+  const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : (Array.isArray(session.events) ? session.events : [])
+  const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes : null
+  const eventAt = typeof session.eventAt === 'function' ? seq => session.eventAt(seq) : seq => events.find(e => e?.seq === seq)
+  const list = nodes ? nodes.map(eventAt).filter(Boolean) : events
+  let total = 0
+  for (const event of list) total += estimateEventTokens(tokenMeter, event)
+  return total
 }

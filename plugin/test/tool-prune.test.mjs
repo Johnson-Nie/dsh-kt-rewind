@@ -360,7 +360,7 @@ describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
       assert.deepEqual(replaceEvent.opts.sourceEventSeqs, [seq])
       const content = replaceEvent.data.message.content
       assert.equal(isClearedToolContent(content), true)
-      assert.match(content[0].text, /^\[tool output cleared to save context: 2000 chars; original at 〔seq:\d+〕; use kt_recall to inspect\]$/u)
+      assert.match(content[0].text, /^\[tool output cleared to save context: 省略 2000 字节（原文 2000 字符），仅在此摘要请求中省略，原输出完整保存在 〔seq:\d+〕，可用 kt_recall 查看；禁止对被省略内容计数\/汇总\/推断\]$/u)
       assert.ok(content[0].text.includes(`〔seq:${seq}〕`))
       assert.ok(content[0].text.includes('kt_recall'))
       const originalContent = events.get(seq).data.message.content
@@ -478,5 +478,38 @@ describe('pruneOldToolResultsWithDigest 取消与等待期变化', () => {
     })
     assert.equal(res2.pruned, 0, '等待期内容已变的候选不得再被替换')
     assert.equal(b.appended.length, 0)
+  })
+})
+
+describe('#41 工具清理占位就地写明范围与取回方式', () => {
+  it('普通占位与一句话结论占位都含省略字节数、仅本次摘要、原输出完整、kt_recall 与禁止推断', async () => {
+    const entries = ['user', ...Array.from({ length: 24 }, () => ({ chars: 3000 }))]
+    const a = makeFakeSession(entries)
+    const res = await pruneOldToolResultsWithDigest({
+      session: a.session, tokenMeter: null,
+      condenseToolText: async ({ seq }) => ({ ok: true, text: `结论 ${seq}` }),
+    })
+    assert.ok(res.pruned > 0)
+    const texts = a.appended.map(e => e.data?.message?.content?.[0]?.text ?? '').filter(t => t.startsWith('[tool output cleared to save context:'))
+    assert.ok(texts.length > 0)
+    for (const t of texts) {
+      assert.match(t, /省略 \d+ 字节/u)
+      assert.ok(t.includes('仅在此摘要请求中'))
+      assert.ok(t.includes('原输出完整'))
+      assert.ok(t.includes('kt_recall'))
+      assert.match(t, /〔seq:\d+〕/u)
+      assert.ok(t.includes('禁止对被省略内容计数/汇总/推断'))
+    }
+    const b = makeFakeSession(entries)
+    await pruneOldToolResultsWithDigest({ session: b.session, tokenMeter: null, condenseToolText: async () => ({ ok: false, error: 'down' }) })
+    const plain = b.appended.map(e => e.data?.message?.content?.[0]?.text ?? '').filter(t => t.startsWith('[tool output cleared to save context:'))
+    assert.ok(plain.length > 0)
+    for (const t of plain) {
+      assert.match(t, /省略 \d+ 字节/u)
+      assert.ok(t.includes('仅在此摘要请求中'))
+      assert.ok(t.includes('原输出完整'))
+      assert.ok(t.includes('kt_recall'))
+      assert.ok(t.includes('禁止对被省略内容计数/汇总/推断'))
+    }
   })
 })

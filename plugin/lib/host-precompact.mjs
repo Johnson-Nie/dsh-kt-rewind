@@ -3,19 +3,38 @@ import { readContextWindowTokens, sessionEvents, surfaceNodesOf } from './host-c
 import { MARKER_SOURCE_KIND, COMPACT_STATS_RECORD_TYPE } from './constants.mjs'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import { buildCompactionStats, countSummarizedSteps, measureSummaryTokens, pickTokensBefore, pickTokensAfter } from './compaction-stats.mjs'
-import { createPrecompactManager, measureContextTokens, measurePressureSignals } from './precompact.mjs'
+import { createPrecompactManager, measureContextTokens, measurePressureSignals, prewriteStartTokens } from './precompact.mjs'
 import { installCompactionOverride, resolveCompactionPolicy, resolveRetainBudgetTokens } from './compaction-engine.mjs'
 import { messageOf } from './errors.mjs'
-import { planCompact } from './compaction.mjs'
+import { COMPACT_FRAMING_LINE, planCompact } from './compaction.mjs'
 import { buildContextPanel } from './context-panel.mjs'
+import { estimateSessionTokens, shrinkOldToolResults } from './tool-prune.mjs'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { loadBreakerState, reduceCompactionBreaker, saveBreakerState } from './compaction-breaker.mjs'
 
 export function createHostPrecompact(deps) {
   const { ctx, dataDirOf, getLive, handoffHost, warn } = deps
   const activity = { mostRecentSessionId: '' }
+  // #42 压缩熔断：状态按 sessionId 持久化在插件数据目录。
+  const breakerDir = () => { try { return typeof dataDirOf === 'function' ? dataDirOf() : undefined } catch { return undefined } }
+  const breakerStateOf = (sessionId) => loadBreakerState(breakerDir(), sessionId)
+  const saveBreaker = (sessionId, state) => saveBreakerState(breakerDir(), sessionId, state)
+  const breakerTriggerBySession = new Map()
+  async function notifyUser(agent, text) {
+    if (!agent || typeof agent.followup !== 'function') { warn('kt-rewind: 压缩熔断挂起但当前无用户可见通知通道'); return false }
+    try {
+      await agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+      return true
+    } catch (error) {
+      warn(`kt-rewind: 压缩熔断用户通知失败: ${messageOf(error)}`)
+      return false
+    }
+  }
   // 后台预写草稿管理器（纯内存；不写会话事件/归档，回退与压缩时自动作废）
-  const precompact = createPrecompactManager({
+  const precompact = deps.precompact ?? createPrecompactManager({
     getLive,
     warn,
+    isAutoCompactionSuspended: sessionId => breakerStateOf(sessionId).phase === 'suspended',
     generate: async ({ sessionId, signal, shadowedSeqs, batchTokens, modelContextWindow }) => {
       const session = resolveSessionForPrecompact(sessionId)
       if (!session) return { ok: false, error: '预写时会话不可用' }
@@ -97,7 +116,8 @@ export function createHostPrecompact(deps) {
    */
   async function buildCompactDocument({ session, progressMarkdown, focus = '', agent }) {
     const { collectHardRulesBlock, collectMechanicalBlocks, renderMetaComment, parseMetaFromText } = await import('./preserve-blocks.mjs')
-    const allEvents = sessionEvents(session)
+    // #44：文档拼装前先按统一瘦身函数在副本上收缩旧工具结果（两遍扫描，只动旧工具结果，不污染原事件）。
+    const allEvents = shrinkOldToolResults({ events: sessionEvents(session), planOnly: true }).events
     const bySeq = new Map(allEvents.map(e => [e.seq, e]))
     const surfaceEvents = (session.surface?.nodes || []).map(seq => bySeq.get(seq)).filter(Boolean)
     const hardRules = collectHardRulesBlock({ allEvents, surfaceEvents, focus })
@@ -134,7 +154,9 @@ export function createHostPrecompact(deps) {
       readFiles: mech.readFiles || [],
       modifiedFiles: mech.modifiedFiles || [],
     })
-    return parts.join('\n\n') + metaText
+    const body = parts.join('\n\n') + metaText
+    // issue #36：自动路径正文同样带记录框定句；已带则不重复叠加。
+    return body.includes(COMPACT_FRAMING_LINE) ? body : `${COMPACT_FRAMING_LINE}\n\n${body}`
   }
 
   // 自动压缩后台预写：只在接近自动压缩触发线（阈值 - 60,000 token）时尝试启动，内部再做开关与冷静期判定。
@@ -191,16 +213,15 @@ export function createHostPrecompact(deps) {
     } catch (error) {
       warn(`kt-rewind: pressure metering failed: ${messageOf(error)}`)
     }
-    if (live.precompactBackground === false || live.compactReplaceNative !== true) return
-    if (precompact.status(String(session.id)).cooldown) return
     let contextTokens
     let contextWindow
+    let usageMeasured = false
     try {
       const tm = ctx.get('tokenMeter')
       const p = measureContextTokens(tm, session)
       if (p) {
-        if (Number.isFinite(p.tokens)) contextTokens = p.tokens
-        else if (Number.isFinite(p.projectedTokens)) contextTokens = p.projectedTokens
+        if (Number.isFinite(p.tokens)) { contextTokens = p.tokens; usageMeasured = true }
+        else if (Number.isFinite(p.projectedTokens)) { contextTokens = p.projectedTokens; usageMeasured = true }
         if (Number.isFinite(p.contextWindow) && p.contextWindow > 0) contextWindow = p.contextWindow
       }
     } catch { /* fallback 到最近 usage */ }
@@ -210,10 +231,12 @@ export function createHostPrecompact(deps) {
       const tail = sessionEvents(session).slice(-120)
       for (let i = tail.length - 1; i >= 0; i -= 1) {
         const u = tail[i]?.type === 'assistant/message' ? tail[i].data?.usage : undefined
-        if (u) { contextTokens = (u.inputTokens || 0) + (u.cacheReadTokens || 0); break }
+        if (u) { contextTokens = (u.inputTokens || 0) + (u.cacheReadTokens || 0); usageMeasured = true; break }
       }
     }
-    if (!Number.isFinite(contextTokens)) return
+    // #42：无实测 usage 时用插件估算兜底，并在熔断状态/通知里注明来源。
+    if (!Number.isFinite(contextTokens)) { contextTokens = estimateSessionTokens(session, ctx.get('tokenMeter')); usageMeasured = false }
+    if (!Number.isFinite(contextTokens) || contextTokens <= 0) return
     // 输出预留 O：请求头显式 maxTokens 优先；缺失时与宿主一致回退模型默认输出上限（拿不到按 0）。
     let reservedCompletionTokens = route.maxTokens ?? 0
     if (route.maxTokens === undefined && (route.provider !== '' || route.model !== '')) {
@@ -235,6 +258,39 @@ export function createHostPrecompact(deps) {
     // 预写触发线必须等于宿主真实触发线（含 headroom 截断与输出预留）；不得再用未截断的 raw 阈值。
     const triggerTokens = policy.effectiveThresholdTokens
     if (!Number.isFinite(triggerTokens) || triggerTokens <= 0) return
+    const sessionId = String(session.id)
+    breakerTriggerBySession.set(sessionId, { budgetTokens: triggerTokens, windowTokens: contextWindow })
+    // #44：自动压缩触发前先按优先级收缩旧工具结果（两遍扫描）；估算回到预算内则本轮不触发摘要。
+    const prewriteLine = prewriteStartTokens(triggerTokens)
+    let shrunkBelowLine = false
+    if (contextTokens >= prewriteLine) {
+      try {
+        const shrink = shrinkOldToolResults({
+          session,
+          tokenMeter: ctx.get('tokenMeter'),
+          requiredSavings: Math.max(1, Math.ceil(contextTokens - prewriteLine)),
+          modelContextWindow: contextWindow,
+          keepRecent: live.toolPruneKeepRecent,
+          keepTokens: live.toolPruneKeepTokens,
+          warn,
+        })
+        if (shrink.changed > 0) {
+          const saved = Math.max(0, shrink.tokensBefore - shrink.tokensAfter)
+          contextTokens = Math.max(0, contextTokens - saved)
+          warn(`kt-rewind: shrunk ${shrink.changed} old tool outputs before auto compaction (${saved} tokens saved)`)
+          if (contextTokens < prewriteLine) shrunkBelowLine = true
+        }
+      } catch (error) {
+        warn(`kt-rewind: pre-compaction tool shrink failed: ${messageOf(error)}`)
+      }
+    }
+    // #42：实测 usage（或估算兜底）喂熔断状态机；verify 仍≥预算→挂起+用户可见通知；挂起期间不再自动触发摘要。
+    const breakerResult = reduceCompactionBreaker(breakerStateOf(sessionId), { type: 'usage', tokens: contextTokens, measured: usageMeasured, budgetTokens: triggerTokens, windowTokens: contextWindow, at: Date.now() })
+    saveBreaker(sessionId, breakerResult.state)
+    if (breakerResult.notify && breakerResult.message) await notifyUser(agent, breakerResult.message)
+    if (breakerResult.state.phase === 'suspended' || shrunkBelowLine) return
+    if (live.precompactBackground === false || live.compactReplaceNative !== true) return
+    if (precompact.status(sessionId).cooldown) return
     const shadowedSeqs = (() => {
       try {
         const plan = planCompact(sessionEvents(session), surfaceNodesOf(session), {
@@ -262,8 +318,14 @@ export function createHostPrecompact(deps) {
   // 可选：接管宿主原生压缩（compactReplaceNative 开关打开时生效；关闭时原样走原生摘要）。
   /** 自动接管压缩的待提交账目（宿主随后追加 compact-checkpoint replace 时落盘）。 */
   const pendingAutoStats = new Map()
+  const resetBreaker = (sessionId) => {
+    const r = reduceCompactionBreaker(breakerStateOf(sessionId), { type: 'manual-compaction', at: Date.now() })
+    saveBreaker(sessionId, r.state)
+  }
   const compactionOverride = installCompactionOverride({
     ctx, getLive, dataDirOf, warn, buildDocument: buildCompactDocument, precompact, precompactTick,
+    isAutoCompactionSuspended: sessionId => breakerStateOf(sessionId).phase === 'suspended',
+    onManualCompaction: (sessionId) => { resetBreaker(sessionId); try { precompact.noteCompactionSucceeded?.(sessionId) } catch { /* noop */ } },
     onAutoCompactionSummary: (info) => {
       try {
         const session = info?.session
@@ -280,6 +342,27 @@ export function createHostPrecompact(deps) {
         })
       } catch (error) {
         warn(`kt-rewind: 自动压缩账目登记降级: ${messageOf(error)}`)
+      }
+      // #42：自动提交压缩后置 verify 标记；手动压缩复位熔断；通知/挂起由后续 usage tick 判定。
+      try {
+        const session = info?.session
+        if (!session || typeof session.id === 'undefined' || session.id === null) return
+        const sessionId = String(session.id)
+        if (info?.manual === true) { resetBreaker(sessionId); return }
+        const known = breakerTriggerBySession.get(sessionId)
+        let windowTokens = known?.windowTokens ?? 0
+        let budgetTokens = known?.budgetTokens ?? 0
+        if (!(windowTokens > 0)) { try { windowTokens = readContextWindowTokens(ctx, session) ?? 0 } catch { windowTokens = 0 } }
+        if (!(budgetTokens > 0) && windowTokens > 0) {
+          try {
+            const lv = getLive()
+            budgetTokens = resolveCompactionPolicy({ thresholdTokens: lv.compactThresholdTokens, thresholdPercent: lv.compactThresholdPercent, contextWindow: windowTokens, reservedCompletionTokens: 0 }).effectiveThresholdTokens
+          } catch { budgetTokens = 0 }
+        }
+        const r = reduceCompactionBreaker(breakerStateOf(sessionId), { type: 'auto-submitted', budgetTokens, windowTokens, at: Date.now() })
+        saveBreaker(sessionId, r.state)
+      } catch (error) {
+        warn(`kt-rewind: 压缩熔断状态更新降级: ${messageOf(error)}`)
       }
     },
   })

@@ -175,3 +175,26 @@ describe('createPrecompactManager（后台预写草稿安全状态机）', () =>
     assert.equal(env.manager.peek('s1'), null, 'epoch 变化后旧草稿不可见')
   })
 })
+
+describe('#42 precompact.mjs 熔断挂起门禁', () => {
+  it('挂起时 maybeStart 返回 breaker-suspended 且不调用 generate；复位后放行', async () => {
+    const calls = []
+    let suspended = true
+    const manager = createPrecompactManager({
+      getLive: () => ({ precompactBackground: true, compactReplaceNative: true }),
+      generate: (args) => { calls.push(args); return new Promise(() => {}) },
+      isAutoCompactionSuspended: () => suspended,
+    })
+    const args = { sessionId: 's-gate', contextTokens: 950_000, triggerTokens: 900_000, shadowedSeqs: [5, 6], modelKey: 'p/m' }
+    const blocked = manager.maybeStart(args)
+    assert.equal(blocked.started, false)
+    assert.equal(blocked.reason, 'breaker-suspended')
+    assert.equal(calls.length, 0)
+    suspended = false
+    const allowed = manager.maybeStart(args)
+    assert.equal(allowed.started, true)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(calls.length, 1)
+    manager.dispose()
+  })
+})

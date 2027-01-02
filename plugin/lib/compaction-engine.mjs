@@ -6,8 +6,8 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 // 压缩引擎实例上包装 summarize；开关（compactReplaceNative）打开时用压缩指南文档生成摘要，
 // 关闭时原样调用原生 summarize。原生自动压缩、溢出恢复与 /compact 都走这个钩子。
 
-import { pruneOldToolResults, pruneOldToolResultsWithDigest } from './tool-prune.mjs'
-import { measureContextTokens } from './precompact.mjs'
+import { pruneOldToolResults, pruneOldToolResultsWithDigest, shrinkOldToolResults } from './tool-prune.mjs'
+import { measureContextTokens, prewriteStartTokens } from './precompact.mjs'
 
 const PATCH_MARK = Symbol.for('dsh-kt-rewind.compaction-engine-patch')
 
@@ -355,7 +355,7 @@ export function resolveRetainBudgetTokens(contextWindow, { thresholdTokens, thre
  * @param {{ctx: any, getLive: () => any, dataDirOf: () => string, warn: (message: string) => void, runProgressSummaryImpl?: Function, buildDocument?: Function, precompact?: any, precompactTick?: Function}} deps - 依赖。
  * @returns {{sync: () => number, restore: () => void, count: () => number, dispose: () => void}} 控制句柄。
  */
-export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runProgressSummaryImpl, buildDocument, precompact, precompactTick, onAutoCompactionSummary }) {
+export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runProgressSummaryImpl, buildDocument, precompact, precompactTick, onAutoCompactionSummary, isAutoCompactionSuspended, onManualCompaction }) {
   /** @type {Map<any, any>} */
   const patched = new Map()
   let tokenMeterRef
@@ -367,6 +367,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
   // 按会话隔离压缩阈值窗口：用 AsyncLocalStorage 把当前宿主方法调用的会话 ID 绑定到整条异步调用链，
   // config getter 只读本调用链的会话窗口，不再依赖“最近一次 pre-step”的全局值。
   const sessionALS = new AsyncLocalStorage()
+  const manualCompactionALS = new AsyncLocalStorage()
   const pruneALS = new AsyncLocalStorage()
   const setActiveContextWindow = (sessionId, window) => {
     const id = sessionId === undefined || sessionId === null ? undefined : String(sessionId)
@@ -498,7 +499,15 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         }
         return result
       }
-      return sessionId === undefined ? invoke() : sessionALS.run(sessionId, invoke)
+      const run = () => (sessionId === undefined ? invoke() : sessionALS.run(sessionId, invoke))
+      if (methodName !== 'compactNow' && methodName !== 'compactRegion') return run()
+      return manualCompactionALS.run(true, async () => {
+        const result = await run()
+        if (sessionId !== undefined && typeof onManualCompaction === 'function') {
+          try { onManualCompaction(sessionId) } catch { /* 手动压缩复位失败不阻塞压缩 */ }
+        }
+        return result
+      })
     }
     engine[methodName] = wrapped
     methodPatches.push({ methodName, original, wrapped, hadOwn })
@@ -526,8 +535,10 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         }
         // 整个摘要调用（含接管分支与回退原生）都绑定到会话 ALS 上下文，config getter 只读本调用链会话窗口。
         const boundSessionId = triggerId ?? ''
+        const isManual = manualCompactionALS.getStore() === true
+        const suspendedAuto = typeof isAutoCompactionSuspended === 'function' && boundSessionId !== '' && isAutoCompactionSuspended(boundSessionId) === true && !isManual
         return await sessionALS.run(boundSessionId, async () => {
-        if (readLiveConfig().compactReplaceNative === true) {
+        if (readLiveConfig().compactReplaceNative === true && !suspendedAuto) {
           const session = agent?.session
           const shadowedSeqs = resolveShadowedSeqsFromInput(session, input)
           if (shadowedSeqs && shadowedSeqs.length > 0) {
@@ -600,7 +611,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
                 : progressMarkdown
               try {
                 if (typeof onAutoCompactionSummary === 'function') {
-                  onAutoCompactionSummary({ agent, session, shadowedSeqs, mode: accountMode, finalText, progressMarkdown, startedAt: accountStartedAt })
+                  onAutoCompactionSummary({ agent, session, shadowedSeqs, mode: accountMode, finalText, progressMarkdown, startedAt: accountStartedAt, manual: isManual })
                 }
               } catch (accountError) {
                 warn(`kt-rewind: 自动压缩账目登记降级: ${accountError && typeof accountError.message === 'string' ? accountError.message : String(accountError)}`)
@@ -624,6 +635,8 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
           } else {
             warn('kt-rewind: 未能将宿主压缩输入映射到当前 surface 区间，交回原生压缩')
           }
+        } else if (suspendedAuto) {
+          warn('kt-rewind: 自动压缩已熔断挂起，跳过自动接管交宿主原生处理')
         }
         const result = await original.call(this, input, agent, signal)
         return result
@@ -789,10 +802,50 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
       } catch (error) {
         warn(`kt-rewind: pre-step tool prune failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
       }
+      // #44：自动压缩触发前先按优先级收缩旧工具结果；估算回到预算内则本轮不触发摘要（跳过 precompactTick）。
+      let skipSummaryTick = false
       try {
-        const pending = precompactTick?.(payload?.agent)
-        if (pending && typeof pending.then === 'function') pending.catch(() => { /* 预写后台草稿绝不阻塞主对话 */ })
-      } catch { /* 预写后台草稿绝不阻塞主对话 */ }
+        const session = payload?.agent?.session
+        if (session !== undefined && session !== null) {
+          const live = readLiveConfig()
+          const contextWindow = readContextWindow(session)
+          if (Number.isFinite(contextWindow) && contextWindow > 0) {
+            const meter = getTokenMeter()
+            const measured = measureContextTokens(meter, session)
+            let contextTokens
+            if (measured && Number.isFinite(measured.tokens)) contextTokens = measured.tokens
+            else if (measured && Number.isFinite(measured.projectedTokens)) contextTokens = measured.projectedTokens
+            const policy = resolveCompactionPolicy({
+              thresholdTokens: live.compactThresholdTokens,
+              thresholdPercent: live.compactThresholdPercent,
+              contextWindow,
+              reservedCompletionTokens: 0,
+              baseConfig: hostBaseConfig(),
+            })
+            const triggerTokens = policy.effectiveThresholdTokens
+            const prewriteLine = Number.isFinite(triggerTokens) && triggerTokens > 0 ? prewriteStartTokens(triggerTokens) : NaN
+            if (Number.isFinite(contextTokens) && Number.isFinite(prewriteLine) && contextTokens >= prewriteLine) {
+              const shrink = shrinkOldToolResults({
+                session, tokenMeter: meter, requiredSavings: Math.max(1, Math.ceil(contextTokens - prewriteLine)), modelContextWindow: contextWindow,
+                keepRecent: live.toolPruneKeepRecent, keepTokens: live.toolPruneKeepTokens, warn,
+              })
+              if (shrink.changed > 0) {
+                const saved = Math.max(0, shrink.tokensBefore - shrink.tokensAfter)
+                warn(`kt-rewind: shrunk ${shrink.changed} old tool outputs before auto compaction (${saved} tokens saved)`)
+                if (Math.max(0, contextTokens - saved) < prewriteLine) skipSummaryTick = true
+              }
+            }
+          }
+        }
+      } catch (error) {
+        warn(`kt-rewind: pre-step tool shrink failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
+      }
+      if (!skipSummaryTick) {
+        try {
+          const pending = precompactTick?.(payload?.agent)
+          if (pending && typeof pending.then === 'function') pending.catch(() => { /* 预写后台草稿绝不阻塞主对话 */ })
+        } catch { /* 预写后台草稿绝不阻塞主对话 */ }
+      }
       return typeof next === 'function' ? next() : undefined
     }, { prepend: true })
   } catch {

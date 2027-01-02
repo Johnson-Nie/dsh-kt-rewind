@@ -962,3 +962,87 @@ describe('工具输出自动裁剪与 compactReplaceNative 解耦（token 保护
   })
 
 })
+
+describe('#44 pre-step 自动压缩前先按优先级瘦身旧工具结果', () => {
+  const makeMeter = (tokens) => ({
+    measure: () => ({ tokens, contextWindow: 200000 }),
+    estimateMessage: (m) => Math.ceil(JSON.stringify(m?.content ?? '').length / 3),
+  })
+  const run = async (entries, tokens) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-pre-step-shrink-'))
+    const env = makeEnv()
+    const meter = makeMeter(tokens)
+    const ctx = {
+      ...env.ctx,
+      get(name) { return name === 'tokenMeter' ? meter : env.ctx.get(name) },
+    }
+    let ticks = 0
+    const live = { compactReplaceNative: false, autoPruneToolResults: false, compactThresholdPercent: 50, compactThresholdTokens: 0, toolPruneKeepRecent: 1, toolPruneKeepTokens: 0 }
+    const handle = installCompactionOverride({
+      ctx, getLive: () => live, dataDirOf: () => dataDir, warn: m => env.warnings.push(m),
+      precompactTick: () => { ticks += 1 },
+    })
+    try {
+      const s = makePruneSession(entries)
+      const preStep = env.listeners.find(e => e.name === 'agent/pre-step')
+      await preStep.listener({ agent: { session: s.session } }, () => {})
+      return { s, ticks, warnings: env.warnings }
+    } finally {
+      handle.dispose()
+      await fs.rm(dataDir, { recursive: true, force: true })
+    }
+  }
+
+  it('瘦身后估算回到预算内：截短最旧工具结果，跳过本轮 precompactTick', async () => {
+    const { s, ticks } = await run(['user', 90000, 10, 'user'], 100000)
+    const replaced = s.appended.filter(e => e.type === 'tool/result')
+    assert.equal(replaced.length, 1, '只动最旧的那条旧工具结果')
+    assert.ok(s.appended.some(e => e.type === 'compaction/prune' && e.data.shadowedSeqs.includes(3)))
+    assert.equal(ticks, 0, '回到预算内本轮不触发摘要')
+  })
+
+  it('瘦身后仍超预算：继续调用 precompactTick 触发摘要', async () => {
+    const { s, ticks } = await run(['user', 9000, 10, 'user'], 120000)
+    assert.ok(s.appended.some(e => e.type === 'tool/result'))
+    assert.equal(ticks, 1, '不够时仍要触发摘要')
+  })
+})
+
+describe('#42 compaction-engine 熔断挂起跳过自动接管、手动不受影响', () => {
+  it('挂起时自动 summarize 交回宿主原生处理；手动 compactNow 仍接管并触发手动复位', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-breaker-engine-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const env = makeEnv()
+    env.engine.compactNow = async function () { return await this.summarize(env.input, env.agent) }
+    let suspended = true
+    let manualResets = 0
+    const kernelArgs = []
+    const summaryInfos = []
+    const runProgressSummaryImpl = async (args) => {
+      kernelArgs.push(args)
+      return { ok: true, markdown: '## Goal\n摘要', provider: 'k-p', model: 'k-m', maxTokens: 8192 }
+    }
+    const handle = installCompactionOverride({
+      ctx: env.ctx, getLive: () => ({ compactReplaceNative: true, compactSummaryBatchTokens: 80000, precompactBackground: false }),
+      dataDirOf: () => dataDir, warn: m => env.warnings.push(m),
+      runProgressSummaryImpl, buildDocument: async ({ progressMarkdown }) => progressMarkdown,
+      isAutoCompactionSuspended: () => suspended,
+      onManualCompaction: () => { manualResets += 1; suspended = false },
+      onAutoCompactionSummary: info => summaryInfos.push(info),
+    })
+    t.after(() => handle.dispose())
+
+    const autoResult = await env.engine.summarize(env.input, env.agent)
+    assert.equal(autoResult.summary[0].text, 'NATIVE-SUMMARY', '挂起时自动压缩交回宿主原生')
+    assert.equal(kernelArgs.length, 0)
+    assert.equal(env.native.calls, 1)
+    assert.ok(env.warnings.some(w => w.includes('熔断挂起')))
+
+    const manualResult = await env.engine.compactNow(env.agent.session)
+    assert.equal(kernelArgs.length, 1, '手动压缩不受挂起影响，仍走接管')
+    assert.equal(manualResult.summary[0].text.includes('摘要'), true)
+    assert.equal(manualResets, 1)
+    assert.equal(summaryInfos.length, 1)
+    assert.equal(summaryInfos[0].manual, true, '手动压缩标记传给宿主复位熔断')
+  })
+})
