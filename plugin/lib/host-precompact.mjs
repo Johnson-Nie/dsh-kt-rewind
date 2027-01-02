@@ -7,6 +7,7 @@ import { createPrecompactManager, measureContextTokens, measurePressureSignals, 
 import { installCompactionOverride, resolveCompactionPolicy, resolveRetainBudgetTokens } from './compaction-engine.mjs'
 import { messageOf } from './errors.mjs'
 import { COMPACT_FRAMING_LINE, planCompact } from './compaction.mjs'
+import { stripTeamHint } from './squad-team-hint.mjs'
 import { buildContextPanel } from './context-panel.mjs'
 import { estimateSessionTokens, shrinkOldToolResults } from './tool-prune.mjs'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -145,10 +146,11 @@ export function createHostPrecompact(deps) {
     } catch (error) {
       warn(`kt-rewind: live-state 快照采集降级（已跳过）: ${messageOf(error)}`)
     }
-    // 旧 <live-state> 一律剥除，只保留本次最新采集（覆盖不累积、不残留已结束成员）。
-    const progressClean = stripLiveStateBlocks(String(progressMarkdown || '').trim())
-    const carriedClean = stripLiveStateBlocks(carried)
-    const parts = [progressClean, carriedClean, hardRules.text, liveStateBlock, mech.text].filter(s => typeof s === 'string' && s.trim() !== '')
+    // 旧 <live-state> 一律剥除，只保留本次最新采集（覆盖不累积、不残留已结束成员）；#47 旧 team_hint 不进入摘要素材。
+    const progressClean = stripTeamHint(stripLiveStateBlocks(String(progressMarkdown || '').trim()))
+    const carriedClean = stripTeamHint(stripLiveStateBlocks(carried))
+    const parts = [progressClean, carriedClean, stripTeamHint(hardRules.text), stripTeamHint(liveStateBlock), stripTeamHint(mech.text)]
+      .filter(s => typeof s === 'string' && s.trim() !== '')
     const metaText = renderMetaComment({
       ruleSeqs: Array.isArray(hardRules.ruleSeqs) ? hardRules.ruleSeqs : [],
       readFiles: mech.readFiles || [],

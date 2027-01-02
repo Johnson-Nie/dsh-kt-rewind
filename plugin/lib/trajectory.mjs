@@ -5,6 +5,7 @@
 
 import { MARKER_SOURCE_KIND } from './constants.mjs'
 import { isToolCallBlock, toolResultCallId } from './truncation-plan.mjs'
+import { stripTeamHint } from './squad-team-hint.mjs'
 
 const FALLBACK_MAX_TOOL_CALLS = 4
 const SLIM_TOOL_ARGS_CHARS = 140
@@ -306,7 +307,7 @@ export function projectTrajectory(events, options = {}) {
       if (options.includeSystem === true && allowed(event)) {
         const raw = visibleTextFromContent(content, '[图片]').trim()
         if (raw !== '') {
-          push(makeEntry(event, 'system', 'system', cleanText(raw), { confidence: 'evidence' }))
+          push(makeEntry(event, 'system', 'system', cleanText(stripTeamHint(raw)), { confidence: 'evidence' }))
           continue
         }
       }
@@ -328,7 +329,7 @@ export function projectTrajectory(events, options = {}) {
       if (event.data?.role === 'system') continue
       const raw = visibleTextFromContent(content, '[图片]').trim()
       if (raw === '') continue
-      const text = cleanText(raw)
+      const text = cleanText(stripTeamHint(raw))
       if (text === '') continue
       stats.userTurns += 1
       push(makeEntry(event, 'user', 'user', text, sourceKind ? { sourceKind } : {}))
@@ -344,7 +345,8 @@ export function projectTrajectory(events, options = {}) {
         const joined = textParts.join('\n').trim()
         textParts = []
         if (joined === '') return
-        const text = cleanText(joined)
+        const text = cleanText(stripTeamHint(joined))
+        if (text === '') return
         stats.assistantTextTurns += 1
         push(makeEntry(event, 'assistant', 'assistant', text))
       }
@@ -382,7 +384,7 @@ export function projectTrajectory(events, options = {}) {
     if (isToolResultEvent(event)) {
       const raw = visibleTextFromContent(content, '[图片]').trim()
       if (raw === '') continue
-      const text = cleanText(raw, true)
+      const text = cleanText(stripTeamHint(raw), true)
       if (text === '') continue
       stats.toolResults += 1
       const callId = toolResultCallId(event)
