@@ -131,7 +131,7 @@ describe('#49 turn 判定只看 surface：被回滚/删除的最终回复不再�
   const surface = [0, 10, 11, 20, 21, 22, 24]
 
   it('detectTurnState：全量日志仍含被回滚的最终回复 assistant，但 surface 最新真实消息不是最终回复 → 不判 settled（手动→stopped）', () => {
-    const withoutSurfaceOps = rawEvents.map(({ surfaceOp, ...rest }) => rest)
+    const withoutSurfaceOps = rawEvents.map((event) => { const rest = { ...event }; delete rest.surfaceOp; return rest })
     assert.equal(withoutSurfaceOps.some(event => event.seq === 23 && event.type === 'assistant/message'), true, '前提：全量日志含被回滚的最终回复 assistant')
     assert.equal(detectTurnState(withoutSurfaceOps), TURN_STATE.SETTLED, '对照：无 surface 信息的全量日志仍按原口径判定')
     assert.equal(detectTurnState(rawEvents), TURN_STATE.ACTIVE, '带 surfaceOp 时自动只看当前 surface')

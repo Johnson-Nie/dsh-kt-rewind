@@ -84,7 +84,7 @@ release-notes 分支（基线 434f17b，含 0.4.9 之后的新功能；`npm pack
 
 - 增长原因：`lib/*.mjs` 新增一个运行模块 `squad-completion.mjs`（3,994 B，#53 异步 completion 回执改写），其余 +14,170 B 来自既有压缩 / 小队模块的修复扩充（`compaction-host`、`compaction`、`summary-commitments`、`squad-receipt`、`squad-board-host`、`squad-worktree`、`squad-steer-ledger`、`squad-direct`、`squad-team-hint` 等，覆盖 #49–#52 与 #54 宿主侧）；`client/index.js` 随 #54 小队 board 选区切换与只读态 UI 改动重建；`index.mjs` 与其余随包文件字节不变。包内仍无测试、截图、mobile extension 或 CHANGELOG 混入。
 - 预算未调整：上限保持 **解包 ≤ 1,800,000 B、打包 ≤ 485,000 B**（#33–#48 校准值）。本次实测仍在上限内：解包余量 17,959 B（约 1.0%）、打包余量 5,094 B（约 1.1%），预算已用约 99.0% / 98.9%。这是回归门禁而非放宽许可：再次引入测试 / 截图 / mobile extension / CHANGELOG 或运行时再增长超过余量都会失败；需要继续扩容时仍按本节要求同步理由与数字并校准 `PACK_BUDGET`。
-- 本次验证：`npm run verify` 整链退出 0；unit 915 / integration 7 / client 104 全部 pass，typecheck 通过，oxlint 1 warning / 0 errors（`test/compaction-turn-state.test.mjs:134` 未使用参数 `surfaceOp`，#49 新增测试的告警，不阻断退出），`check:pack` 通过（100 文件、解包 1,782,041 B、打包 479,906 B，预算 1,800,000 / 485,000）。
+- 本次验证：`npm run verify` 整链退出 0；unit 915 / integration 7 / client 104 全部 pass，typecheck 通过，oxlint 0 warnings / 0 errors，`check:pack` 通过（100 文件、解包 1,782,041 B、打包 479,906 B，预算 1,800,000 / 485,000）。
 
 ### 未达到 `<1 MB` 解包预算的原因与保留项
 

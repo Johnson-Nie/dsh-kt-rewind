@@ -6,7 +6,7 @@
 - **小队回报口径收口（#52，承接 #45/#47/#48）**：`rewriteResultText` 支持 value-only 决策的 value 文本槽位改写（不再原样放行）；长报告落盘名带任务唯一后缀与随机 nonce（`<task>[-<unique>]-<nonce>-report.md`），成员契约同步为 `<task>-<unique>-report.md`，防止同一任务多次回执互相覆盖；`anySquadMemberRunning` 与 board 同口径读取 `agent.session.running`；steer 在 `subagents.prompt` 成功返回后才登记 `deliveredAt`，步边界 `ackSteer` 只确认已投递条目，未投递保持 unacked 并在 run 结束报告 `[not delivered]` 后由 monitor 清槽；直连通道 `squad.directMessage` 在通道层强制 `source: 'user'`。
 - **异步 completion 回执（#53）**：新增 `lib/squad-completion.mjs`——宿主异步派单的成员完成通知（`subagent-settled` / `agent-message`）在队长 `agent/pre-step` 被改写为小队回执：取成员最终回答（缺失回退 closing 文本块 / relay 正文），按 ≤4 KiB 内联回执组装、超限落盘并附路径，无成员在跑时附 `team_hint` 并预留字节，已含 `[squad-receipt]` / `<team-hint>` 标记的消息不重复改写，改写失败保留原消息。
 - **小队 board 选区切换（#54）**：宿主 `squad-board-host` 新增 `listRoots` / 只读根描述（有成员 / 队长在运行优先、最近活动其次；旧只读根 `readOnly` / 不可操作），`squadBoardGet` 返回 `{snapshot, roots}` 保持旧字段兼容；客户端 board 默认选中活跃小队根并支持切换会话，只读根提示并禁给成员发直连，存在可操作根时自动切到最优可操作根。
-- **验证**：`npm run verify` 整链退出 0；unit 915 / integration 7 / client 104 全部 pass，typecheck 通过，oxlint 1 warning / 0 errors（`test/compaction-turn-state.test.mjs:134` 未使用参数 `surfaceOp`，不阻断退出），`check:pack` 通过（100 文件、解包 1,782,041 B、打包 479,906 B，预算 1,800,000 / 485,000 未调整）。
+- **验证**：`npm run verify` 整链退出 0；unit 915 / integration 7 / client 104 全部 pass，typecheck 通过，oxlint 0 warnings / 0 errors，`check:pack` 通过（100 文件、解包 1,782,041 B、打包 479,906 B，预算 1,800,000 / 485,000 未调整）。
 
 ## 未发布 — 2027-01-02
 
