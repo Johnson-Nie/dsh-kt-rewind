@@ -4,6 +4,7 @@ import { stripSummaryPreservedExtras } from './preservation.mjs'
 
 import { COMPACT_SOURCE_KIND, MARKER_SOURCE_KIND } from './constants.mjs'
 import { codedError } from './errors.mjs'
+import { currentSurfaceSeqs } from './handoff.mjs'
 import { isToolCallBlock, toolResultCallId } from './truncation-plan.mjs'
 import {
   isToolResultEvent,
@@ -74,13 +75,21 @@ export function stripTurnFramingLines(text) {
  * - settled：最新真实消息（排除压缩标记/插件注入/旧摘要/系统与工具事件）是无 tool_calls 的非空 assistant 最终回复，且无未闭合工具调用；
  * - stopped：手动压缩（manual=true）且非 settled；
  * - active：其余（最新真实消息是 user、带 tool_calls 的 assistant、空文本 assistant 等）。
- * @param {readonly any[]} events - 事件日志。
- * @param {{manual?: boolean}} [options] - 选项。
+ * #49：turn 判定只依据 surface（当前可见）事件；事件带 surfaceOp 时自动按 currentSurfaceSeqs 取当前 surface，
+ * 无 surface 信息（历史调用/由 messages 合成的事件）回退全量日志。也可由调用方显式传 surfaceSeqs/surface。
+ * @param {readonly any[]} events - 事件日志（全量或 surface 事件）。
+ * @param {{manual?: boolean, surfaceSeqs?: readonly number[], surface?: readonly number[]}} [options] - 选项。
  * @returns {'active' | 'settled' | 'stopped'} turn 状态。
  */
 export function detectTurnState(events, options = {}) {
   const manual = options?.manual === true
-  const list = Array.isArray(events) ? events : []
+  const rawList = Array.isArray(events) ? events : []
+  const explicitSurface = Array.isArray(options?.surfaceSeqs) ? options.surfaceSeqs : Array.isArray(options?.surface) ? options.surface : null
+  const hasSurfaceOps = rawList.some(event => event && typeof event === 'object' && event.surfaceOp !== undefined)
+  const visibleSeqs = explicitSurface !== null ? new Set(explicitSurface) : hasSurfaceOps ? new Set(currentSurfaceSeqs(rawList)) : null
+  const list = visibleSeqs === null
+    ? rawList
+    : rawList.filter(event => event && typeof event === 'object' && Number.isInteger(event.seq) && visibleSeqs.has(event.seq))
   let lastRealIdx = -1
   for (let index = list.length - 1; index >= 0; index -= 1) {
     const event = list[index]
@@ -500,7 +509,7 @@ export function planCompact(events, surface, options = {}) {
       keptTurns: keep,
       keptTokens,
       totalTurns,
-      turnState: detectTurnState(events, { manual }),
+      turnState: detectTurnState(events, { manual, surfaceSeqs: surface }),
     }
   }
 
@@ -532,7 +541,7 @@ export function planCompact(events, surface, options = {}) {
       keptTurns: 0,
       keptTokens: 0,
       totalTurns,
-      turnState: detectTurnState(events, { manual }),
+      turnState: detectTurnState(events, { manual, surfaceSeqs: surface }),
       warning: `最终回复单独超过保留预算（${keepTokens} token）：整段不保留原文，将纳入 7 段摘要；可用 /kt-rewind recall 取回原始证据`,
     }
   }
@@ -567,7 +576,7 @@ export function planCompact(events, surface, options = {}) {
       keptTurns,
       keptTokens,
       totalTurns,
-      turnState: detectTurnState(events, { manual }),
+      turnState: detectTurnState(events, { manual, surfaceSeqs: surface }),
       ...(warning ? { warning } : {}),
     }
   }

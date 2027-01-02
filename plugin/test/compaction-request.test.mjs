@@ -384,6 +384,34 @@ describe('#39 请求预算不足时明确失败，不发超预算请求', () => 
   })
 })
 
+describe('#49 语言锚点只看 surface：被回滚的中文用户消息不作锚点', () => {
+  const EN = 'Please fix the three compaction issues and report the exact verification evidence.'
+  const ZH = '请把压缩摘要改写成中文，保留所有技术标识符和文件路径不变。'
+  const rewindMarker = (seq, startSeq, endSeq) => ({
+    type: 'user/message', seq, surfaceOp: { op: 'replace', startSeq, endSeq },
+    data: { role: 'user', content: [{ type: 'text', text: 'continue' }], source: { kind: 'plugin:kt-rewind' } },
+  })
+  it('中文用户消息被回滚、surface 仅英文用户 → 锚点为英文（不再锚中文）', () => {
+    const events = [
+      { ...kUser(1, EN), surfaceOp: 'append' },
+      { ...kAssistant(2, 'Working on it.'), surfaceOp: 'append' },
+      { ...kUser(3, ZH), surfaceOp: 'append' },
+      rewindMarker(4, 3, 3),
+    ]
+    assert.equal(host.languageAnchorTextOf(events), EN)
+    assert.equal(host.languageAnchorOf(events), EN)
+  })
+  it('正常 surface（中文用户消息仍在 surface 上）锚点仍为中文；无 surface 信息的历史调用回退全量', () => {
+    const visible = [
+      { ...kUser(1, EN), surfaceOp: 'append' },
+      { ...kAssistant(2, 'Working on it.'), surfaceOp: 'append' },
+      { ...kUser(3, ZH), surfaceOp: 'append' },
+    ]
+    assert.equal(host.languageAnchorOf(visible), ZH)
+    assert.equal(host.languageAnchorOf([kUser(1, EN), kAssistant(2, 'Working on it.'), kUser(3, ZH)]), ZH)
+  })
+})
+
 describe('#40 翻译只做一次且低 effort', () => {
   const ZH_ANCHOR = '请把压缩摘要改写成中文，保留所有技术标识符和文件路径不变。'
   const EN_MD = [

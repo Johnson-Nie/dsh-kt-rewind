@@ -98,10 +98,20 @@ function isSubstantiveLanguageSample(text) {
   return proseWords >= LANGUAGE_ANCHOR_MIN_WORDS && enoughDominantChars
 }
 
-/** 语言锚点文本：从最近 3 条真实用户消息向前找最近一条足够长的，全部过短则退回最新一条。 */
+/**
+ * #49：取当前 surface 可见事件；事件无 surfaceOp 时回退全量（兼容由 messages 合成的事件）。
+ */
+function surfaceVisibleEvents(events) {
+  const list = Array.isArray(events) ? events : []
+  if (!list.some(event => event && typeof event === 'object' && event.surfaceOp !== undefined)) return list
+  const visible = new Set(currentSurfaceSeqs(list))
+  return list.filter(event => event && typeof event === 'object' && Number.isInteger(event.seq) && visible.has(event.seq))
+}
+
+/** 语言锚点文本：从当前 surface 最近 3 条真实用户消息向前找最近一条足够长的，全部过短则退回最新一条；被回滚的用户消息不作锚点。 */
 export function languageAnchorTextOf(events) {
   const samples = []
-  for (const event of Array.isArray(events) ? events : []) {
+  for (const event of surfaceVisibleEvents(events)) {
     if (!event || isSummaryEvent(event)) continue
     if (event.data?.source?.kind === MARKER_SOURCE_KIND) continue
     if (event.type !== 'user/message') continue
