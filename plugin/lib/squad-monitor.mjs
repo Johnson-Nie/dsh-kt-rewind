@@ -95,6 +95,8 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
   const lastSessionActivity = new Map()
   /** @type {Map<string, any>} member sessionId → { paused?, stalled? } */
   const memberStates = new Map()
+  /** @type {Map<string, { ids: Set<string>|null, ready: Promise<void>, startedAt: number }>} memberId → 本次 run 开始时的已完成任务基线 */
+  const runBaselines = new Map()
 
   const liveConfig = () => {
     try { return (typeof getLive === 'function' ? getLive() : undefined) || {} } catch { return {} }
@@ -156,6 +158,34 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
       toWarn(`squad-monitor: 通知队长失败：${messageOf(error)}`)
       return false
     }
+  }
+
+  /** 快照成员 run 开始时任务板上已完成任务 id（只用于识别「本次 run 新完成」的任务）。 */
+  async function snapshotCompletedBaseline(agent, memberId) {
+    let ids = null
+    try {
+      const teams = ctx?.get?.('agentTeams')
+      const root = resolveRootAgent(agent, liveAgents())
+      if (teams && typeof teams.listTasks === 'function' && root) {
+        const tasks = await teams.listTasks(root)
+        ids = new Set((tasks || []).filter((t) => t && t.status === 'completed' && t.ownerId === memberId).map((t) => t.id))
+      }
+    } catch (error) {
+      toWarn(`squad-monitor: 读取成员 ${memberId} run 开始基线失败：${messageOf(error)}`)
+    }
+    return ids
+  }
+
+  /** 成员 run 开始（agent/status 非 idle 状态）：同步登记基线占位并异步快照已完成任务。 */
+  function beginMemberRun(agent) {
+    const memberId = agent?.id
+    if (!memberId) return
+    let descendant = false
+    try { descendant = isSquadDescendant(ctx, agent) } catch { descendant = false }
+    if (!descendant) return
+    const record = { ids: null, startedAt: now(), ready: null }
+    record.ready = snapshotCompletedBaseline(agent, memberId).then((ids) => { record.ids = ids })
+    runBaselines.set(memberId, record)
   }
 
   function memberLabel(task, agents) {
@@ -241,7 +271,7 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
   }
 
   /** #46 supervisor 复查：成员 run 结束/告警时按成员最终状态行复查已完成任务，partial/blocked 则重开并通知队长。 */
-  async function recheckMemberCompletion(agent, at = now()) {
+  async function recheckMemberCompletion(agent, at = now(), baselineOverride = undefined) {
     if (!agent) return null
     let descendant = false
     try { descendant = isSquadDescendant(ctx, agent) } catch { descendant = false }
@@ -250,6 +280,16 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
     const parsed = parseMemberStatusLine(lastAssistantText(agent))
     if (!parsed) return { memberId, status: 'none', reverted: [] }
     if (parsed.status === 'done') return { memberId, status: 'done', reason: parsed.reason, reverted: [] }
+    const baseline = baselineOverride !== undefined ? baselineOverride : runBaselines.get(memberId)
+    let baselineIds = null
+    if (baseline) {
+      try { await baseline.ready } catch { /* ignore */ }
+      baselineIds = baseline.ids
+    }
+    if (!baselineIds) {
+      toWarn(`squad-monitor: 成员 ${memberId} 缺少 run 开始基线，保守跳过复查重开（只重开本次 run 新完成的任务）`)
+      return { memberId, status: parsed.status, reason: parsed.reason, reverted: [], skipped: 'no-baseline', at }
+    }
     const agents = liveAgents()
     const root = resolveRootAgent(agent, agents)
     const reverted = []
@@ -262,6 +302,7 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
       }
       for (const task of tasks || []) {
         if (!task || task.status !== 'completed' || task.ownerId !== memberId) continue
+        if (baselineIds.has(task.id)) continue // 本次 run 之前已完成，保持 completed
         try {
           await teams.updateTask(agent, { id: task.id, taskId: task.id, expectedRevision: task.revision, action: 'reopen' })
           reverted.push(task.id)
@@ -283,10 +324,14 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
   /** 成员 run 结束/告警统一入口：supervisor 复查（#46）+ 未投递 steer 清单附回执尾部（#48）。 */
   async function handleMemberRunEnd(agent, at = now()) {
     let result = null
+    const memberId = agent?.id
+    const baseline = memberId ? runBaselines.get(memberId) : undefined
     try {
-      result = await recheckMemberCompletion(agent, at)
+      result = await recheckMemberCompletion(agent, at, baseline)
     } catch (error) {
       toWarn(`squad-monitor: 成员结束复查失败：${messageOf(error)}`)
+    } finally {
+      if (memberId && baseline && runBaselines.get(memberId) === baseline) runBaselines.delete(memberId)
     }
     let notDelivered = 0
     try {
@@ -378,8 +423,14 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
     : null
   const removeAgentStatus = typeof ctx?.on === 'function'
     ? ctx.on('agent/status', (payload) => {
-      if (payload?.status !== 'idle' || !payload?.agent) return
-      void handleMemberRunEnd(payload.agent).catch((err) => toWarn(`squad-monitor: 处理 agent/status 失败：${messageOf(err)}`))
+      const agent = payload?.agent
+      const status = payload?.status
+      if (!agent || typeof status !== 'string' || !status) return
+      if (status === 'idle' || status === 'error') {
+        void handleMemberRunEnd(agent).catch((err) => toWarn(`squad-monitor: 处理 agent/status 失败：${messageOf(err)}`))
+        return
+      }
+      beginMemberRun(agent)
     })
     : null
 
