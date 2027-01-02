@@ -915,7 +915,7 @@ export function installSquadWorktrees({ ctx, getLive, warn, dataDirOf, dataDir }
         if (!answer) return decision
         // #47 回执投递且无成员在跑时扫板生成 team_hint 附在回执尾部。
         let hint = ''
-        if (!anySquadMemberRunning(ctx)) {
+        if (!anySquadMemberRunning(ctx, exec.agent)) {
           hint = buildTeamHint(await listRootTasks(ctx, exec.agent))
         }
         // #45 回执总长 ≤4KiB：把追加的 "\n\n" + team_hint 字节数作为预留传给回执组装。
