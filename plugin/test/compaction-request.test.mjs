@@ -317,3 +317,44 @@ describe('#39 请求预算不足时明确失败，不发超预算请求', () => 
     assert.equal(llm.streamCalls.length, 0, '预算不足不得发出超预算请求')
   })
 })
+
+describe('#40 翻译只做一次且低 effort', () => {
+  const ZH_ANCHOR = '请把压缩摘要改写成中文，保留所有技术标识符和文件路径不变。'
+  const EN_MD = [
+    '## Task Overview', '- Implement X', '',
+    '## Progress', '### Done', '- Completed analysis', '### In Progress', '- Coding', '### Blocked', 'None.', '',
+    '## 技术约束与决策', '- Chose option A', '',
+    '## Errors & Fixes', '- Fixed compile error', '',
+    '## Active Context', '- src/x.ts', '',
+    '## Next Steps', '- Lead dispatches member A', '',
+    '## Commitments & Constraints', '- User prefers concise',
+  ].join('\n')
+  const isTranslation = (call) => String(call.system ?? '').includes('translation-only')
+  it('单批语言不匹配：摘要 1 次 + 翻译 1 次，翻译调用带 reasoningEffort=low 与 maxTokens=2048', async (t) => {
+    const dataDir = await makeDataDir(t, 'kt-translate-single-')
+    const events = [kUser(2, ZH_ANCHOR), kAssistant(3, '已完成修改并运行测试。')]
+    const llm = makeKernelLlm(() => ({ text: EN_MD }))
+    const res = await runProgressSummary({ ctx: makeKernelCtx(llm), dataDir, sessionId: 'sess-tr-single', events, plan: { shadowedSeqs: [2, 3] } })
+    assert.equal(res.ok, true, res.error)
+    const translations = llm.streamCalls.filter(isTranslation)
+    assert.equal(translations.length, 1)
+    assert.equal(translations[0].reasoningEffort, 'low')
+    assert.equal(translations[0].maxTokens, 2048)
+    assert.equal(llm.streamCalls.length, 2)
+  })
+  it('多批语言不匹配：所有批次合并完成后只翻译 1 次', async (t) => {
+    const dataDir = await makeDataDir(t, 'kt-translate-multi-')
+    const events = [
+      kUser(2, `${ZH_ANCHOR}${'细节说明'.repeat(1500)}`),
+      kAssistant(3, 'worked '.repeat(2500)),
+    ]
+    const llm = makeKernelLlm(() => ({ text: EN_MD }))
+    const res = await runProgressSummary({ ctx: makeKernelCtx(llm), dataDir, sessionId: 'sess-tr-multi', events, plan: { shadowedSeqs: [2, 3] }, batchTokens: 2000 })
+    assert.equal(res.ok, true, res.error)
+    assert.ok(res.passes >= 2, `应拆成多批，实际 passes=${res.passes}`)
+    const translations = llm.streamCalls.filter(isTranslation)
+    assert.equal(translations.length, 1, '多批只翻译一次')
+    assert.equal(translations[0].reasoningEffort, 'low')
+    assert.equal(llm.streamCalls.length, res.passes + 1)
+  })
+})

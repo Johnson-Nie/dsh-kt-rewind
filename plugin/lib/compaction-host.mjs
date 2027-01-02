@@ -441,7 +441,7 @@ async function iterateStream(streamLike) {
  */
 export async function callSummaryModelOnce({
   llm, selection, system, user, timeoutMs, sessionId, signal,
-  label = '压缩摘要模型调用', validateSkeleton = true, maxOutputTokens,
+  label = '压缩摘要模型调用', validateSkeleton = true, maxOutputTokens, reasoningEffort,
 }) {
   const fail = (error, finish) => ({
     ok: false, error, category: classifySummaryFailure(error, signal), reason: error,
@@ -469,6 +469,7 @@ export async function callSummaryModelOnce({
           messages: [createUserMessage({ content: [{ type: 'text', text: user }], source: { kind: 'user' } })],
           system,
           purpose: 'compaction',
+          ...(typeof reasoningEffort === 'string' && reasoningEffort !== '' ? { reasoningEffort } : {}),
           ...sessionPart,
           signal: controller.signal,
         }
@@ -630,7 +631,7 @@ async function translateSummaryMarkdown({ llm, selection, markdown, targetScript
   const tr = await callSummaryModelOnce({
     llm, selection, system: prompt.system, user: prompt.user,
     timeoutMs: Math.min(limitMs, TRANSLATION_TIMEOUT_MS), sessionId, signal,
-    label: '摘要翻译调用', validateSkeleton: false,
+    label: '摘要翻译调用', validateSkeleton: false, reasoningEffort: 'low',
     maxOutputTokens: Math.min(selection.maxTokens || DEFAULT_SUMMARY_MAX_TOKENS, TRANSLATION_MAX_TOKENS),
   })
   if (signal?.aborted) return { aborted: true }
@@ -695,22 +696,9 @@ async function executeSummaryKernel({
       if (Number.isFinite(res.usage.inputTokens)) usage.inputTokens += res.usage.inputTokens
       if (Number.isFinite(res.usage.outputTokens)) usage.outputTokens += res.usage.outputTokens
     }
-    let markdown = res.text
-    if (isSummaryLanguageMismatch(userLanguageText, markdown)) {
-      const translated = await translateSummaryMarkdown({
-        llm, selection, markdown, targetScript: detectPrimaryScript(userLanguageText) ?? 'cjk', timeoutMs, sessionId, signal,
-      })
-      if (translated.aborted) return { ok: false, error: ABORT_TEXT }
-      if (translated.usage && typeof translated.usage === 'object') {
-        if (Number.isFinite(translated.usage.inputTokens)) usage.inputTokens += translated.usage.inputTokens
-        if (Number.isFinite(translated.usage.outputTokens)) usage.outputTokens += translated.usage.outputTokens
-      }
-      // 复检不过（仍不匹配）或骨架损坏 → 保留原文 fail-open，不硬失败。
-      if (translated.ok && !isSummaryLanguageMismatch(userLanguageText, translated.markdown)) markdown = translated.markdown
-    }
     passes += 1
-    // 骨架已在 callSummaryModelOnce 内统一校验（不做反馈重试循环，零额外模型调用）。
-    return { ok: true, markdown, requestBytes: request.requestBytes }
+    // 骨架已在 callSummaryModelOnce 内统一校验（不做反馈重试循环，零额外模型调用）；翻译移到全部批次合并后只做一次。
+    return { ok: true, markdown: res.text, requestBytes: request.requestBytes }
   }
 
   const baseOk = () => ({ passes, provider: selection.provider, model: selection.model, usage, maxTokens: selection.maxTokens })
@@ -828,9 +816,24 @@ async function executeSummaryKernel({
       if (!res.ok) return { ok: false, error: res.error, category: res.category }
       rolling = res.markdown
     }
-    // #35 Commitments 机械过滤：只保留能被对应说话人原文逐字支撑的引文承诺（runProgressSummary 与 summarizeEngineWithGuide 共用此内核）。
-    markdown = filterCommitments(rolling, events)
+    markdown = rolling
   }
+
+  // #40 语言不匹配兜底：全部批次合并完成后只翻译一次（低 effort）；复检不过或骨架损坏保留原文 fail-open。
+  if (markdown.trim() !== '' && isSummaryLanguageMismatch(userLanguageText, markdown)) {
+    const translated = await translateSummaryMarkdown({
+      llm, selection, markdown, targetScript: detectPrimaryScript(userLanguageText) ?? 'cjk', timeoutMs, sessionId, signal,
+    })
+    if (translated.aborted) return { ok: false, error: ABORT_TEXT, category: 'aborted' }
+    if (translated.usage && typeof translated.usage === 'object') {
+      if (Number.isFinite(translated.usage.inputTokens)) usage.inputTokens += translated.usage.inputTokens
+      if (Number.isFinite(translated.usage.outputTokens)) usage.outputTokens += translated.usage.outputTokens
+    }
+    if (translated.ok && !isSummaryLanguageMismatch(userLanguageText, translated.markdown)) markdown = translated.markdown
+  }
+
+  // #35 Commitments 机械过滤：只保留能被对应说话人原文逐字支撑的引文承诺（runProgressSummary 与 summarizeEngineWithGuide 共用此内核）。
+  if (freshHistorySeqs.length > 0) markdown = filterCommitments(markdown, events)
 
   if (markdown.trim() === '') return { ok: false, error: emptySummaryErrorText('empty-result') }
   try {
