@@ -572,3 +572,15 @@ export function shrinkOldToolResults({
     applied,
   }
 }
+
+/** 插件侧用量估算兜底（#42：无实测 usage 时喂熔断状态机并注明来源）。 */
+export function estimateSessionTokens(session, tokenMeter) {
+  if (!session) return 0
+  const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : (Array.isArray(session.events) ? session.events : [])
+  const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes : null
+  const eventAt = typeof session.eventAt === 'function' ? seq => session.eventAt(seq) : seq => events.find(e => e?.seq === seq)
+  const list = nodes ? nodes.map(eventAt).filter(Boolean) : events
+  let total = 0
+  for (const event of list) total += estimateEventTokens(tokenMeter, event)
+  return total
+}
