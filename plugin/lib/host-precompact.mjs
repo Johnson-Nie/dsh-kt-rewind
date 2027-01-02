@@ -3,13 +3,14 @@ import { readContextWindowTokens, sessionEvents, surfaceNodesOf } from './host-c
 import { MARKER_SOURCE_KIND, COMPACT_STATS_RECORD_TYPE } from './constants.mjs'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import { buildCompactionStats, countSummarizedSteps, measureSummaryTokens, pickTokensBefore, pickTokensAfter } from './compaction-stats.mjs'
-import { createPrecompactManager, measureContextTokens, measurePressureSignals, prewriteStartTokens } from './precompact.mjs'
+import { createPrecompactManager, measureContextTokens, measurePressureSignals } from './precompact.mjs'
 import { installCompactionOverride, resolveCompactionPolicy, resolveRetainBudgetTokens } from './compaction-engine.mjs'
 import { messageOf } from './errors.mjs'
 import { COMPACT_FRAMING_LINE, detectTurnState, planCompact, stripTurnFramingLines, turnFraming } from './compaction.mjs'
 import { stripTeamHint } from './squad-team-hint.mjs'
 import { buildContextPanel } from './context-panel.mjs'
 import { estimateSessionTokens, shrinkOldToolResults } from './tool-prune.mjs'
+import { shrinkBeforeSummary } from './shrink-before-summary.mjs'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { loadBreakerState, reduceCompactionBreaker, saveBreakerState } from './compaction-breaker.mjs'
 
@@ -181,7 +182,7 @@ export function createHostPrecompact(deps) {
     }
   }
 
-  async function precompactTick(agent) {
+  async function precompactTick(agent, options = {}) {
     const session = agent?.session
     if (!session) return
     const live = getLive()
@@ -243,6 +244,26 @@ export function createHostPrecompact(deps) {
     // #42：无实测 usage 时用插件估算兜底，并在熔断状态/通知里注明来源。
     if (!Number.isFinite(contextTokens)) { contextTokens = estimateSessionTokens(session, ctx.get('tokenMeter')); usageMeasured = false }
     if (!Number.isFinite(contextTokens) || contextTokens <= 0) return
+    // #44/#7：在 await resolveModelInfo 之前先用与 pre-step 相同的路由策略同步收缩旧工具结果，
+    // 保证不晚于宿主开始构建请求；autoPruneToolResults=false 或 compactReplaceNative!=true 时不收缩。
+    let shrunkBelowLine = false
+    {
+      const early = shrinkBeforeSummary({
+        session,
+        tokenMeter: ctx.get('tokenMeter'),
+        live,
+        contextWindow,
+        contextTokens,
+        route,
+        baseConfig: hostBaseConfig,
+        warn,
+      })
+      if (early.changed > 0) {
+        contextTokens = early.contextTokensAfter
+        shrunkBelowLine = early.belowTriggerAfter
+        warn(`kt-rewind: shrunk ${early.changed} old tool outputs before auto compaction (${early.saved} tokens saved)`)
+      }
+    }
     // 输出预留 O：请求头显式 maxTokens 优先；缺失时与宿主一致回退模型默认输出上限（拿不到按 0）。
     let reservedCompletionTokens = route.maxTokens ?? 0
     if (route.maxTokens === undefined && (route.provider !== '' || route.model !== '')) {
@@ -266,35 +287,30 @@ export function createHostPrecompact(deps) {
     if (!Number.isFinite(triggerTokens) || triggerTokens <= 0) return
     const sessionId = String(session.id)
     breakerTriggerBySession.set(sessionId, { budgetTokens: triggerTokens, windowTokens: contextWindow })
-    // #44：自动压缩触发前先按优先级收缩旧工具结果（两遍扫描）；估算回到预算内则本轮不触发摘要。
-    const prewriteLine = prewriteStartTokens(triggerTokens)
-    let shrunkBelowLine = false
-    if (contextTokens >= prewriteLine) {
-      try {
-        const shrink = shrinkOldToolResults({
-          session,
-          tokenMeter: ctx.get('tokenMeter'),
-          requiredSavings: Math.max(1, Math.ceil(contextTokens - prewriteLine)),
-          modelContextWindow: contextWindow,
-          keepRecent: live.toolPruneKeepRecent,
-          keepTokens: live.toolPruneKeepTokens,
-          warn,
-        })
-        if (shrink.changed > 0) {
-          const saved = Math.max(0, shrink.tokensBefore - shrink.tokensAfter)
-          contextTokens = Math.max(0, contextTokens - saved)
-          warn(`kt-rewind: shrunk ${shrink.changed} old tool outputs before auto compaction (${saved} tokens saved)`)
-          if (contextTokens < prewriteLine) shrunkBelowLine = true
-        }
-      } catch (error) {
-        warn(`kt-rewind: pre-compaction tool shrink failed: ${messageOf(error)}`)
+    // 模型默认输出预留可能让真实触发线低于路由策略线：拿到 resolveModelInfo 后再按最终策略补一次收缩。
+    if (!shrunkBelowLine && contextTokens >= triggerTokens) {
+      const refined = shrinkBeforeSummary({
+        session,
+        tokenMeter: ctx.get('tokenMeter'),
+        live,
+        contextWindow,
+        contextTokens,
+        route,
+        baseConfig: hostBaseConfig,
+        policy,
+        warn,
+      })
+      if (refined.changed > 0) {
+        contextTokens = refined.contextTokensAfter
+        shrunkBelowLine = refined.belowTriggerAfter
+        warn(`kt-rewind: shrunk ${refined.changed} old tool outputs before auto compaction (${refined.saved} tokens saved)`)
       }
     }
     // #42：实测 usage（或估算兜底）喂熔断状态机；verify 仍≥预算→挂起+用户可见通知；挂起期间不再自动触发摘要。
     const breakerResult = reduceCompactionBreaker(breakerStateOf(sessionId), { type: 'usage', tokens: contextTokens, measured: usageMeasured, budgetTokens: triggerTokens, windowTokens: contextWindow, at: Date.now() })
     saveBreaker(sessionId, breakerResult.state)
     if (breakerResult.notify && breakerResult.message) await notifyUser(agent, breakerResult.message)
-    if (breakerResult.state.phase === 'suspended' || shrunkBelowLine) return
+    if (breakerResult.state.phase === 'suspended' || shrunkBelowLine || options?.skipStart === true) return
     if (live.precompactBackground === false || live.compactReplaceNative !== true) return
     if (precompact.status(sessionId).cooldown) return
     const shadowedSeqs = (() => {

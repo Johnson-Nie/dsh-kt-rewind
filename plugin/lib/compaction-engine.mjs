@@ -6,8 +6,9 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 // 压缩引擎实例上包装 summarize；开关（compactReplaceNative）打开时用压缩指南文档生成摘要，
 // 关闭时原样调用原生 summarize。原生自动压缩、溢出恢复与 /compact 都走这个钩子。
 
-import { pruneOldToolResults, pruneOldToolResultsWithDigest, shrinkOldToolResults } from './tool-prune.mjs'
-import { measureContextTokens, prewriteStartTokens } from './precompact.mjs'
+import { pruneOldToolResults, pruneOldToolResultsWithDigest } from './tool-prune.mjs'
+import { measureContextTokens } from './precompact.mjs'
+import { readShrinkRoute, shrinkBeforeSummary } from './shrink-before-summary.mjs'
 
 const PATCH_MARK = Symbol.for('dsh-kt-rewind.compaction-engine-patch')
 
@@ -802,7 +803,8 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
       } catch (error) {
         warn(`kt-rewind: pre-step tool prune failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
       }
-      // #44：自动压缩触发前先按优先级收缩旧工具结果；估算回到预算内则本轮不触发摘要（跳过 precompactTick）。
+      // #44/#7：自动压缩触发前用统一策略收缩旧工具结果（与 host precompactTick 同一 helper/输入）；
+      // 估算回到触发线下时只跳过摘要启动，仍调用 precompactTick 刷新 breaker usage/窗口。
       let skipSummaryTick = false
       try {
         const session = payload?.agent?.session
@@ -815,37 +817,23 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
             let contextTokens
             if (measured && Number.isFinite(measured.tokens)) contextTokens = measured.tokens
             else if (measured && Number.isFinite(measured.projectedTokens)) contextTokens = measured.projectedTokens
-            const policy = resolveCompactionPolicy({
-              thresholdTokens: live.compactThresholdTokens,
-              thresholdPercent: live.compactThresholdPercent,
-              contextWindow,
-              reservedCompletionTokens: 0,
-              baseConfig: hostBaseConfig(),
+            const shrink = shrinkBeforeSummary({
+              session, tokenMeter: meter, live, contextWindow, contextTokens,
+              route: readShrinkRoute(session), baseConfig: hostBaseConfig(), warn,
             })
-            const triggerTokens = policy.effectiveThresholdTokens
-            const prewriteLine = Number.isFinite(triggerTokens) && triggerTokens > 0 ? prewriteStartTokens(triggerTokens) : NaN
-            if (Number.isFinite(contextTokens) && Number.isFinite(prewriteLine) && contextTokens >= prewriteLine) {
-              const shrink = shrinkOldToolResults({
-                session, tokenMeter: meter, requiredSavings: Math.max(1, Math.ceil(contextTokens - prewriteLine)), modelContextWindow: contextWindow,
-                keepRecent: live.toolPruneKeepRecent, keepTokens: live.toolPruneKeepTokens, warn,
-              })
-              if (shrink.changed > 0) {
-                const saved = Math.max(0, shrink.tokensBefore - shrink.tokensAfter)
-                warn(`kt-rewind: shrunk ${shrink.changed} old tool outputs before auto compaction (${saved} tokens saved)`)
-                if (Math.max(0, contextTokens - saved) < prewriteLine) skipSummaryTick = true
-              }
+            if (shrink.changed > 0) {
+              warn(`kt-rewind: shrunk ${shrink.changed} old tool outputs before auto compaction (${shrink.saved} tokens saved)`)
+              if (shrink.belowTriggerAfter) skipSummaryTick = true
             }
           }
         }
       } catch (error) {
         warn(`kt-rewind: pre-step tool shrink failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
       }
-      if (!skipSummaryTick) {
-        try {
-          const pending = precompactTick?.(payload?.agent)
-          if (pending && typeof pending.then === 'function') pending.catch(() => { /* 预写后台草稿绝不阻塞主对话 */ })
-        } catch { /* 预写后台草稿绝不阻塞主对话 */ }
-      }
+      try {
+        const pending = precompactTick?.(payload?.agent, { skipStart: skipSummaryTick })
+        if (pending && typeof pending.then === 'function') pending.catch(() => { /* 预写后台草稿绝不阻塞主对话 */ })
+      } catch { /* 预写后台草稿绝不阻塞主对话 */ }
       return typeof next === 'function' ? next() : undefined
     }, { prepend: true })
   } catch {
