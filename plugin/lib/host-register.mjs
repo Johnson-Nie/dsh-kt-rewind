@@ -315,7 +315,12 @@ export async function registerHostSurface(deps) {
             if (!squadBoardHost || typeof squadBoardHost.getLiveSnapshot !== 'function') return { ok: false, error: '小队 Live board 服务不可用' }
             try {
               const snapshot = squadBoardHost.getLiveSnapshot(typeof op.sessionId === 'string' ? op.sessionId : undefined)
-              return { ok: true, json: JSON.stringify({ snapshot: snapshot ?? null }) }
+              // #54：附上可切换的小队根列表（旧 snapshot 字段保持不变）；显式命中的旧只读根也纳入列表。
+              const rootId = snapshot && typeof snapshot.rootSessionId === 'string' ? snapshot.rootSessionId : ''
+              const roots = typeof squadBoardHost.listRoots === 'function'
+                ? squadBoardHost.listRoots(rootId === '' ? [] : [rootId])
+                : undefined
+              return { ok: true, json: JSON.stringify({ snapshot: snapshot ?? null, roots }) }
             } catch (error) {
               return { ok: false, error: messageOf(error) }
             }

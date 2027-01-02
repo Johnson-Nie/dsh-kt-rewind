@@ -83,31 +83,99 @@
             : createElement('div', { className: 'kt-r-squad-none' }, '暂无验证记录'))
       }
 
+      function squadRootOptionLabel(root) {
+        var title = squadText(root.title || squadShortId(root.sessionId), 40) || squadShortId(root.sessionId)
+        var runLabel = typeof root.runningMembers === 'number' && root.runningMembers > 0
+          ? root.runningMembers + ' 人运行中'
+          : (root.running === true ? '队长运行中' : '无成员运行')
+        var taskLabel = (typeof root.taskCount === 'number' ? root.taskCount : 0) + ' 任务'
+        var accessLabel = squadRootReadOnly(root) === true ? '只读' : '可操作'
+        return title + ' · ' + runLabel + ' · ' + taskLabel + ' · ' + accessLabel
+      }
+
+      /** 小队根会话切换器（#54）：列出可切换的小队根，标注运行中成员数/任务数/读写态。 */
+      function renderSquadRootSwitcher(roots, selectedId, onSelect) {
+        var list = sortSquadRoots(roots)
+        if (list.length === 0) return null
+        return createElement('select', {
+          className: 'kt-r-input kt-r-squad-switch',
+          'aria-label': '切换小队会话',
+          title: '切换小队会话',
+          'data-squad-switcher': 'true',
+          value: selectedId || '',
+          style: { marginLeft: 'auto', maxWidth: '240px', minWidth: '120px', height: '28px', fontSize: '12px', padding: '0 8px' },
+          onChange: function (event) {
+            var value = event && event.target ? String(event.target.value || '') : ''
+            if (value !== '' && typeof onSelect === 'function') onSelect(value)
+          },
+        }, list.map(function (root) {
+          return createElement('option', { key: 'squad-root-' + root.sessionId, value: root.sessionId, 'data-squad-root-option': root.sessionId }, squadRootOptionLabel(root))
+        }))
+      }
+
       function SquadBoardPanel() {
         var listState = useSquadBoardListState()
+        var activeId = runtime._activeSessionId ? String(runtime._activeSessionId) : ''
         var picked = pickSquadSession(listState, runtime._activeSessionId)
         var queryPair = useState({ status: 'loading', snapshot: null, error: '' })
         var query = queryPair[0]
         var setQuery = queryPair[1]
+        var rootsPair = useState(null)
+        var hostRoots = rootsPair[0]
+        var setHostRoots = rootsPair[1]
+        var manualPair = useState('')
+        var manualId = manualPair[0]
+        var setManualId = manualPair[1]
         var pollRef = useRef(null)
         var messagePair = useState(squadDirectIdleState(''))
         var messageState = messagePair[0]
         var setMessageState = messagePair[1]
+        // #54：默认选当前活跃小队根；手动选择优先，所选根消失后回退默认。
+        var selectedId = selectSquadRoot(hostRoots, {
+          manualSessionId: manualId,
+          activeSessionId: activeId,
+          fallbackSessionId: activeId,
+        })
+        var selectedRef = useRef('')
+        selectedRef.current = selectedId
+        var requestedRef = useRef(null)
+        var inFlightRef = useRef(false)
+        var dirtyRef = useRef(false)
         var querySnapshot = squadSnapshotUsable(query && query.snapshot) ? query.snapshot : null
-        var vm = buildSquadBoardViewModel(querySnapshot || (picked ? picked.snapshot : null), {
+        var selectedRoot = null
+        if (Array.isArray(hostRoots) && selectedId !== '') {
+          selectedRoot = hostRoots.filter(function (root) { return root && root.sessionId === selectedId })[0] || null
+        }
+        var matchedSnapshot = null
+        if (querySnapshot) {
+          if (hostRoots === null || selectedId === '' || String(querySnapshot.rootSessionId || '') === selectedId) matchedSnapshot = querySnapshot
+        }
+        var pickedSnapshot = picked && squadSnapshotUsable(picked.snapshot) && (hostRoots === null || picked.sessionId === selectedId)
+          ? picked.snapshot
+          : null
+        var displaySnapshot = matchedSnapshot || pickedSnapshot
+        var rootAccess = selectedRoot ? squadRootReadOnly(selectedRoot) : undefined
+        var vm = buildSquadBoardViewModel(displaySnapshot, {
           now: Date.now(),
-          sessionTitle: querySnapshot ? (querySnapshot.rootTitle || '') : (picked ? picked.title : ''),
+          sessionTitle: selectedRoot && selectedRoot.title
+            ? selectedRoot.title
+            : (matchedSnapshot ? (matchedSnapshot.rootTitle || '') : (picked ? picked.title : '')),
+          readOnly: rootAccess,
         })
         var sessionId = vm.header.sessionId
+        var effectiveStatus = query.status
+        if (Array.isArray(hostRoots) && selectedId !== '' && !vm.hasSquad && query.status !== 'error') effectiveStatus = 'loading'
         useEffect(function () {
           var cancelled = false
-          var inFlight = false
           function pollNow() {
-            if (cancelled || inFlight) return
-            inFlight = true
+            if (cancelled) return
+            if (inFlightRef.current) { dirtyRef.current = true; return }
+            inFlightRef.current = true
+            dirtyRef.current = false
+            var targetId = selectedRef.current || ''
+            requestedRef.current = targetId
             var payload = { op: 'squadBoardGet' }
-            var activeId = runtime._activeSessionId
-            if (activeId) payload.sessionId = String(activeId)
+            if (targetId) payload.sessionId = targetId
             var request
             try {
               request = callTidy('tidyCall', [JSON.stringify(payload)])
@@ -126,6 +194,8 @@
               }
               var data = parsed.data && typeof parsed.data === 'object' ? parsed.data : {}
               var snapshot = data.snapshot && typeof data.snapshot === 'object' ? data.snapshot : null
+              var roots = Array.isArray(data.roots) ? data.roots : null
+              setHostRoots(roots)
               setQuery({ status: 'ok', snapshot: snapshot, error: '' })
             }, function (caught) {
               if (cancelled) return
@@ -133,25 +203,44 @@
               setQuery(function (previous) {
                 return { status: 'error', snapshot: previous && squadSnapshotUsable(previous.snapshot) ? previous.snapshot : null, error: reason }
               })
-            }).then(function () { inFlight = false })
+            }).then(function () {
+              inFlightRef.current = false
+              if (!cancelled && dirtyRef.current) {
+                dirtyRef.current = false
+                pollNow()
+              }
+            })
           }
           pollRef.current = pollNow
           pollNow()
           var timer = setInterval(pollNow, SQUAD_BOARD_POLL_MS)
           return function () {
             cancelled = true
+            inFlightRef.current = false
+            dirtyRef.current = false
             if (pollRef.current === pollNow) pollRef.current = null
             if (timer !== undefined && timer !== null) clearInterval(timer)
           }
         }, [])
+        useEffect(function () {
+          if (selectedId === '') return
+          if (typeof pollRef.current !== 'function') return
+          if (requestedRef.current === selectedId) return
+          pollRef.current()
+        }, [selectedId])
+        useEffect(function () {
+          if (manualId !== '' && Array.isArray(hostRoots) && !hostRoots.some(function (root) { return root && root.sessionId === manualId })) {
+            setManualId('')
+          }
+        }, [hostRoots, manualId])
         useEffect(function () { setMessageState(squadDirectIdleState('')) }, [sessionId])
         if (!vm.hasSquad) {
-          if (query.status === 'loading') {
+          if (effectiveStatus === 'loading') {
             return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-loading': 'true' },
               createElement('div', { className: 'kt-r-empty' },
                 createElement('div', { className: 'kt-r-empty-desc' }, '正在读取小队状态…')))
           }
-          if (query.status === 'error') {
+          if (effectiveStatus === 'error') {
             return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-unavailable': 'true' },
               createElement('div', { className: 'kt-r-empty' },
                 createElement('div', { className: 'kt-r-empty-title' }, '小队状态暂时不可用'),
@@ -164,10 +253,11 @@
         }
         var ui = {
           message: messageState,
-          onOpen: function (member) { setMessageState(squadDirectOpen(member)) },
+          onOpen: function (member) { if (vm.readOnly !== true) setMessageState(squadDirectOpen(member)) },
           onDraft: function (value) { setMessageState(function (previous) { return squadDirectDraft(previous, value) }) },
           onCancel: function () { setMessageState(squadDirectIdleState('')) },
           onSubmit: function () {
+            if (vm.readOnly === true) return
             if (messageState.sending === true) return
             setMessageState(squadDirectSending(messageState))
             submitSquadDirectMessage(messageState, vm.header.sessionId, sendSquadDirectMessage).then(function (outcome) {
@@ -176,13 +266,20 @@
             })
           },
         }
-        return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-session': vm.header.sessionId },
+        return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-session': vm.header.sessionId, 'data-squad-readonly': vm.readOnly ? 'true' : 'false' },
           createElement('div', { className: 'kt-r-squad-head' },
             createElement('div', { className: 'kt-r-squad-title', title: vm.header.sessionId }, vm.header.title),
-            createElement('span', { className: 'kt-r-badge kt-r-badge-neutral' }, vm.header.readOnlyLabel),
+            createElement('span', {
+              className: 'kt-r-badge kt-r-badge-' + (vm.operable ? 'good' : 'neutral'),
+              'data-squad-access': vm.operable ? 'operable' : (vm.readOnly ? 'readonly' : 'legacy'),
+            }, vm.header.readOnlyLabel),
             vm.header.updatedLabel
               ? createElement('span', { className: 'kt-r-squad-updated' }, vm.header.updatedLabel)
-              : null),
+              : null,
+            renderSquadRootSwitcher(hostRoots, selectedId, function (nextId) {
+              setManualId(nextId)
+              setMessageState(squadDirectIdleState(''))
+            })),
           createElement('div', { className: 'kt-r-squad-grid' },
             renderSquadMembersColumn(createElement, vm, ui),
             renderSquadTasksColumn(vm),

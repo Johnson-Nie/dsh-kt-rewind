@@ -368,3 +368,38 @@ test('#10 monitor 徽标：paused/stalled 在成员行显示简短异常徽标�
   assert.equal(core.squadMonitorBadgeOf(''), null)
   assert.equal(core.squadMonitorBadgeOf(undefined), null)
 })
+
+test('#54 buildSquadBoardViewModel 读写态：只读禁发直连并说明；可操作可发；旧宿主省略保持兼容', () => {
+  const h = (type, props, ...children) => ({ type, props: props || {}, children: children.flat() })
+
+  // 只读旧会话：徽标只读、所有成员禁发、成员栏给出切换说明。
+  const readOnlyVm = core.buildSquadBoardViewModel(sampleSnapshot(), { now: NOW, readOnly: true })
+  assert.equal(readOnlyVm.header.readOnlyLabel, '只读')
+  assert.equal(readOnlyVm.readOnly, true)
+  assert.equal(readOnlyVm.operable, false)
+  assert.deepEqual(readOnlyVm.columns.members.map(member => member.canMessage), [false, false, false, false])
+  const readOnlyTree = core.renderSquadMembersColumn(h, readOnlyVm, { message: core.squadDirectIdleState('') })
+  const hint = findAll(readOnlyTree, node => node.props && node.props['data-squad-readonly-hint'] === 'true')
+  assert.equal(hint.length, 1)
+  assert.match(textOf(hint[0]), /只读会话：切换到可操作的小队后可给成员发消息/u)
+  assert.equal(findAll(readOnlyTree, node => node.props && typeof node.props.className === 'string' && node.props.className.includes('kt-r-squad-msg-open')).length, 0)
+
+  // 可操作活跃小队：徽标可操作、成员可发消息、没有只读说明。
+  const operableVm = core.buildSquadBoardViewModel(sampleSnapshot(), { now: NOW, readOnly: false })
+  assert.equal(operableVm.header.readOnlyLabel, '可操作')
+  assert.equal(operableVm.readOnly, false)
+  assert.equal(operableVm.operable, true)
+  assert.deepEqual(operableVm.columns.members.map(member => member.canMessage), [false, true, true, true])
+  const operableTree = core.renderSquadMembersColumn(h, operableVm, { message: core.squadDirectIdleState('') })
+  assert.equal(findAll(operableTree, node => node.props && node.props['data-squad-readonly-hint'] !== undefined).length, 0)
+  assert.equal(findAll(operableTree, node => node.props && typeof node.props.className === 'string' && node.props.className.includes('kt-r-squad-msg-open')).length, 3)
+
+  // 旧宿主（响应不带 roots/readOnly）：保留旧徽标与旧行为，不误伤直连入口。
+  const legacyVm = core.buildSquadBoardViewModel(sampleSnapshot(), { now: NOW })
+  assert.equal(legacyVm.header.readOnlyLabel, '只读')
+  assert.equal(legacyVm.readOnly, false)
+  assert.equal(legacyVm.operable, false)
+  assert.deepEqual(legacyVm.columns.members.map(member => member.canMessage), [false, true, true, true])
+  const legacyTree = core.renderSquadMembersColumn(h, legacyVm, { message: core.squadDirectIdleState('') })
+  assert.equal(findAll(legacyTree, node => node.props && node.props['data-squad-readonly-hint'] !== undefined).length, 0)
+})

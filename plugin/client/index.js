@@ -2244,9 +2244,75 @@
         return { sessionId: chosen.sessionId, title: chosen.title, updatedAt: chosen.updatedAt, snapshot: chosen.snapshot }
       }
 
+      function squadRootRunningMembers(root) {
+        return Boolean(root && typeof root.runningMembers === 'number' && isFinite(root.runningMembers) && root.runningMembers > 0)
+      }
+
+      /** 小队根是否处于活跃态：队长在跑或有成员在跑（只读旧根不算活跃）。 */
+      function squadRootIsActive(root) {
+        return Boolean(root && (root.running === true || root.hasRunningMembers === true || squadRootRunningMembers(root)))
+      }
+
+      /** 小队根读写态：true 只读 / false 可操作 / undefined 宿主未提供（旧宿主）。 */
+      function squadRootReadOnly(root) {
+        if (!root || typeof root !== 'object') return undefined
+        if (root.readOnly === true || root.readOnly === false) return root.readOnly
+        if (root.operable === true || root.operable === false) return !root.operable
+        return undefined
+      }
+
+      /** 归一化按「有成员/队长在跑优先、最近活动其次」排序（与宿主 listRoots 同口径）。 */
+      function sortSquadRoots(roots) {
+        var list = squadArray(roots).filter(function (root) {
+          return root && typeof root === 'object' && typeof root.sessionId === 'string' && root.sessionId !== ''
+        }).slice()
+        list.sort(function (a, b) {
+          var activeA = squadRootIsActive(a) ? 1 : 0
+          var activeB = squadRootIsActive(b) ? 1 : 0
+          if (activeA !== activeB) return activeB - activeA
+          var atA = typeof a.lastActivityAt === 'number' && isFinite(a.lastActivityAt) ? a.lastActivityAt : 0
+          var atB = typeof b.lastActivityAt === 'number' && isFinite(b.lastActivityAt) ? b.lastActivityAt : 0
+          if (atA !== atB) return atB - atA
+          if (a.sessionId === b.sessionId) return 0
+          return a.sessionId < b.sessionId ? -1 : 1
+        })
+        return list
+      }
+
+      /**
+       * 选出面板应展示的小队根（#54）。
+       * - 手动选择且该根仍在列表 → 保持手动选择；
+       * - roots 不是数组（旧宿主不返回 roots）→ 回退 fallbackSessionId（保持旧行为）；
+       * - 当前 activeSessionId 本身是小队根：可操作则用它；只读/已关闭且另有可操作根 → 切到最优可操作根；
+       * - active 不是小队根/缺失 → 选最优根（有成员在跑优先、其次最近活动）。
+       */
+      function selectSquadRoot(roots, options) {
+        var opts = options && typeof options === 'object' ? options : {}
+        var fallback = typeof opts.fallbackSessionId === 'string' ? opts.fallbackSessionId : ''
+        if (!Array.isArray(roots)) return fallback
+        var list = sortSquadRoots(roots)
+        if (list.length === 0) return ''
+        var manual = typeof opts.manualSessionId === 'string' ? opts.manualSessionId : ''
+        if (manual !== '' && list.some(function (root) { return root.sessionId === manual })) return manual
+        var activeId = typeof opts.activeSessionId === 'string' ? opts.activeSessionId : ''
+        var activeRoot = null
+        if (activeId !== '') activeRoot = list.filter(function (root) { return root.sessionId === activeId })[0] || null
+        if (activeRoot) {
+          if (squadRootReadOnly(activeRoot) !== true) return activeRoot.sessionId
+          var better = list.filter(function (root) {
+            return root.sessionId !== activeRoot.sessionId && squadRootReadOnly(root) !== true
+          })[0]
+          if (better) return better.sessionId
+          return activeRoot.sessionId
+        }
+        return list[0].sessionId
+      }
+
       function squadEmptyViewModel() {
         return {
           hasSquad: false,
+          readOnly: false,
+          operable: false,
           emptyTitle: SQUAD_EMPTY_TITLE,
           emptyDesc: SQUAD_EMPTY_DESC,
           header: { sessionId: '', title: '', updatedLabel: '', readOnlyLabel: '只读' },
@@ -2326,11 +2392,15 @@
             messageNode ? createElement('div', { className: 'kt-r-squad-msgwrap' }, messageNode) : null)
         })
         var notice = message.notice ? createElement('div', { className: 'kt-r-squad-msg-notice', role: 'status' }, message.notice) : null
+        var readOnlyHint = vm.readOnly === true
+          ? createElement('div', { className: 'kt-r-squad-none', 'data-squad-readonly-hint': 'true' }, '只读会话：切换到可操作的小队后可给成员发消息')
+          : null
         return createElement('section', { key: 'squad-col-members', className: 'kt-r-card kt-r-squad-col', 'aria-label': '成员' },
           createElement('div', { className: 'kt-r-card-head' },
             createElement('div', { className: 'kt-r-card-title' }, '成员'),
             createElement('span', { className: 'kt-r-squad-count' }, String(vm.summary.members))),
           notice,
+          readOnlyHint,
           rows.length > 0
             ? createElement('div', { className: 'kt-r-squad-list' }, rows)
             : createElement('div', { className: 'kt-r-squad-none' }, '暂无成员'))
@@ -2340,11 +2410,15 @@
       /**
        * projection.squad → 三栏只读 view-model。
        * @param {any} snapshot
-       * @param {{ now?: number, sessionTitle?: string }} [options]
+       * @param {{ now?: number, sessionTitle?: string, readOnly?: boolean }} [options]
+       *   readOnly：true 只读（禁发直连）/ false 可操作（可发直连）/ 省略 旧宿主兼容态（徽标只读、行为不变）。
        */
       function buildSquadBoardViewModel(snapshot, options) {
         if (squadIsEmptySnapshot(snapshot)) return squadEmptyViewModel()
         var opts = options || {}
+        var access = opts.readOnly === true || opts.readOnly === false ? opts.readOnly : null
+        var readOnlyMode = access === true
+        var operableMode = access === false
         var now = typeof opts.now === 'number' && isFinite(opts.now) ? opts.now : Date.now()
         var rawMembers = squadArray(snapshot.members).filter(function (member) { return member && typeof member === 'object' })
         var rawTasks = squadArray(snapshot.board.tasks).filter(function (task) { return task && typeof task === 'object' && typeof task.id === 'string' })
@@ -2377,7 +2451,7 @@
             activityLabel: formatSquadRelativeTime(member.recentAt, now),
             monitorStatus: monitorStatus,
             monitorBadge: squadMonitorBadgeOf(monitorStatus),
-            canMessage: role !== 'lead' && id !== '',
+            canMessage: role !== 'lead' && id !== '' && access !== true,
             messageAriaLabel: '给成员 ' + name + ' 发消息',
           }
         })
@@ -2465,13 +2539,15 @@
         var updatedAt = typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : 0
         return {
           hasSquad: true,
+          readOnly: readOnlyMode,
+          operable: operableMode,
           emptyTitle: '',
           emptyDesc: '',
           header: {
             sessionId: String(snapshot.rootSessionId || ''),
             title: squadText(opts.sessionTitle || snapshot.rootTitle || squadShortId(snapshot.rootSessionId || ''), 60) || '小队',
             updatedLabel: updatedAt > 0 ? '更新于 ' + formatSquadRelativeTime(updatedAt, now) : '',
-            readOnlyLabel: '只读',
+            readOnlyLabel: operableMode ? '可操作' : '只读',
           },
           summary: { members: members.length, tasks: tasks.length, ledger: ledger.length, green: greenCount, red: redCount },
           board: {
@@ -9154,31 +9230,99 @@
             : createElement('div', { className: 'kt-r-squad-none' }, '暂无验证记录'))
       }
 
+      function squadRootOptionLabel(root) {
+        var title = squadText(root.title || squadShortId(root.sessionId), 40) || squadShortId(root.sessionId)
+        var runLabel = typeof root.runningMembers === 'number' && root.runningMembers > 0
+          ? root.runningMembers + ' 人运行中'
+          : (root.running === true ? '队长运行中' : '无成员运行')
+        var taskLabel = (typeof root.taskCount === 'number' ? root.taskCount : 0) + ' 任务'
+        var accessLabel = squadRootReadOnly(root) === true ? '只读' : '可操作'
+        return title + ' · ' + runLabel + ' · ' + taskLabel + ' · ' + accessLabel
+      }
+
+      /** 小队根会话切换器（#54）：列出可切换的小队根，标注运行中成员数/任务数/读写态。 */
+      function renderSquadRootSwitcher(roots, selectedId, onSelect) {
+        var list = sortSquadRoots(roots)
+        if (list.length === 0) return null
+        return createElement('select', {
+          className: 'kt-r-input kt-r-squad-switch',
+          'aria-label': '切换小队会话',
+          title: '切换小队会话',
+          'data-squad-switcher': 'true',
+          value: selectedId || '',
+          style: { marginLeft: 'auto', maxWidth: '240px', minWidth: '120px', height: '28px', fontSize: '12px', padding: '0 8px' },
+          onChange: function (event) {
+            var value = event && event.target ? String(event.target.value || '') : ''
+            if (value !== '' && typeof onSelect === 'function') onSelect(value)
+          },
+        }, list.map(function (root) {
+          return createElement('option', { key: 'squad-root-' + root.sessionId, value: root.sessionId, 'data-squad-root-option': root.sessionId }, squadRootOptionLabel(root))
+        }))
+      }
+
       function SquadBoardPanel() {
         var listState = useSquadBoardListState()
+        var activeId = runtime._activeSessionId ? String(runtime._activeSessionId) : ''
         var picked = pickSquadSession(listState, runtime._activeSessionId)
         var queryPair = useState({ status: 'loading', snapshot: null, error: '' })
         var query = queryPair[0]
         var setQuery = queryPair[1]
+        var rootsPair = useState(null)
+        var hostRoots = rootsPair[0]
+        var setHostRoots = rootsPair[1]
+        var manualPair = useState('')
+        var manualId = manualPair[0]
+        var setManualId = manualPair[1]
         var pollRef = useRef(null)
         var messagePair = useState(squadDirectIdleState(''))
         var messageState = messagePair[0]
         var setMessageState = messagePair[1]
+        // #54：默认选当前活跃小队根；手动选择优先，所选根消失后回退默认。
+        var selectedId = selectSquadRoot(hostRoots, {
+          manualSessionId: manualId,
+          activeSessionId: activeId,
+          fallbackSessionId: activeId,
+        })
+        var selectedRef = useRef('')
+        selectedRef.current = selectedId
+        var requestedRef = useRef(null)
+        var inFlightRef = useRef(false)
+        var dirtyRef = useRef(false)
         var querySnapshot = squadSnapshotUsable(query && query.snapshot) ? query.snapshot : null
-        var vm = buildSquadBoardViewModel(querySnapshot || (picked ? picked.snapshot : null), {
+        var selectedRoot = null
+        if (Array.isArray(hostRoots) && selectedId !== '') {
+          selectedRoot = hostRoots.filter(function (root) { return root && root.sessionId === selectedId })[0] || null
+        }
+        var matchedSnapshot = null
+        if (querySnapshot) {
+          if (hostRoots === null || selectedId === '' || String(querySnapshot.rootSessionId || '') === selectedId) matchedSnapshot = querySnapshot
+        }
+        var pickedSnapshot = picked && squadSnapshotUsable(picked.snapshot) && (hostRoots === null || picked.sessionId === selectedId)
+          ? picked.snapshot
+          : null
+        var displaySnapshot = matchedSnapshot || pickedSnapshot
+        var rootAccess = selectedRoot ? squadRootReadOnly(selectedRoot) : undefined
+        var vm = buildSquadBoardViewModel(displaySnapshot, {
           now: Date.now(),
-          sessionTitle: querySnapshot ? (querySnapshot.rootTitle || '') : (picked ? picked.title : ''),
+          sessionTitle: selectedRoot && selectedRoot.title
+            ? selectedRoot.title
+            : (matchedSnapshot ? (matchedSnapshot.rootTitle || '') : (picked ? picked.title : '')),
+          readOnly: rootAccess,
         })
         var sessionId = vm.header.sessionId
+        var effectiveStatus = query.status
+        if (Array.isArray(hostRoots) && selectedId !== '' && !vm.hasSquad && query.status !== 'error') effectiveStatus = 'loading'
         useEffect(function () {
           var cancelled = false
-          var inFlight = false
           function pollNow() {
-            if (cancelled || inFlight) return
-            inFlight = true
+            if (cancelled) return
+            if (inFlightRef.current) { dirtyRef.current = true; return }
+            inFlightRef.current = true
+            dirtyRef.current = false
+            var targetId = selectedRef.current || ''
+            requestedRef.current = targetId
             var payload = { op: 'squadBoardGet' }
-            var activeId = runtime._activeSessionId
-            if (activeId) payload.sessionId = String(activeId)
+            if (targetId) payload.sessionId = targetId
             var request
             try {
               request = callTidy('tidyCall', [JSON.stringify(payload)])
@@ -9197,6 +9341,8 @@
               }
               var data = parsed.data && typeof parsed.data === 'object' ? parsed.data : {}
               var snapshot = data.snapshot && typeof data.snapshot === 'object' ? data.snapshot : null
+              var roots = Array.isArray(data.roots) ? data.roots : null
+              setHostRoots(roots)
               setQuery({ status: 'ok', snapshot: snapshot, error: '' })
             }, function (caught) {
               if (cancelled) return
@@ -9204,25 +9350,44 @@
               setQuery(function (previous) {
                 return { status: 'error', snapshot: previous && squadSnapshotUsable(previous.snapshot) ? previous.snapshot : null, error: reason }
               })
-            }).then(function () { inFlight = false })
+            }).then(function () {
+              inFlightRef.current = false
+              if (!cancelled && dirtyRef.current) {
+                dirtyRef.current = false
+                pollNow()
+              }
+            })
           }
           pollRef.current = pollNow
           pollNow()
           var timer = setInterval(pollNow, SQUAD_BOARD_POLL_MS)
           return function () {
             cancelled = true
+            inFlightRef.current = false
+            dirtyRef.current = false
             if (pollRef.current === pollNow) pollRef.current = null
             if (timer !== undefined && timer !== null) clearInterval(timer)
           }
         }, [])
+        useEffect(function () {
+          if (selectedId === '') return
+          if (typeof pollRef.current !== 'function') return
+          if (requestedRef.current === selectedId) return
+          pollRef.current()
+        }, [selectedId])
+        useEffect(function () {
+          if (manualId !== '' && Array.isArray(hostRoots) && !hostRoots.some(function (root) { return root && root.sessionId === manualId })) {
+            setManualId('')
+          }
+        }, [hostRoots, manualId])
         useEffect(function () { setMessageState(squadDirectIdleState('')) }, [sessionId])
         if (!vm.hasSquad) {
-          if (query.status === 'loading') {
+          if (effectiveStatus === 'loading') {
             return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-loading': 'true' },
               createElement('div', { className: 'kt-r-empty' },
                 createElement('div', { className: 'kt-r-empty-desc' }, '正在读取小队状态…')))
           }
-          if (query.status === 'error') {
+          if (effectiveStatus === 'error') {
             return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-unavailable': 'true' },
               createElement('div', { className: 'kt-r-empty' },
                 createElement('div', { className: 'kt-r-empty-title' }, '小队状态暂时不可用'),
@@ -9235,10 +9400,11 @@
         }
         var ui = {
           message: messageState,
-          onOpen: function (member) { setMessageState(squadDirectOpen(member)) },
+          onOpen: function (member) { if (vm.readOnly !== true) setMessageState(squadDirectOpen(member)) },
           onDraft: function (value) { setMessageState(function (previous) { return squadDirectDraft(previous, value) }) },
           onCancel: function () { setMessageState(squadDirectIdleState('')) },
           onSubmit: function () {
+            if (vm.readOnly === true) return
             if (messageState.sending === true) return
             setMessageState(squadDirectSending(messageState))
             submitSquadDirectMessage(messageState, vm.header.sessionId, sendSquadDirectMessage).then(function (outcome) {
@@ -9247,13 +9413,20 @@
             })
           },
         }
-        return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-session': vm.header.sessionId },
+        return createElement('div', { className: 'kt-r-panel kt-r-squad', 'data-squad-session': vm.header.sessionId, 'data-squad-readonly': vm.readOnly ? 'true' : 'false' },
           createElement('div', { className: 'kt-r-squad-head' },
             createElement('div', { className: 'kt-r-squad-title', title: vm.header.sessionId }, vm.header.title),
-            createElement('span', { className: 'kt-r-badge kt-r-badge-neutral' }, vm.header.readOnlyLabel),
+            createElement('span', {
+              className: 'kt-r-badge kt-r-badge-' + (vm.operable ? 'good' : 'neutral'),
+              'data-squad-access': vm.operable ? 'operable' : (vm.readOnly ? 'readonly' : 'legacy'),
+            }, vm.header.readOnlyLabel),
             vm.header.updatedLabel
               ? createElement('span', { className: 'kt-r-squad-updated' }, vm.header.updatedLabel)
-              : null),
+              : null,
+            renderSquadRootSwitcher(hostRoots, selectedId, function (nextId) {
+              setManualId(nextId)
+              setMessageState(squadDirectIdleState(''))
+            })),
           createElement('div', { className: 'kt-r-squad-grid' },
             renderSquadMembersColumn(createElement, vm, ui),
             renderSquadTasksColumn(vm),
