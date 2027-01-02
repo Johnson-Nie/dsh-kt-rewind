@@ -76,9 +76,50 @@ export function latestUserTextOf(events) {
   return latest === null ? '' : latest.text
 }
 
-/** 最新真实用户消息前 200 字节，作为摘要语言锚点。 */
+/** 语言锚点最多回看的最近真实用户消息条数。 */
+const LANGUAGE_ANCHOR_LOOKBACK = 3
+// 短回复阈值：prose 词数 < 2，或主导文字字符数低于下限（拉丁 < 8、CJK < 4，按信息密度区分）
+// 的短回复（如 ok / continue / go on / 继续）不足以判断会话语言，跳过它向前回看。
+const LANGUAGE_ANCHOR_MIN_LATIN_CHARS = 8
+const LANGUAGE_ANCHOR_MIN_CJK_CHARS = 4
+const LANGUAGE_ANCHOR_MIN_WORDS = 2
+
+function isSubstantiveLanguageSample(text) {
+  const sample = String(text ?? '').trim()
+  if (sample === '') return false
+  const cjkChars = (sample.match(/[\u3400-\u9fff\uf900-\ufaff]/gu) ?? []).length
+  const latinWords = sample.match(/[A-Za-z][A-Za-z0-9'_-]*/g) ?? []
+  const latinChars = (sample.match(/[A-Za-z]/g) ?? []).length
+  const dominantIsCjk = cjkChars >= latinChars
+  const enoughDominantChars = dominantIsCjk ? cjkChars >= LANGUAGE_ANCHOR_MIN_CJK_CHARS : latinChars >= LANGUAGE_ANCHOR_MIN_LATIN_CHARS
+  const proseWords = latinWords.length + cjkChars
+  return proseWords >= LANGUAGE_ANCHOR_MIN_WORDS && enoughDominantChars
+}
+
+/** 语言锚点文本：从最近 3 条真实用户消息向前找最近一条足够长的，全部过短则退回最新一条。 */
+export function languageAnchorTextOf(events) {
+  const samples = []
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || isSummaryEvent(event)) continue
+    if (event.data?.source?.kind === MARKER_SOURCE_KIND) continue
+    if (event.type !== 'user/message') continue
+    if (event.data?.source?.kind !== 'user') continue
+    const text = visibleTextFromContent(messageContentOf(event)).trim()
+    if (text === '') continue
+    const seq = Number.isInteger(event.seq) ? event.seq : -1
+    samples.push({ seq, text })
+  }
+  samples.sort((a, b) => a.seq - b.seq)
+  const recent = samples.slice(-LANGUAGE_ANCHOR_LOOKBACK)
+  for (let index = recent.length - 1; index >= 0; index -= 1) {
+    if (isSubstantiveLanguageSample(recent[index].text)) return recent[index].text
+  }
+  return samples.length > 0 ? samples[samples.length - 1].text : ''
+}
+
+/** 语言锚点前 200 字节，作为摘要语言锚点。 */
 export function languageAnchorOf(events) {
-  return truncateUtf8Bytes(latestUserTextOf(events), LANGUAGE_ANCHOR_BYTES)
+  return truncateUtf8Bytes(languageAnchorTextOf(events), LANGUAGE_ANCHOR_BYTES)
 }
 
 function languageAnchorBlock(anchor) {
@@ -688,7 +729,7 @@ async function executeSummaryKernel({
     : requestedBatch
   const singleToolMaxChars = Math.max(1, Math.floor(effectiveBatchTokens * 0.5 * 2.5))
   const anchor = languageAnchorOf(events)
-  const userLanguageText = latestUserTextOf(events)
+  const userLanguageText = languageAnchorTextOf(events)
   const requestByteBudget = Math.floor(effectiveBatchTokens * SUMMARY_BYTES_PER_TOKEN)
 
   const shadowedSeqs = Array.isArray(plan?.shadowedSeqs) ? plan.shadowedSeqs : []

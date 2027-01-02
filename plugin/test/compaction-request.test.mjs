@@ -281,3 +281,24 @@ describe('#6 trimTranscriptToBytes 丢弃旧块时必定保留省略/kt_recall �
     assert.ok(newestBytes > 200 && newestBytes < 260, `前提：最新块本身能放下（${newestBytes}B）`)
   })
 })
+
+describe('#8 短回复不劫持语言锚点', () => {
+  const ZH = '请把压缩摘要改写成中文，保留所有技术标识符和文件路径不变。'
+  const EN = 'Please rewrite the compaction summary in English and keep all technical identifiers unchanged.'
+  it('中文历史 + 最新 continue → 锚点为中文；英文历史 + continue → 英文；全部过短 → 回退最新', () => {
+    assert.equal(host.languageAnchorOf([kUser(1, ZH), kAssistant(2, '好的'), kUser(3, 'continue')]), ZH)
+    assert.equal(host.languageAnchorOf([kUser(1, EN), kAssistant(2, 'OK'), kUser(3, 'continue')]), EN)
+    assert.equal(host.languageAnchorTextOf([kUser(1, 'ok'), kAssistant(2, 'x'), kUser(3, 'go on')]), 'go on')
+    assert.equal(host.languageAnchorTextOf([kUser(1, ZH), kUser(3, 'ok'), kUser(4, 'continue')]), ZH, '向前回看最近足够长的用户消息')
+  })
+  it('中文会话 + 最新 continue 的中文摘要不触发翻译（只 1 次模型调用）', async (t) => {
+    const dataDir = await makeDataDir(t, 'kt-short-reply-anchor-')
+    const events = [kUser(2, ZH), kAssistant(3, '已完成修改并运行测试。'), kUser(4, 'continue')]
+    const llm = makeKernelLlm(() => ({ text: SEVEN_MD }))
+    const ctx = makeKernelCtx(llm)
+    const res = await runProgressSummary({ ctx, dataDir, sessionId: 'sess-short-reply', events, plan: { shadowedSeqs: [2, 3, 4] } })
+    assert.equal(res.ok, true, res.error)
+    assert.equal(llm.streamCalls.length, 1, '不应触发翻译二次调用')
+    assert.match(userTextOf(llm.streamCalls[0]), /Language anchor[\s\S]*请把压缩摘要改写成中文/u)
+  })
+})
