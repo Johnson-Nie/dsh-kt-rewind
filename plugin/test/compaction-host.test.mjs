@@ -24,6 +24,9 @@ const SEVEN_MD = [
   '## Next Steps', '- 主 Agent 用 send_message 派成员 A 实现', '',
   '## Commitments & Constraints', '- 用户偏好简洁',
 ].join('\n')
+
+/** #35 Commitments 机械过滤：SEVEN_MD 的旧格式无引文条目会被删空写 - none。 */
+const afterCommitmentsFilter = md => md.replace('- 用户偏好简洁', '- none')
 const DOC = SEVEN_MD
 const sevenWith = tag => SEVEN_MD.replace('- 实现 X', `- ${tag}`)
 
@@ -478,7 +481,7 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
       })
       assert.equal(res.ok, true, res.error)
       assert.equal(res.passes, 1)
-      assert.equal(res.markdown, SEVEN_MD, '剥离首尾 ```markdown 围栏')
+      assert.equal(res.markdown, afterCommitmentsFilter(SEVEN_MD), '剥离首尾 ```markdown 围栏；无引文承诺条目过滤为 - none')
       assert.equal(res.markdown.includes('<compacted-summary>'), false)
       assert.equal(res.markdown.includes('MUST KEEP — user-stated'), false)
       assert.equal(res.provider, 'p-kernel')
@@ -529,7 +532,7 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
     assert.equal(res.ok, true, res.error)
     assert.equal(llm.streamCalls.length, 4)
     assert.equal(res.passes, 4)
-    assert.equal(res.markdown, sevenWith('MERGED_MD_4'))
+    assert.equal(res.markdown, afterCommitmentsFilter(sevenWith('MERGED_MD_4')))
     assert.deepEqual(res.usage, { inputTokens: 40, outputTokens: 20 }, '各次 usage 累加')
 
     const users = llm.streamCalls.map(opt => opt.messages.at(-1).content[0].text)
@@ -621,7 +624,7 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
     assert.equal(res.ok, true, res.error)
     assert.equal(llm.streamCalls.length, 1)
     assert.equal(res.passes, 1)
-    assert.equal(res.markdown, histMd, '不再拼接任何单轮接续段')
+    assert.equal(res.markdown, afterCommitmentsFilter(histMd), '不再拼接任何单轮接续段；无引文承诺条目过滤为 - none')
     const userText = llm.streamCalls[0].messages.at(-1).content[0].text
     assert.ok(userText.includes('OLD_HISTORY_QUESTION') && userText.includes('LONG_TURN_REQUEST') && userText.includes('PREFIX_STEP_2'))
     for (const h of SUMMARY_SECTION_HEADINGS) assert.ok(llm.streamCalls[0].system.includes(h), '只使用 7 段骨架')
@@ -827,7 +830,7 @@ describe('summarizeEngineWithGuide（兼容包装：内部走共享内核）', (
     const res2 = await summarizeEngineWithGuide(second.args)
     assert.equal(llm2.calls[0].maxTokens, 2048)
     assert.equal(res2.result.maxTokens, 2048)
-    assert.equal(res2.result.summary[0].text, customMd)
+    assert.equal(res2.result.summary[0].text, afterCommitmentsFilter(customMd))
   })
 
   it('模型失败契约保持：tool-calls 与空结果报错，max-tokens 标记 noFallback 避免重复计费', async () => {

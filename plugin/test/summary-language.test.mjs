@@ -34,6 +34,9 @@ const ZH_SEVEN = [
   '## Commitments & Constraints', '- 用户偏好简洁回答 (user: "请把摘要写得简洁")',
 ].join('\n')
 
+/** EN_SEVEN 的英文承诺引文不在中文会话来源池里 → #35 过滤后删空写 - none。 */
+const EN_FILTERED = EN_SEVEN.replace('- User prefers concise answers (user: "Keep the summary concise please")', '- none')
+
 function makeKernelLlm(onCall) {
   const streamCalls = []
   const llm = {
@@ -174,7 +177,7 @@ describe('#40 内核语言不匹配翻译兜底（fake llm）', () => {
     const events = [kUser(2, '请实现登录页。请把摘要写得简洁'), kAssistant(3, '好的'), kUser(4, '继续')]
     const res = await runProgressSummary({ ctx, dataDir, sessionId: 'sess-lang-throw', events, plan: { shadowedSeqs: [2, 3] } })
     assert.equal(res.ok, true, res.error)
-    assert.equal(res.markdown, EN_SEVEN, '翻译失败保留原文')
+    assert.equal(res.markdown, EN_FILTERED, '翻译失败保留原文（仅经 #35 过滤掉无来源引文条目）')
     assert.equal(llm.streamCalls.length, 2)
   })
 
@@ -186,7 +189,7 @@ describe('#40 内核语言不匹配翻译兜底（fake llm）', () => {
       const events = [kUser(2, '请实现登录页。请把摘要写得简洁'), kAssistant(3, '好的'), kUser(4, '继续')]
       const res = await runProgressSummary({ ctx, dataDir, sessionId: `sess-lang-${name}`, events, plan: { shadowedSeqs: [2, 3] } })
       assert.equal(res.ok, true, `${name}: ${res.error}`)
-      assert.equal(res.markdown, EN_SEVEN, `${name}: 复检不过保留原文`)
+      assert.equal(res.markdown, EN_FILTERED, `${name}: 复检不过保留原文（仅经 #35 过滤掉无来源引文条目）`)
       assert.equal(llm.streamCalls.length, 2, `${name}: 只尝试一次翻译`)
     }
   })

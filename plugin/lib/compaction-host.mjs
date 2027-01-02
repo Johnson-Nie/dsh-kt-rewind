@@ -18,6 +18,7 @@ import { conversationModelOf } from './conversation-model.mjs'
 import { messageOf } from './errors.mjs'
 import { currentSurfaceSeqs } from './handoff.mjs'
 import { stripSummaryPreservedExtras } from './preservation.mjs'
+import { filterCommitments } from './summary-commitments.mjs'
 import { buildSummaryTranslationPrompt, isSummaryLanguageMismatch } from './summary-language.mjs'
 import { cleanPromptText, messageContentOf, projectTrajectory, renderParentView, visibleTextFromContent } from './trajectory.mjs'
 
@@ -780,7 +781,8 @@ async function executeSummaryKernel({
       if (!res.ok) return { ok: false, error: res.error }
       rolling = res.markdown
     }
-    markdown = rolling
+    // #35 Commitments 机械过滤：只保留能被对应说话人原文逐字支撑的引文承诺（runProgressSummary 与 summarizeEngineWithGuide 共用此内核）。
+    markdown = filterCommitments(rolling, events)
   }
 
   if (markdown.trim() === '') return { ok: false, error: emptySummaryErrorText('empty-result') }
