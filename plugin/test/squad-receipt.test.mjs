@@ -312,3 +312,226 @@ test('#52 value-only 决策改写：字符串与对象文本字段都替换为�
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+// ---- #53 异步 completion 回执：宿主 subagent completion 通知经 agent/pre-step 改写 ----
+function settleMessage(answer, senderId = 'm1', senderName = 'worker') {
+  return {
+    id: 'u-settled',
+    role: 'user',
+    content: [
+      { type: 'text', text: `Background subagent ${senderName} finished (completed).` },
+      { type: 'text', text: 'Its closing message:' },
+      { type: 'text', text: answer },
+    ],
+    source: { kind: 'subagent-settled', form: 'notice', summary: `Background subagent ${senderName} finished`, senderSessionId: senderId },
+  }
+}
+
+function relayMessage(answer, senderId = 'm1', senderName = 'worker') {
+  return {
+    id: 'u-relay',
+    role: 'user',
+    content: [{ type: 'text', text: `Agent ${senderName} sent a message: ` }, { type: 'text', text: answer }],
+    source: { kind: 'agent-message', form: 'relay', senderSessionId: senderId },
+  }
+}
+
+function makeAsyncCompletionFixture({ presetId = 'squad', tasks = [], answer = '', extraMembers = [] } = {}) {
+  const dataDir = tempDir()
+  const handlers = new Map()
+  const followups = []
+  const rootAgent = {
+    id: 'root-r',
+    session: { header: { id: 'root-r', delegationDepth: 0 } },
+    ctx: { get: () => ({ composedPreset: () => presetId }) },
+    followup: async (message) => { followups.push(message) },
+  }
+  const member = {
+    id: 'm1',
+    name: 'worker',
+    ctx: { tag: 'm1' },
+    options: { subagentDepth: 1 },
+    session: {
+      running: false,
+      header: { id: 'm1', parentSession: 'root-r', delegationDepth: 1, agentPreset: 'engineer', name: 'worker' },
+      snapshotEvents: () => [{ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: answer }] } } }],
+    },
+  }
+  const agents = [rootAgent, member, ...extraMembers]
+  const ctx = {
+    on(name, fn) { const list = handlers.get(name) || []; list.push(fn); handlers.set(name, list); return () => {} },
+    inject(_deps, cb) { cb({ tools: { register() { return () => {} } } }) },
+    get(service) {
+      if (service === 'agentPresets') return { composedPreset: () => presetId }
+      if (service === 'agents') return { get: (id) => agents.find((a) => a.id === id || a.session?.header?.id === id), list: () => agents }
+      if (service === 'agentTeams') return { listTasks: async () => tasks }
+      return undefined
+    },
+    effect() {},
+  }
+  const host = installSquadWorktrees({ ctx, dataDirOf: () => dataDir, warn: () => {} })
+  return { dataDir, handlers, followups, rootAgent, member, host }
+}
+
+async function runPreStep(handlers, rootAgent, messages) {
+  const pre = handlers.get('agent/pre-step')[0]
+  assert.equal(typeof pre, 'function', '应注册 agent/pre-step 回执改写监听')
+  return pre({ agent: rootAgent, messages }, async () => ({ kind: 'enter', messages }))
+}
+
+test('#53 异步 completion：长回执在队长侧落盘+≤4KiB 内联+带路径，不重复通知', async () => {
+  const answer = `[done] 异步长回执\n${'长'.repeat(3000)}`
+  const f = makeAsyncCompletionFixture({ answer })
+  try {
+    const msg = settleMessage(answer)
+    const decision = await runPreStep(f.handlers, f.rootAgent, [msg])
+    assert.equal(decision.kind, 'enter')
+    assert.equal(decision.messages.length, 1)
+    const out = decision.messages[0]
+    const text = out.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+    const reportName = text.match(/m1-[A-Za-z0-9_-]+-report\.md/u)?.[0]
+    assert.ok(reportName, '长回执 note 应带唯一后缀报告路径')
+    const reportPath = path.join(f.dataDir, reportName)
+    assert.equal(fs.existsSync(reportPath), true)
+    assert.equal(fs.readFileSync(reportPath, 'utf8'), answer)
+    assert.ok(text.includes(reportPath))
+    assert.ok(Buffer.byteLength(text, 'utf8') <= RECEIPT_INLINE_LIMIT)
+    assert.ok(text.startsWith(answer.slice(0, 40)))
+    assert.equal(text.includes('长'.repeat(3000)), false)
+    assert.equal(out.source?.kind, 'subagent-settled', '保留宿主消息来源，不另起通知')
+    assert.equal(msg.content.length, 3, '不改写原消息对象')
+    assert.equal(f.followups.length, 0, '已就地改写宿主 completion 消息，不再额外 followup')
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(reportPath).mode & 0o777, 0o600)
+      assert.equal(fs.statSync(f.dataDir).mode & 0o777, 0o700)
+    }
+    // 重复经过 pre-step 不重复改写、不重复落盘
+    const again = await runPreStep(f.handlers, f.rootAgent, [out])
+    assert.equal(again.messages[0], out)
+    assert.equal(fs.readdirSync(f.dataDir).filter((n) => n.endsWith('-report.md')).length, 1)
+  } finally {
+    f.host.dispose()
+    fs.rmSync(f.dataDir, { recursive: true, force: true })
+  }
+})
+
+test('#53 异步 completion：无成员在跑且有 pending 可派发时附 team_hint，总长仍 ≤4096', async () => {
+  const answer = `[done] 长回执带 hint\n${'丙'.repeat(3000)}`
+  const tasks = [
+    { id: 'task-owned', status: 'completed', ownerId: 'm1', blockedBy: [] },
+    { id: 'task-ready', status: 'pending', blockedBy: [] },
+  ]
+  const f = makeAsyncCompletionFixture({ answer, tasks })
+  try {
+    const decision = await runPreStep(f.handlers, f.rootAgent, [settleMessage(answer)])
+    const text = decision.messages[0].content.filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+    assert.ok(text.includes('<team-hint>'))
+    assert.ok(text.includes('task-ready'))
+    assert.ok(text.includes('task-owned'))
+    assert.ok(Buffer.byteLength(text, 'utf8') <= RECEIPT_INLINE_LIMIT)
+    const reportName = text.match(/task-owned-m1-[A-Za-z0-9_-]+-report\.md/u)?.[0]
+    assert.ok(reportName, '回执文件名用 owner 的任务 id 与成员 id 唯一后缀')
+    assert.ok(fs.existsSync(path.join(f.dataDir, reportName)))
+    assert.ok(text.includes(path.join(f.dataDir, reportName)))
+  } finally {
+    f.host.dispose()
+    fs.rmSync(f.dataDir, { recursive: true, force: true })
+  }
+})
+
+test('#53 异步 completion：有成员在跑（仅 session.running=true）时不附 team_hint', async () => {
+  const answer = `[done] 有人在跑\n${'丁'.repeat(3000)}`
+  const tasks = [
+    { id: 'task-owned', status: 'completed', ownerId: 'm1', blockedBy: [] },
+    { id: 'task-ready', status: 'pending', blockedBy: [] },
+  ]
+  const m2 = {
+    id: 'm2',
+    name: 'runner',
+    options: { subagentDepth: 1 },
+    session: { running: true, header: { id: 'm2', parentSession: 'root-r', delegationDepth: 1, agentPreset: 'engineer' } },
+  }
+  const f = makeAsyncCompletionFixture({ answer, tasks, extraMembers: [m2] })
+  try {
+    const decision = await runPreStep(f.handlers, f.rootAgent, [settleMessage(answer)])
+    const text = decision.messages[0].content.filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+    assert.equal(text.includes('<team-hint>'), false)
+    assert.ok(Buffer.byteLength(text, 'utf8') <= RECEIPT_INLINE_LIMIT)
+    assert.ok(text.includes('m1-'))
+    assert.ok(/m1-[A-Za-z0-9_-]+-report\.md/u.test(text))
+  } finally {
+    f.host.dispose()
+    fs.rmSync(f.dataDir, { recursive: true, force: true })
+  }
+})
+
+test('#53 异步 completion：短回执无成员在跑时附 team_hint 且不落盘；已改写后不重复附', async () => {
+  const answer = '[done] 短回执'
+  const tasks = [{ id: 'task-ready', status: 'pending', blockedBy: [] }]
+  const f = makeAsyncCompletionFixture({ answer, tasks })
+  try {
+    const msg = settleMessage(answer)
+    const decision = await runPreStep(f.handlers, f.rootAgent, [msg])
+    const out = decision.messages[0]
+    const text = out.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+    assert.ok(text.startsWith(answer), '结论打头')
+    assert.ok(text.includes('<team-hint>'))
+    assert.ok(text.includes('task-ready'))
+    assert.ok(Buffer.byteLength(text, 'utf8') <= RECEIPT_INLINE_LIMIT)
+    assert.equal(text.includes('[squad-receipt]'), false)
+    assert.deepEqual(fs.readdirSync(f.dataDir).filter((n) => n.endsWith('-report.md')), [])
+    const again = await runPreStep(f.handlers, f.rootAgent, [out])
+    assert.equal(again.messages[0], out)
+    // 短回执且无 pending：宿主原通知原样保留
+    f.handlers.clear()
+    const f2 = makeAsyncCompletionFixture({ answer: '[done] 普通短回执', tasks: [] })
+    try {
+      const plain = settleMessage('[done] 普通短回执')
+      const kept = await runPreStep(f2.handlers, f2.rootAgent, [plain])
+      assert.equal(kept.messages[0], plain)
+    } finally {
+      f2.host.dispose()
+      fs.rmSync(f2.dataDir, { recursive: true, force: true })
+    }
+  } finally {
+    f.host.dispose()
+    fs.rmSync(f.dataDir, { recursive: true, force: true })
+  }
+})
+
+test('#53 异步 completion：成员来信 relay（send_message）长消息同样落盘并改写', async () => {
+  const report = `[done] 成员来信长回执\n${'戊'.repeat(3200)}`
+  const f = makeAsyncCompletionFixture({ answer: report, tasks: [{ id: 'task-relay', status: 'in_progress', ownerId: 'm1', blockedBy: [] }], extraMembers: [{ id: 'm-run', name: 'runner', options: { subagentDepth: 1 }, session: { running: true, header: { id: 'm-run', parentSession: 'root-r', delegationDepth: 1, agentPreset: 'engineer' } } }] })
+  try {
+    const msg = relayMessage(report)
+    const decision = await runPreStep(f.handlers, f.rootAgent, [msg])
+    const text = decision.messages[0].content.filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+    assert.equal(text.includes('Agent worker sent a message:'), false)
+    const reportName = text.match(/task-relay-m1-[A-Za-z0-9_-]+-report\.md/u)?.[0]
+    assert.ok(reportName)
+    assert.ok(fs.existsSync(path.join(f.dataDir, reportName)))
+    assert.ok(text.includes(path.join(f.dataDir, reportName)))
+    assert.ok(Buffer.byteLength(text, 'utf8') <= RECEIPT_INLINE_LIMIT)
+    // 普通短来信无 hint：保持宿主原通知
+    const shortMsg = relayMessage('[done] 短信')
+    const kept = await runPreStep(f.handlers, f.rootAgent, [shortMsg])
+    assert.equal(kept.messages[0], shortMsg)
+  } finally {
+    f.host.dispose()
+    fs.rmSync(f.dataDir, { recursive: true, force: true })
+  }
+})
+
+test('#53 作用域：非小队 root 的子代理 completion 不被改写、不落盘', async () => {
+  const answer = `[done] 普通子代理\n${'己'.repeat(3000)}`
+  const f = makeAsyncCompletionFixture({ presetId: 'standard', answer, tasks: [{ id: 'task-ready', status: 'pending', blockedBy: [] }] })
+  try {
+    const msg = settleMessage(answer)
+    const decision = await runPreStep(f.handlers, f.rootAgent, [msg])
+    assert.equal(decision.messages[0], msg)
+    assert.deepEqual(fs.readdirSync(f.dataDir).filter((n) => n.endsWith('-report.md')), [])
+  } finally {
+    f.host.dispose()
+    fs.rmSync(f.dataDir, { recursive: true, force: true })
+  }
+})

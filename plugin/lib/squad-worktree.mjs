@@ -20,6 +20,7 @@ import { SQUAD_PRESET_ID } from './squad-preset.mjs'
 import { buildMemberReceipt, extractMemberAnswer, inferReceiptTaskId, rewriteResultText } from './squad-receipt.mjs'
 import { gateMemberCompletion, memberGateAnswer } from './squad-status.mjs'
 import { anySquadMemberRunning, buildTeamHint, listRootTasks } from './squad-team-hint.mjs'
+import { rewriteCompletionMessages } from './squad-completion.mjs'
 
 const WORKTREE_TOOL_NAME = 'squad_worktree'
 const MEMBER_SECTION_NAME = 'squad-worktree:member'
@@ -967,6 +968,22 @@ export function installSquadWorktrees({ ctx, getLive, warn, dataDirOf, dataDir }
     return decision
   })
   registerDisposer(removePost)
+
+  // #53 异步 completion：宿主 subagent 派单当场返回，成员完成通知走 subagent-settled/agent-message；
+  // 在队长 agent/pre-step 把进入该步的完成通知改写为小队回执（≤4KiB 内联、超限落盘、必要时附 team_hint）。
+  const removeCompletionStep = ctx.on?.('agent/pre-step', async (payload, next) => {
+    const decision = await next()
+    try {
+      if (decision?.kind !== 'enter' || !isSquadRootAgent(ctx, payload?.agent)) return decision
+      const messages = Array.isArray(decision.messages) ? decision.messages : payload?.messages
+      const rewritten = await rewriteCompletionMessages({ ctx, rootAgent: payload.agent, messages, dataDir: resolveDataDir() })
+      return rewritten === messages ? decision : { ...decision, messages: rewritten }
+    } catch (error) {
+      try { logWarn(`squad-worktree: 异步 completion 回执改写失败：${messageOf(error)}`) } catch { /* ignore */ }
+      return decision
+    }
+  })
+  if (typeof removeCompletionStep === 'function') registerDisposer(removeCompletionStep)
 
   // 写任务派单门禁：宿主 subagent/subagent_fork/subagent_codex/subagent_claude_code 都是
   // @deepseek-ai/dsh-tool-subagent 的派生工具，参数在 pre-execute 前已冻结，cwd 无法由插件代填。
