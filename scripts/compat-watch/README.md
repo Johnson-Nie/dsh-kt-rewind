@@ -32,9 +32,9 @@ scripts/compat-watch/install-launchd.sh --uninstall # 卸载（保留日志与�
 2. 从 `main` 建隔离 worktree 与临时分支 `auto/compat-<版本>-<runId>`。
 3. 把与旧基线一致的 `@deepseek-ai/dsh-*` devDependencies 升到候选版本，按候选宿主 peerDependencies 配套 Cordis；跨 minor 时在第一次 verify 前就扩 `lib/compat.mjs` 的 `SUPPORTED_DSH_RANGE`、`engines.dsh` 与 DSH peer 区间（已验证清单仍等收尾复测通过后再追加），并同步 `package.json` 的 `dshWorkshop.compatibility.dshVersions` 白名单。刷新版本钉死测试后执行 `npm install`。
 4. 跑 `npm run verify`。失败则把失败输出、`v<旧基线>` 的官方 upgrade-guide 交给上面的模型在 worktree 里修（最多 2 轮），每轮后重装依赖并复测。每轮后核对既有测试文件的断言行：代理若删除或改弱既有断言（而非新增测试）立即中止，报告写明需人工处理，不提交不发布。
-5. 全绿后收尾：插件 patch 版本 +1、追加 `SUPPORTED_DSH_VERSIONS`、同步 `plugin/docs/compatibility.md` 与测试期望版本、写 CHANGELOG、同步 lock 版本，再跑一遍 verify。
+5. 全绿后收尾：插件 patch 版本 +1、追加 `SUPPORTED_DSH_VERSIONS`、同步 `plugin/docs/compatibility.md` 与测试期望版本、写 `plugin/CHANGELOG.md`（内部明细）与根 `CHANGELOG.md`（用户向版本节，发布 workflow 从它生成 GitHub Release notes）、同步 lock 版本，再跑一遍 verify。
 6. 旧宿主回归：把候选源码配上主仓当前的 `package.json` / `package-lock.json`，`npm ci` 后用旧基线再跑一遍 `npm run verify`，保证不砸正在用的宿主。
-7. 检查所有改动都在 `plugin/` 内。之后 `git add -A -- plugin` 把新增源码/测试（含未跟踪文件）一并暂存，提交 `fix: 自动适配 DSH <版本>，发布 <新版本>`，快进合并本地 `main`，对齐主仓 `node_modules`，推送 `main` 与 `v<新版本>` tag，由现有 `.github/workflows/publish.yml` 发布 npm。
+7. 检查所有改动都在 `plugin/` 内（流水线自己维护的根 `CHANGELOG.md` 除外）。之后 `git add -A -- plugin`（以及根 `CHANGELOG.md`）把新增源码/测试（含未跟踪文件）一并暂存，提交 `fix: 自动适配 DSH <版本>，发布 <新版本>`，快进合并本地 `main`，对齐主仓 `node_modules`，推送 `main` 与 `v<新版本>` tag，由现有 `.github/workflows/publish.yml` 发布 npm。
 
 ## 失败与重试
 

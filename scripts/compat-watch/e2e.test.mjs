@@ -381,6 +381,7 @@ async function buildWorld({ candidate, initialFeature = 'legacy', conflict = fal
     '',
   ].join('\n'))
   writeFile(path.join(plugin, 'CHANGELOG.md'), '# Changelog\n\n## 0.1.0 — 2026-12-30\n\n- 初始夹具版本。\n')
+  writeFile(path.join(seed, 'CHANGELOG.md'), '# Changelog\n\n说明文字。\n\n## 0.1.0 — 2026-12-30\n\n- 初始夹具版本。\n')
 
   mkdirSync(seed, { recursive: true })
   git(seed, ['init', '-b', 'main'], gitEnv)
@@ -466,6 +467,12 @@ describe('compat-watch 发布流水线离线 e2e', { concurrency: false }, () =>
       assert.match(remote('plugin/test/compat.test.mjs'), /'0\.4\.2'\]\)/u)
       assert.match(remote('plugin/docs/compatibility.md'), /已验证 DSH 宿主 \|.*`0\.4\.2`/u)
       assert.match(remote('plugin/CHANGELOG.md'), /自动适配 DSH 0\.4\.2/u)
+      const userChangelog = remote('CHANGELOG.md')
+      assert.match(userChangelog, /^# Changelog\n\n说明文字。\n\n## 0\.1\.1 — /u, '用户向根 CHANGELOG 应保留顶部说明并插入新版本节')
+      assert.match(userChangelog, /### 修复\n\n- \*\*适配 DSH `0\.4\.2`\*\*：修复与新宿主的兼容问题/u, '改了源码的用户向版本节归入修复')
+      assert.doesNotMatch(userChangelog, /worktree|devDependencies|verify/u, '用户向 CHANGELOG 不写内部流程细节')
+      assert.match(userChangelog, /\n\n## 0\.1\.0 — 2026-12-30\n\n- 初始夹具版本。\n$/u, '旧版本节保持在后面')
+      assert.ok(summary.changedFiles.includes('CHANGELOG.md'), '根 CHANGELOG 改动应进入提交与摘要')
       const lock = JSON.parse(remote('plugin/package-lock.json'))
       assert.equal(lock.version, '0.1.1')
       assert.equal(lock.packages[''].version, '0.1.1')

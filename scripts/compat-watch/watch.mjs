@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 import {
   appendVerifiedVersionToCompatTest,
   buildChangelogEntry,
+  buildUserChangelogEntry,
   bumpPatch,
   classifyAgentFailure,
   findWeakenedTestAssertions,
@@ -30,6 +31,7 @@ import {
   updateCompatRange,
   updateCompatibilityDoc,
   updateCompatTestPin,
+  upsertUserChangelog,
   upsertChangelog,
   widenRangeForCandidate,
 } from './lib.mjs'
@@ -533,6 +535,12 @@ async function runPipeline(candidate, { baseline, oldVersion, meta, args, compat
   const entry = buildChangelogEntry({ newVersion, date, candidate, baseline, changedFiles: sourceChanged, agentRounds })
   const changelogPath = path.join(pluginDir, 'CHANGELOG.md')
   writeFileSync(changelogPath, upsertChangelog(readFileSync(changelogPath, 'utf8'), newVersion, entry))
+  // 根 CHANGELOG 是用户向版本说明，发布 workflow 从它生成 GitHub Release notes；缺失时跳过（夹具/旧仓兼容）。
+  const userChangelogPath = path.join(workDir, 'CHANGELOG.md')
+  if (existsSync(userChangelogPath)) {
+    const userEntry = buildUserChangelogEntry({ newVersion, date, candidate, changedFiles: sourceChanged })
+    writeFileSync(userChangelogPath, upsertUserChangelog(readFileSync(userChangelogPath, 'utf8'), newVersion, userEntry))
+  }
 
   if (existsSync(lockPath)) writeFileSync(lockPath, syncLockVersion(readFileSync(lockPath, 'utf8'), newVersion))
   log(`收尾完成：插件版本 ${oldVersion} → ${newVersion}，已验证宿主 ${verifiedVersions.join('、')}`)
@@ -582,10 +590,10 @@ async function runPipeline(candidate, { baseline, oldVersion, meta, args, compat
   }
   log('旧宿主回归全绿')
 
-  // 6) 改动范围检查：只允许 plugin/ 内文件
+  // 6) 改动范围检查：只允许 plugin/ 内文件与流水线维护的根 CHANGELOG.md
   const status = sh('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: workDir })
   const changed = status.output.split('\n').filter(Boolean).map((line) => line.slice(3).trim())
-  const outside = changed.filter((file) => !file.startsWith('plugin/'))
+  const outside = changed.filter((file) => !file.startsWith('plugin/') && file !== 'CHANGELOG.md')
   if (outside.length > 0) {
     notify('kt-rewind 自动适配失败', `DSH ${candidate} 适配改动越出 plugin/：${outside.slice(0, 3).join('、')}`)
     return { summary: statusSummary('failed', { candidate, stage: 'scope-check', agentRounds, newVersion, worktree: workDir, outside }) }
@@ -598,8 +606,10 @@ async function runPipeline(candidate, { baseline, oldVersion, meta, args, compat
   }
 
   // 7) 提交并快进主分支（主分支在本次工作期间不能被别人推进）
-  // 适配 agent 允许新增测试/适配模块：范围检查已确认只有 plugin/ 变更，提交前把新增与未跟踪文件一并纳入暂存区。
-  const addAll = sh('git', ['add', '-A', '--', 'plugin'], { cwd: workDir, timeoutMs: 60_000 })
+  // 适配 agent 允许新增测试/适配模块：范围检查已确认只有 plugin/ 与根 CHANGELOG.md 变更，提交前把新增与未跟踪文件一并纳入暂存区。
+  const addPaths = ['add', '-A', '--', 'plugin']
+  if (existsSync(path.join(workDir, 'CHANGELOG.md'))) addPaths.push('CHANGELOG.md')
+  const addAll = sh('git', addPaths, { cwd: workDir, timeoutMs: 60_000 })
   if (!addAll.ok) {
     notify('kt-rewind 自动适配失败', `git add 失败：${tail(addAll.output, 120)}`)
     return { summary: statusSummary('failed', { ...baseSummary, stage: 'git-add', worktree: workDir }) }

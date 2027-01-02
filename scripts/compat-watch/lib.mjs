@@ -336,6 +336,34 @@ export function upsertChangelog(text, newVersion, entry) {
 }
 
 /**
+ * 生成根 CHANGELOG（用户向）的自动适配版本节。
+ * 与 plugin/CHANGELOG.md 的内部明细不同：只写用户能感知的变化，不提 worktree / verify / 依赖版本 / 测试计数。
+ * @param {{ newVersion: string, date: string, candidate: string, changedFiles: string[] }} details
+ * @returns {string}
+ */
+export function buildUserChangelogEntry({ newVersion, date, candidate, changedFiles }) {
+  const section = changedFiles.length === 0 ? '兼容性' : '修复'
+  const body = changedFiles.length === 0
+    ? `- **适配 DSH \`${candidate}\`**：已验证可直接在该版本运行，行为无变化，无需任何操作。`
+    : `- **适配 DSH \`${candidate}\`**：修复与新宿主的兼容问题，升级后即可正常使用。`
+  return [`## ${newVersion} — ${date}`, '', `### ${section}`, '', body].join('\n')
+}
+
+/**
+ * 把用户向版本节插到根 CHANGELOG 第一个 `## ` 版本标题之前（保留顶部说明段）；已有同版本节时原样返回。
+ * @param {string} text
+ * @param {string} newVersion
+ * @param {string} entry
+ * @returns {string}
+ */
+export function upsertUserChangelog(text, newVersion, entry) {
+  if (new RegExp(`^## ${newVersion.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')} `, 'mu').test(text)) return text
+  const firstHeading = /^## /mu.exec(text)
+  if (firstHeading === null) return `${text.replace(/\s*$/u, '')}\n\n${entry}\n`
+  return `${text.slice(0, firstHeading.index)}${entry}\n\n${text.slice(firstHeading.index)}`
+}
+
+/**
  * 同步 package-lock.json 根版本号，避免 npm ci 因 package.json / lock 版本不一致报错。
  * @param {string} lockText
  * @param {string} newVersion

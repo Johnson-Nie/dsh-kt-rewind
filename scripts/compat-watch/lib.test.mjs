@@ -6,6 +6,7 @@ import {
   appendVerifiedVersionToCompatTest,
   bumpPatch,
   buildChangelogEntry,
+  buildUserChangelogEntry,
   classifyAgentFailure,
   compareVersions,
   parseFeedVersion,
@@ -17,6 +18,7 @@ import {
   updateCompatModule,
   updateCompatibilityDoc,
   updateCompatTestPin,
+  upsertUserChangelog,
   upsertChangelog,
   widenRangeForCandidate,
 } from './lib.mjs'
@@ -187,5 +189,28 @@ describe('自动适配代理可用性', () => {
     assert.equal(classifyAgentFailure({ code: 1, output: '' }).unavailable, true)
     assert.equal(classifyAgentFailure({ code: 0, output: 'adapted feature to dual-path host API' }).unavailable, false)
     assert.equal(classifyAgentFailure({ code: 1, output: '无法自动适配：既有契约测试把旧宿主行为写死' }).unavailable, false)
+  })
+})
+
+describe('根 CHANGELOG（用户向）', () => {
+  it('buildUserChangelogEntry 只写用户能感知的变化，不提内部流程', () => {
+    const noSource = buildUserChangelogEntry({ newVersion: '0.5.2', date: '2027-01-02', candidate: '0.4.1-alpha.2', changedFiles: [] })
+    assert.match(noSource, /^## 0\.5\.2 — 2027-01-02\n\n### 兼容性\n\n- \*\*适配 DSH `0\.4\.1-alpha\.2`\*\*/u)
+    assert.doesNotMatch(noSource, /worktree|verify|devDependencies|代理|测试/u)
+    const withSource = buildUserChangelogEntry({ newVersion: '0.5.3', date: '2027-01-03', candidate: '0.4.2', changedFiles: ['plugin/lib/feature.mjs'] })
+    assert.match(withSource, /^## 0\.5\.3 — 2027-01-03\n\n### 修复\n\n- \*\*适配 DSH `0\.4\.2`\*\*/u)
+    assert.doesNotMatch(withSource, /plugin\/lib|worktree|verify/u)
+  })
+
+  it('upsertUserChangelog 插在首个版本标题之前、保留顶部说明且幂等', () => {
+    const text = '# Changelog\n\n说明文字。\n\n## 0.5.1 — 2027-01-02\n\n- 旧内容。\n'
+    const entry = buildUserChangelogEntry({ newVersion: '0.5.2', date: '2027-01-02', candidate: '0.4.1-alpha.2', changedFiles: [] })
+    const next = upsertUserChangelog(text, '0.5.2', entry)
+    assert.match(next, /^# Changelog\n\n说明文字。\n\n## 0\.5\.2 — 2027-01-02\n\n### 兼容性\n\n[\s\S]*\n\n## 0\.5\.1 — 2027-01-02\n\n- 旧内容。\n$/u)
+    assert.equal(upsertUserChangelog(next, '0.5.2', entry), next)
+    assert.equal(
+      upsertUserChangelog('# Changelog\n', '0.5.2', entry),
+      '# Changelog\n\n## 0.5.2 — 2027-01-02\n\n### 兼容性\n\n- **适配 DSH `0.4.1-alpha.2`**：已验证可直接在该版本运行，行为无变化，无需任何操作。\n',
+    )
   })
 })
