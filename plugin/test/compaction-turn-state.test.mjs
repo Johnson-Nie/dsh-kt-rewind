@@ -349,3 +349,29 @@ describe('#3 压缩熔断通知不得冒充真实用户消息', () => {
     assert.equal(plan.keptTurns, 1, '通知不计入保留轮次')
   })
 })
+
+describe('#36/#38 composeCompactReplacement 早退不忽略新 state', () => {
+  it('已含 preamble+<compacted-summary> 的输入：同 state 幂等不重复；换 state 剥旧框定按新 state 重组', () => {
+    const active = composeCompactReplacement('正文第一行\n正文第二行', { state: TURN_STATE.ACTIVE })
+    assert.ok(active.includes(turnFraming(TURN_STATE.ACTIVE).opening))
+    assert.ok(active.includes(turnFraming(TURN_STATE.ACTIVE).tail))
+    assert.equal(composeCompactReplacement(active, { state: TURN_STATE.ACTIVE }), active, '同 state 幂等')
+
+    const stopped = composeCompactReplacement(active, { state: TURN_STATE.STOPPED })
+    assert.ok(stopped.includes(turnFraming(TURN_STATE.STOPPED).opening))
+    assert.ok(stopped.includes(turnFraming(TURN_STATE.STOPPED).tail))
+    assert.equal(stopped.includes(turnFraming(TURN_STATE.ACTIVE).opening), false, '旧 active 开场白必须剥掉')
+    assert.equal(stopped.includes(turnFraming(TURN_STATE.ACTIVE).tail), false, '旧 active 尾巴必须剥掉')
+    assert.ok(stopped.includes('正文第一行\n正文第二行'), '正文保留')
+    assert.equal((stopped.match(/<compacted-summary>/gu) ?? []).length, 1)
+    assert.equal((stopped.match(/<compacted-summary>/gu) ?? []).length, 1)
+    assert.equal(composeCompactReplacement(stopped, { state: TURN_STATE.STOPPED }), stopped, '新 state 同样幂等')
+
+    const settled = composeCompactReplacement(stopped, { state: TURN_STATE.SETTLED })
+    assert.ok(settled.includes(turnFraming(TURN_STATE.SETTLED).opening))
+    assert.ok(settled.includes(turnFraming(TURN_STATE.SETTLED).tail))
+    assert.equal(settled.includes(turnFraming(TURN_STATE.STOPPED).opening), false)
+    assert.equal(settled.includes(turnFraming(TURN_STATE.STOPPED).tail), false)
+    assert.ok(settled.includes('正文第一行\n正文第二行'))
+  })
+})
