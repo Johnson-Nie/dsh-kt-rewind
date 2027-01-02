@@ -244,7 +244,7 @@ export function pruneOldToolResults({
   for (const item of [...pruneCandidates].reverse()) {
     const digest = digestForSeq instanceof Map ? digestForSeq.get(item.seq) : undefined
     const bytes = utf8Bytes(toolMessageText(item.message))
-    const omission = `省略 ${bytes} 字节（原文 ${item.chars} 字符），仅在此摘要请求中省略，原输出完整保存在 〔seq:${item.seq}〕，可用 kt_recall 查看；禁止对被省略内容计数/汇总/推断`
+    const omission = `省略 ${bytes} 字节（原文 ${item.chars} 字符），原输出完整保存在会话日志，可用 kt_recall 按 seq:${item.seq} 回读；禁止对被省略内容计数/汇总/推断`
     const placeholder = typeof digest === 'string' && digest.trim() !== ''
       ? `${CLEARED_PLACEHOLDER_PREFIX} ${omission}；AI 压缩为一句结论：${digest.trim()}]`
       : `${CLEARED_PLACEHOLDER_PREFIX} ${omission}]`
@@ -381,7 +381,7 @@ function sliceUtf8(text, startByte, endByte) {
  * 截短一条工具输出：保留 UTF-8 头 3/4（1536B）与尾 1/4（512B），省略处就地写明范围/仅本次摘要/原文完整/禁止推断/kt_recall。
  * @returns {string | null} 截短后的文本；未超过 2048B 返回 null。
  */
-export function truncateToolResultText(text, seq, maxBytes = TOOL_RESULT_SHRINK_MAX_BYTES) {
+export function truncateToolResultText(text, seq, maxBytes = TOOL_RESULT_SHRINK_MAX_BYTES, { live = false } = {}) {
   const raw = String(text ?? '')
   const bytes = utf8Bytes(raw)
   if (bytes <= maxBytes) return null
@@ -390,7 +390,11 @@ export function truncateToolResultText(text, seq, maxBytes = TOOL_RESULT_SHRINK_
   const head = sliceUtf8(raw, 0, headBytes)
   const tail = sliceUtf8(raw, bytes - tailBytes, bytes)
   const omitted = bytes - utf8Bytes(head) - utf8Bytes(tail)
-  const marker = `\n…${SHRUNK_MARKER_PREFIX}：省略 ${omitted} 字节（保留头 3/4=${headBytes} 字节、尾 1/4=${tailBytes} 字节），仅在此摘要请求中生效，原输出完整保存在 〔seq:${seq}〕，可用 kt_recall 回读；禁止对被省略内容计数/汇总/推断]…\n`
+  // 摘要素材视图只用于本次摘要请求；live 会话替换是永久替换，文案如实说明原文在会话日志可按 seq 回读。
+  const scope = live
+    ? `原输出完整保存在会话日志（〔seq:${seq}〕），可用 kt_recall 按 seq:${seq} 回读`
+    : `仅在此摘要请求中生效，原输出完整保存在 〔seq:${seq}〕，可用 kt_recall 回读`
+  const marker = `\n…${SHRUNK_MARKER_PREFIX}：省略 ${omitted} 字节（保留头 3/4=${headBytes} 字节、尾 1/4=${tailBytes} 字节），${scope}；禁止对被省略内容计数/汇总/推断]…\n`
   return `${head}${marker}${tail}`
 }
 
@@ -498,6 +502,7 @@ export function shrinkOldToolResults({
   const replaced = new Map()
   const shrunkSeqs = []
   const clearedSeqs = []
+  const liveSession = !planOnly && hasSession && typeof session.append === 'function'
 
   const replaceContent = (item, newText) => {
     const cleared = clearedToolContent(item.message, newText)
@@ -515,7 +520,7 @@ export function shrinkOldToolResults({
   for (const item of eligible) {
     if (enough()) break
     if (item.truncated || item.bytes <= TOOL_RESULT_SHRINK_MAX_BYTES) continue
-    const truncated = truncateToolResultText(item.text, item.seq)
+    const truncated = truncateToolResultText(item.text, item.seq, TOOL_RESULT_SHRINK_MAX_BYTES, { live: liveSession })
     if (truncated === null) continue
     if (replaceContent(item, truncated) !== null) shrunkSeqs.push(item.seq)
   }
@@ -524,7 +529,9 @@ export function shrinkOldToolResults({
     for (const item of eligible) {
       if (enough()) break
       if (clearedSeqs.includes(item.seq)) continue
-      const omission = `省略 ${item.bytes} 字节（原文 ${item.chars} 字符），仅在此摘要请求中省略，原输出完整保存在 〔seq:${item.seq}〕，可用 kt_recall 查看；禁止对被省略内容计数/汇总/推断`
+      const omission = liveSession
+        ? `省略 ${item.bytes} 字节（原文 ${item.chars} 字符），原输出完整保存在会话日志，可用 kt_recall 按 seq:${item.seq} 回读；禁止对被省略内容计数/汇总/推断`
+        : `省略 ${item.bytes} 字节（原文 ${item.chars} 字符），仅在此摘要请求中省略，原输出完整保存在会话日志〔seq:${item.seq}〕，可用 kt_recall 按 seq 回读；禁止对被省略内容计数/汇总/推断`
       const placeholder = `${CLEARED_PLACEHOLDER_PREFIX} ${omission}]`
       if (replaceContent(item, placeholder) !== null) {
         clearedSeqs.push(item.seq)

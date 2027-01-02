@@ -92,6 +92,7 @@ describe('#39 语言锚点与请求尾提醒', () => {
     assert.ok(user.endsWith(host.SUMMARY_TAIL_REMINDER), '尾提醒必须是请求的最后一块')
     assert.match(host.SUMMARY_TAIL_REMINDER, /not done/iu)
     assert.match(host.SUMMARY_TAIL_REMINDER, /unsupported|no support/iu)
+    assert.ok(host.SUMMARY_TAIL_REMINDER.includes('(not supported by tool output)'), '尾提醒必须要求无支撑标记')
     assert.match(host.SUMMARY_TAIL_REMINDER, /7[- ]section|7 headings|seven/iu)
   })
 
@@ -261,5 +262,99 @@ describe('#43 长度拒绝收紧重试与错误分类', () => {
       assert.match(res.error, pattern, name)
       assert.equal(/收紧|降级/u.test(res.error), false, `${name}: 不降级`)
     }
+  })
+})
+
+describe('#6 trimTranscriptToBytes 丢弃旧块时必定保留省略/kt_recall 标记', () => {
+  it('2 块、最新块 250B、maxBytes 260：带 marker + 最新块截断且 ≤260B，旧块内容不在', async () => {
+    const { trimTranscriptToBytes } = await import('../lib/compaction-host.mjs')
+    const oldBlock = `〔seq:1〕\n${'OLD-CONTENT-'.repeat(30)}`
+    const newestBlock = `〔seq:2〕\n${'NEW-CONTENT-'.repeat(20)}`
+    const transcript = `${oldBlock}\n\n${newestBlock}`
+    const newestBytes = Buffer.byteLength(newestBlock, 'utf8')
+    const out = trimTranscriptToBytes(transcript, 260)
+    assert.ok(Buffer.byteLength(out, 'utf8') <= 260, `结果必须 ≤260B，实际 ${Buffer.byteLength(out, 'utf8')}`)
+    assert.match(out, /earlier transcript entries omitted/u, '必须保留省略标记')
+    assert.match(out, /kt_recall/u, '必须提示可用 kt_recall 回读')
+    assert.ok(out.includes('〔seq:2〕'), '保留最新块开头')
+    assert.ok(out.includes('NEW-CONTENT-'), '保留最新块内容（可截断）')
+    assert.ok(!out.includes('OLD-CONTENT-'), '旧块内容不应出现')
+    assert.ok(newestBytes > 200 && newestBytes < 260, `前提：最新块本身能放下（${newestBytes}B）`)
+  })
+})
+
+describe('#8 短回复不劫持语言锚点', () => {
+  const ZH = '请把压缩摘要改写成中文，保留所有技术标识符和文件路径不变。'
+  const EN = 'Please rewrite the compaction summary in English and keep all technical identifiers unchanged.'
+  it('中文历史 + 最新 continue → 锚点为中文；英文历史 + continue → 英文；全部过短 → 回退最新', () => {
+    assert.equal(host.languageAnchorOf([kUser(1, ZH), kAssistant(2, '好的'), kUser(3, 'continue')]), ZH)
+    assert.equal(host.languageAnchorOf([kUser(1, EN), kAssistant(2, 'OK'), kUser(3, 'continue')]), EN)
+    assert.equal(host.languageAnchorTextOf([kUser(1, 'ok'), kAssistant(2, 'x'), kUser(3, 'go on')]), 'go on')
+    assert.equal(host.languageAnchorTextOf([kUser(1, ZH), kUser(3, 'ok'), kUser(4, 'continue')]), ZH, '向前回看最近足够长的用户消息')
+  })
+  it('中文会话 + 最新 continue 的中文摘要不触发翻译（只 1 次模型调用）', async (t) => {
+    const dataDir = await makeDataDir(t, 'kt-short-reply-anchor-')
+    const events = [kUser(2, ZH), kAssistant(3, '已完成修改并运行测试。'), kUser(4, 'continue')]
+    const llm = makeKernelLlm(() => ({ text: SEVEN_MD }))
+    const ctx = makeKernelCtx(llm)
+    const res = await runProgressSummary({ ctx, dataDir, sessionId: 'sess-short-reply', events, plan: { shadowedSeqs: [2, 3, 4] } })
+    assert.equal(res.ok, true, res.error)
+    assert.equal(llm.streamCalls.length, 1, '不应触发翻译二次调用')
+    assert.match(userTextOf(llm.streamCalls[0]), /Language anchor[\s\S]*请把压缩摘要改写成中文/u)
+  })
+})
+
+describe('#39 请求预算不足时明确失败，不发超预算请求', () => {
+  it('overhead ≥ byteBudget：不调用模型，返回含原因的 budget_insufficient 失败', async (t) => {
+    const dataDir = await makeDataDir(t, 'kt-budget-fail-')
+    const events = [kUser(2, '请把摘要写完整'), kAssistant(3, '好的')]
+    const llm = makeKernelLlm(() => ({ text: SEVEN_MD }))
+    const ctx = makeKernelCtx(llm)
+    const res = await runProgressSummary({ ctx, dataDir, sessionId: 'sess-budget-fail', events, plan: { shadowedSeqs: [2, 3] }, modelContextWindow: 200 })
+    assert.equal(res.ok, false)
+    assert.equal(res.category, 'budget_insufficient')
+    assert.match(res.error, /固定开销|字节预算|budget/iu)
+    assert.equal(llm.streamCalls.length, 0, '预算不足不得发出超预算请求')
+  })
+})
+
+describe('#40 翻译只做一次且低 effort', () => {
+  const ZH_ANCHOR = '请把压缩摘要改写成中文，保留所有技术标识符和文件路径不变。'
+  const EN_MD = [
+    '## Task Overview', '- Implement X', '',
+    '## Progress', '### Done', '- Completed analysis', '### In Progress', '- Coding', '### Blocked', 'None.', '',
+    '## 技术约束与决策', '- Chose option A', '',
+    '## Errors & Fixes', '- Fixed compile error', '',
+    '## Active Context', '- src/x.ts', '',
+    '## Next Steps', '- Lead dispatches member A', '',
+    '## Commitments & Constraints', '- User prefers concise',
+  ].join('\n')
+  const isTranslation = (call) => String(call.system ?? '').includes('translation-only')
+  it('单批语言不匹配：摘要 1 次 + 翻译 1 次，翻译调用带 reasoningEffort=low 与 maxTokens=2048', async (t) => {
+    const dataDir = await makeDataDir(t, 'kt-translate-single-')
+    const events = [kUser(2, ZH_ANCHOR), kAssistant(3, '已完成修改并运行测试。')]
+    const llm = makeKernelLlm(() => ({ text: EN_MD }))
+    const res = await runProgressSummary({ ctx: makeKernelCtx(llm), dataDir, sessionId: 'sess-tr-single', events, plan: { shadowedSeqs: [2, 3] } })
+    assert.equal(res.ok, true, res.error)
+    const translations = llm.streamCalls.filter(isTranslation)
+    assert.equal(translations.length, 1)
+    assert.equal(translations[0].reasoningEffort, 'low')
+    assert.equal(translations[0].maxTokens, 2048)
+    assert.equal(llm.streamCalls.length, 2)
+  })
+  it('多批语言不匹配：所有批次合并完成后只翻译 1 次', async (t) => {
+    const dataDir = await makeDataDir(t, 'kt-translate-multi-')
+    const events = [
+      kUser(2, `${ZH_ANCHOR}${'细节说明'.repeat(1500)}`),
+      kAssistant(3, 'worked '.repeat(2500)),
+    ]
+    const llm = makeKernelLlm(() => ({ text: EN_MD }))
+    const res = await runProgressSummary({ ctx: makeKernelCtx(llm), dataDir, sessionId: 'sess-tr-multi', events, plan: { shadowedSeqs: [2, 3] }, batchTokens: 2000 })
+    assert.equal(res.ok, true, res.error)
+    assert.ok(res.passes >= 2, `应拆成多批，实际 passes=${res.passes}`)
+    const translations = llm.streamCalls.filter(isTranslation)
+    assert.equal(translations.length, 1, '多批只翻译一次')
+    assert.equal(translations[0].reasoningEffort, 'low')
+    assert.equal(llm.streamCalls.length, res.passes + 1)
   })
 })

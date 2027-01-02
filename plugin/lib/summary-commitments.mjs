@@ -7,7 +7,8 @@ import { messageContentOf, visibleTextFromContent } from './trajectory.mjs'
 const HEADING_LINE = /^(#{1,6})\s+(.*)$/u
 const COMMITMENTS_TITLE = /commitment|承诺|约定/iu
 const CLAIM = /\((user|assistant promised)\s*:\s*["“]([^"”]+)["”]\)\s*$/iu
-const NONE_LINE = /^[-*]?\s*(none\b|无|暂无|n\/a)/iu
+// #35 整行匹配：只把「- none / - 无 / - 暂无 / - n/a」（允许空白、大小写与句末标点）当作空段占位，避免误删「- 无法…」等真实承诺。
+const NONE_LINE = /^\s*[-*]?\s*(?:none|无|暂无|n\/a)\s*[。.]?\s*$/iu
 
 function isCommitmentsHeading(line) {
   const match = HEADING_LINE.exec(String(line ?? '').trim())

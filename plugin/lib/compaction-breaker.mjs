@@ -70,11 +70,16 @@ export function reduceCompactionBreaker(stateInput, action = {}) {
   return { state: base, notify: false, message: '' }
 }
 
+function validDataDir(dataDir) {
+  return typeof dataDir === 'string' && dataDir !== ''
+}
+
 function breakerFile(dataDir) {
-  return path.join(String(dataDir ?? '.'), FILE)
+  return path.join(dataDir, FILE)
 }
 
 export function loadBreakerState(dataDir, sessionId) {
+  if (!validDataDir(dataDir)) return createCompactionBreaker()
   try {
     const map = JSON.parse(fs.readFileSync(breakerFile(dataDir), 'utf8'))
     return createCompactionBreaker(map && typeof map === 'object' ? map[String(sessionId)] : undefined)
@@ -84,8 +89,9 @@ export function loadBreakerState(dataDir, sessionId) {
 }
 
 export function saveBreakerState(dataDir, sessionId, state) {
+  if (!validDataDir(dataDir)) return
   try {
-    fs.mkdirSync(String(dataDir), { recursive: true })
+    fs.mkdirSync(dataDir, { recursive: true })
     let map = {}
     try {
       const parsed = JSON.parse(fs.readFileSync(breakerFile(dataDir), 'utf8'))

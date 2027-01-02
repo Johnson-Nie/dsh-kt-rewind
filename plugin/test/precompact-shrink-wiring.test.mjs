@@ -1,7 +1,11 @@
 // test/precompact-shrink-wiring.test.mjs — issue #44：host precompactTick / buildCompactDocument 接线（瘦身后够用→不触发摘要；不够→触发）。
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { createHostPrecompact } from '../lib/host-precompact.mjs'
+import { createCompactionBreaker, loadBreakerState, saveBreakerState } from '../lib/compaction-breaker.mjs'
 
 function makeSession(bigChars, bigUserChars = 0) {
   const events = new Map()
@@ -42,7 +46,7 @@ function makeSession(bigChars, bigUserChars = 0) {
   return { session, appended, events }
 }
 
-function makeHost({ tokens, bigChars, bigUserChars = 0, contextWindow = 200000 }) {
+function makeHost({ tokens, bigChars, bigUserChars = 0, contextWindow = 200000, dataDir = '/tmp' }) {
   const { session, appended, events } = makeSession(bigChars, bigUserChars)
   const calls = { maybeStart: [], llm: 0 }
   const fakePrecompact = {
@@ -64,7 +68,7 @@ function makeHost({ tokens, bigChars, bigUserChars = 0, contextWindow = 200000 }
   }
   const live = { compactThresholdPercent: 50, compactThresholdTokens: 0, precompactBackground: true, compactReplaceNative: true, toolPruneKeepRecent: 1, toolPruneKeepTokens: 0 }
   const warnings = []
-  const host = createHostPrecompact({ ctx, dataDirOf: () => '/tmp', getLive: () => live, handoffHost: {}, warn: m => warnings.push(m), precompact: fakePrecompact })
+  const host = createHostPrecompact({ ctx, dataDirOf: () => dataDir, getLive: () => live, handoffHost: {}, warn: m => warnings.push(m), precompact: fakePrecompact })
   return { host, session, appended, events, calls, live, warnings }
 }
 
@@ -99,5 +103,67 @@ describe('#44 precompactTick 自动压缩前先瘦身旧工具结果', () => {
       assert.ok(typeof doc === 'string' && doc.includes('做 X'))
       assert.equal(h.events.get(3).data.message.content[0].text, original, '原事件不被污染')
     } finally { h.host.compactionOverride.dispose() }
+  })
+})
+
+
+describe('#44 收缩开关/触发线/skipStart 接线', () => {
+  it('autoPruneToolResults=false 时不收缩', async () => {
+    const h = makeHost({ tokens: 100000, bigChars: 90000 })
+    h.live.autoPruneToolResults = false
+    try {
+      await h.host.precompactTick({ session: h.session })
+      assert.equal(h.appended.filter(e => e.type === 'tool/result').length, 0)
+    } finally { h.host.compactionOverride.dispose() }
+  })
+
+  it('compactReplaceNative=false 时不收缩', async () => {
+    const h = makeHost({ tokens: 100000, bigChars: 90000 })
+    h.live.compactReplaceNative = false
+    try {
+      await h.host.precompactTick({ session: h.session })
+      assert.equal(h.appended.filter(e => e.type === 'tool/result').length, 0)
+    } finally { h.host.compactionOverride.dispose() }
+  })
+
+  it('tokens 低于真实触发线（仅高于 trigger-60k）不收缩', async () => {
+    const h = makeHost({ tokens: 90000, bigChars: 90000 })
+    try {
+      await h.host.precompactTick({ session: h.session })
+      assert.equal(h.appended.filter(e => e.type === 'tool/result').length, 0)
+    } finally { h.host.compactionOverride.dispose() }
+  })
+
+  it('skipStart=true 仍刷新 breaker usage 并落盘，但不调用 maybeStart', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-tick-skipstart-'))
+    const h = makeHost({ tokens: 120000, bigChars: 9000, bigUserChars: 120000, dataDir })
+    try {
+      saveBreakerState(dataDir, h.session.id, createCompactionBreaker({ phase: 'idle', budgetTokens: 1, windowTokens: 1 }))
+      await h.host.precompactTick({ session: h.session }, { skipStart: true })
+      assert.ok(h.appended.some(e => e.type === 'tool/result'), '仍先收缩')
+      assert.equal(h.calls.maybeStart.length, 0, 'skipStart 跳过摘要启动')
+      const state = loadBreakerState(dataDir, h.session.id)
+      assert.equal(state.budgetTokens, 100000, 'breaker usage 已按真实触发线更新')
+      assert.equal(state.windowTokens, 200000, '窗口已刷新')
+    } finally {
+      h.host.compactionOverride.dispose()
+      await fs.rm(dataDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('#7 统一收缩策略输入（hook 与 tick 同一 helper/策略）', () => {
+  it('resolveShrinkPolicy 使用路由 provider/model/maxTokens 作为 reserved，与宿主策略一致', async () => {
+    const { resolveShrinkPolicy, shrinkBeforeSummary } = await import('../lib/shrink-before-summary.mjs')
+    const { resolveCompactionPolicy } = await import('../lib/compaction-engine.mjs')
+    const live = { compactThresholdPercent: 50, compactThresholdTokens: 0, compactReplaceNative: true }
+    const route = { provider: 'p-route', model: 'm-route', maxTokens: 8000 }
+    const baseConfig = { thresholdRatio: 0.5, headroomTokens: 16384 }
+    const ours = resolveShrinkPolicy({ live, contextWindow: 200000, route, baseConfig })
+    const host = resolveCompactionPolicy({ thresholdTokens: 0, thresholdPercent: 50, contextWindow: 200000, reservedCompletionTokens: 8000, baseConfig, provider: 'p-route', model: 'm-route' })
+    assert.equal(ours.effectiveThresholdTokens, host.effectiveThresholdTokens)
+    const skipped = shrinkBeforeSummary({ session: {}, tokenMeter: null, live, contextWindow: 200000, contextTokens: 1000, route, baseConfig, warn: () => {} })
+    assert.equal(skipped.skipped, 'below-trigger')
+    assert.equal(skipped.changed, 0)
   })
 })

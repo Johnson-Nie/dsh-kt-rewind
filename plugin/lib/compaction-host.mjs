@@ -19,7 +19,8 @@ import { messageOf } from './errors.mjs'
 import { currentSurfaceSeqs } from './handoff.mjs'
 import { stripSummaryPreservedExtras } from './preservation.mjs'
 import { filterCommitments } from './summary-commitments.mjs'
-import { buildSummaryTranslationPrompt, detectPrimaryScript, isSummaryLanguageMismatch } from './summary-language.mjs'
+import { buildSummaryTranslationPrompt, classifySummaryFailure, detectPrimaryScript, isSummaryLanguageMismatch } from './summary-language.mjs'
+export { classifySummaryFailure }
 import { cleanPromptText, messageContentOf, projectTrajectory, renderParentView, visibleTextFromContent } from './trajectory.mjs'
 
 const SUMMARY_TIMEOUT_MS = 180_000
@@ -40,6 +41,7 @@ export const SUMMARY_TAIL_REMINDER = [
   '## Final reminder',
   '- Record only what the transcript supports; never invent facts, files, commands or results.',
   '- Mark work that was not done or not verified as "not done"; unsupported claims must not be reported as completed.',
+  '- Mark any claim that is not supported by tool output as "(not supported by tool output)" and never present it as verified.',
   '- Keep the exact 7-section summary format from the guide (no extra sections, no whole-document code fence).',
 ].join('\n')
 /** #39 请求字节预算：估算 token = chars/3，UTF-8 每字符最多 3 字节 → 9 字节/token 上限；目标占预算 90%，收紧后 67.5%。 */
@@ -67,7 +69,7 @@ export function latestUserTextOf(events) {
     if (event.data?.source?.kind === MARKER_SOURCE_KIND) continue
     if (event.type !== 'user/message') continue
     const kind = event.data?.source?.kind
-    if (kind !== undefined && kind !== 'user') continue
+    if (kind !== 'user') continue
     const text = visibleTextFromContent(messageContentOf(event)).trim()
     if (text === '') continue
     const seq = Number.isInteger(event.seq) ? event.seq : -1
@@ -76,9 +78,50 @@ export function latestUserTextOf(events) {
   return latest === null ? '' : latest.text
 }
 
-/** 最新真实用户消息前 200 字节，作为摘要语言锚点。 */
+/** 语言锚点最多回看的最近真实用户消息条数。 */
+const LANGUAGE_ANCHOR_LOOKBACK = 3
+// 短回复阈值：prose 词数 < 2，或主导文字字符数低于下限（拉丁 < 8、CJK < 4，按信息密度区分）
+// 的短回复（如 ok / continue / go on / 继续）不足以判断会话语言，跳过它向前回看。
+const LANGUAGE_ANCHOR_MIN_LATIN_CHARS = 8
+const LANGUAGE_ANCHOR_MIN_CJK_CHARS = 4
+const LANGUAGE_ANCHOR_MIN_WORDS = 2
+
+function isSubstantiveLanguageSample(text) {
+  const sample = String(text ?? '').trim()
+  if (sample === '') return false
+  const cjkChars = (sample.match(/[\u3400-\u9fff\uf900-\ufaff]/gu) ?? []).length
+  const latinWords = sample.match(/[A-Za-z][A-Za-z0-9'_-]*/g) ?? []
+  const latinChars = (sample.match(/[A-Za-z]/g) ?? []).length
+  const dominantIsCjk = cjkChars >= latinChars
+  const enoughDominantChars = dominantIsCjk ? cjkChars >= LANGUAGE_ANCHOR_MIN_CJK_CHARS : latinChars >= LANGUAGE_ANCHOR_MIN_LATIN_CHARS
+  const proseWords = latinWords.length + cjkChars
+  return proseWords >= LANGUAGE_ANCHOR_MIN_WORDS && enoughDominantChars
+}
+
+/** 语言锚点文本：从最近 3 条真实用户消息向前找最近一条足够长的，全部过短则退回最新一条。 */
+export function languageAnchorTextOf(events) {
+  const samples = []
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || isSummaryEvent(event)) continue
+    if (event.data?.source?.kind === MARKER_SOURCE_KIND) continue
+    if (event.type !== 'user/message') continue
+    if (event.data?.source?.kind !== 'user') continue
+    const text = visibleTextFromContent(messageContentOf(event)).trim()
+    if (text === '') continue
+    const seq = Number.isInteger(event.seq) ? event.seq : -1
+    samples.push({ seq, text })
+  }
+  samples.sort((a, b) => a.seq - b.seq)
+  const recent = samples.slice(-LANGUAGE_ANCHOR_LOOKBACK)
+  for (let index = recent.length - 1; index >= 0; index -= 1) {
+    if (isSubstantiveLanguageSample(recent[index].text)) return recent[index].text
+  }
+  return samples.length > 0 ? samples[samples.length - 1].text : ''
+}
+
+/** 语言锚点前 200 字节，作为摘要语言锚点。 */
 export function languageAnchorOf(events) {
-  return truncateUtf8Bytes(latestUserTextOf(events), LANGUAGE_ANCHOR_BYTES)
+  return truncateUtf8Bytes(languageAnchorTextOf(events), LANGUAGE_ANCHOR_BYTES)
 }
 
 function languageAnchorBlock(anchor) {
@@ -95,31 +138,43 @@ function withRequestTail(user, anchor) {
   return parts.join('\n\n')
 }
 
-/** 按字节上限裁剪序列化 transcript：保留最新 〔seq:N〕 块，丢弃最旧块并标注可用 kt_recall 回读。 */
-function trimTranscriptToBytes(transcript, maxBytes) {
+/** 按字节上限裁剪序列化 transcript：保留最新 〔seq:N〕 块，丢弃旧块时必定保留省略与 kt_recall 回读标记。 */
+export function trimTranscriptToBytes(transcript, maxBytes) {
   const raw = String(transcript ?? '')
-  if (Buffer.byteLength(raw, 'utf8') <= maxBytes) return raw
+  const limit = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0
+  if (Buffer.byteLength(raw, 'utf8') <= limit) return raw
   const marker = '〔earlier transcript entries omitted to fit the request byte budget; use kt_recall with seq to read them〕'
   const clipMarker = '\n…[transcript clipped to fit the request byte budget; use kt_recall to read the full text]'
+  const shortMarker = '〔earlier entries omitted; use kt_recall〕'
   const blocks = raw.split(/\n\n(?=〔seq:)/u)
   const kept = []
   let used = 0
   for (let index = blocks.length - 1; index >= 0; index -= 1) {
     const size = Buffer.byteLength(blocks[index], 'utf8') + (kept.length > 0 ? 2 : 0)
-    if (kept.length > 0 && used + size > maxBytes) break
+    if (kept.length > 0 && used + size > limit) break
     kept.unshift(blocks[index])
     used += size
   }
-  let out = kept.join('\n\n')
+  const out = kept.join('\n\n')
+  if (limit <= 0) return ''
   if (kept.length < blocks.length) {
-    const withMarker = `${marker}\n\n${out}`
-    if (Buffer.byteLength(withMarker, 'utf8') <= maxBytes) return withMarker
+    const markerBlock = `${marker}\n\n`
+    const markerBytes = Buffer.byteLength(markerBlock, 'utf8')
+    const clipBytes = Buffer.byteLength(clipMarker, 'utf8')
+    if (markerBytes + Buffer.byteLength(out, 'utf8') <= limit) return `${markerBlock}${out}`
+    const bodyBudget = limit - markerBytes - clipBytes
+    if (bodyBudget >= 0) return `${markerBlock}${truncateUtf8Bytes(out, bodyBudget)}${clipMarker}`
+    // 极端预算：完整 marker+clipMarker 放不下时退回短标记，仍保证含 kt_recall 且 ≤ limit。
+    const shortBytes = Buffer.byteLength(shortMarker, 'utf8')
+    if (shortBytes >= limit) return truncateUtf8Bytes(shortMarker, limit)
+    const tailBudget = limit - shortBytes - 1
+    const tail = tailBudget > 0 ? truncateUtf8Bytes(out, tailBudget) : ''
+    return tail === '' ? shortMarker : `${shortMarker}\n${tail}`
   }
-  if (Buffer.byteLength(out, 'utf8') > maxBytes) {
-    const markerBytes = Buffer.byteLength(`${marker}\n\n`, 'utf8') + Buffer.byteLength(clipMarker, 'utf8')
-    out = `${marker}\n\n${truncateUtf8Bytes(out, Math.max(0, maxBytes - markerBytes))}${clipMarker}`
-  }
-  return out
+  // 单个块自身超限：保留开头并拼接截断标记。
+  const clipBytes = Buffer.byteLength(clipMarker, 'utf8')
+  if (limit <= clipBytes) return truncateUtf8Bytes(`${shortMarker}${clipMarker}`, limit)
+  return `${truncateUtf8Bytes(out, limit - clipBytes)}${clipMarker}`
 }
 
 /**
@@ -173,25 +228,6 @@ export function validateSummarySkeleton(markdown) {
   }).join('\n').trim()
   if (body === '') return { ok: false, error: '摘要各节均为空' }
   return { ok: true }
-}
-
-const SUMMARY_AUTH_CONFIG_PATTERN = /Authentication|Unauthorized|401|403|forbidden|invalid api key|api[_ -]?key|config|配置|未配置|MODEL_UNAVAILABLE|权限|quota|billing|余额/iu
-
-/** 唯一错误分级：把两条摘要路径的模型/骨架错误归并到同一组可判定类别。 */
-export function classifySummaryFailure(reason, signal) {
-  if (signal?.aborted === true) return 'aborted'
-  const raw = String(reason ?? '')
-  if (/AbortError|aborted|已中止|中止/u.test(raw)) return 'aborted'
-  if (/超时|timeout|timed out/iu.test(raw)) return 'timeout'
-  // 长度类：max-tokens / max_tokens / finish_reason=length / too long / context length 等统一归 max_tokens（保持既有类别名兼容）。
-  if (/max[-_ ]?tokens?|finish_reason\s*[=:]\s*length|finish[^\n]*length|\blength\b|too long|context length|token limit|输出上限|长度/iu.test(raw)) return 'max_tokens'
-  if (/tool-call|工具调用/iu.test(raw)) return 'tool_call'
-  if (/空摘要|empty summary|返回空/iu.test(raw)) return 'empty_summary'
-  if (/骨架校验|skeleton/iu.test(raw)) return 'skeleton_failed'
-  if (/rate.?limit|too many requests|\b429\b|限流|请求过于频繁/iu.test(raw)) return 'rate_limit'
-  if (/service unavailable|internal server error|bad gateway|server error|\b5\d\d\b|overloaded|服务端|服务不可用/iu.test(raw)) return 'server_error'
-  if (SUMMARY_AUTH_CONFIG_PATTERN.test(raw)) return 'auth_config'
-  return 'model_failed'
 }
 
 /**
@@ -405,7 +441,7 @@ async function iterateStream(streamLike) {
  */
 export async function callSummaryModelOnce({
   llm, selection, system, user, timeoutMs, sessionId, signal,
-  label = '压缩摘要模型调用', validateSkeleton = true, maxOutputTokens,
+  label = '压缩摘要模型调用', validateSkeleton = true, maxOutputTokens, reasoningEffort,
 }) {
   const fail = (error, finish) => ({
     ok: false, error, category: classifySummaryFailure(error, signal), reason: error,
@@ -433,6 +469,7 @@ export async function callSummaryModelOnce({
           messages: [createUserMessage({ content: [{ type: 'text', text: user }], source: { kind: 'user' } })],
           system,
           purpose: 'compaction',
+          ...(typeof reasoningEffort === 'string' && reasoningEffort !== '' ? { reasoningEffort } : {}),
           ...sessionPart,
           signal: controller.signal,
         }
@@ -594,7 +631,7 @@ async function translateSummaryMarkdown({ llm, selection, markdown, targetScript
   const tr = await callSummaryModelOnce({
     llm, selection, system: prompt.system, user: prompt.user,
     timeoutMs: Math.min(limitMs, TRANSLATION_TIMEOUT_MS), sessionId, signal,
-    label: '摘要翻译调用', validateSkeleton: false,
+    label: '摘要翻译调用', validateSkeleton: false, reasoningEffort: 'low',
     maxOutputTokens: Math.min(selection.maxTokens || DEFAULT_SUMMARY_MAX_TOKENS, TRANSLATION_MAX_TOKENS),
   })
   if (signal?.aborted) return { aborted: true }
@@ -634,7 +671,15 @@ async function executeSummaryKernel({
       if (totalBytes > byteBudget) {
         // 字节预算含锚点与尾提醒：overhead 之外的额度才给 transcript，预留的尾提醒不被裁掉。
         const overheadBytes = totalBytes - Buffer.byteLength(fittedTranscript, 'utf8')
-        fittedTranscript = trimTranscriptToBytes(fittedTranscript, Math.max(128, byteBudget - overheadBytes))
+        const transcriptBudget = byteBudget - overheadBytes
+        // #39 预算不足时不强行 Math.max(128, …) 发超预算请求，直接返回明确失败原因。
+        if (transcriptBudget <= 0) {
+          return {
+            error: `摘要请求固定开销 ${overheadBytes}B ≥ 字节预算 ${byteBudget}B（请求预算 ${requestByteBudget}B，比例 ${ratio}），未发送超预算请求`,
+            category: 'budget_insufficient',
+          }
+        }
+        fittedTranscript = trimTranscriptToBytes(fittedTranscript, transcriptBudget)
         prompt = buildPrompt(fittedTranscript)
       }
     }
@@ -644,28 +689,16 @@ async function executeSummaryKernel({
   const callOnce = async ({ mode, transcript, prev = '', ratio = SUMMARY_TARGET_RATIO }) => {
     if (signal?.aborted) return { ok: false, error: ABORT_TEXT, category: 'aborted' }
     const request = buildRequest({ mode, transcript, prev, ratio })
+    if (request.error !== undefined) return { ok: false, error: request.error, category: request.category ?? 'budget_insufficient', requestBytes: 0 }
     const res = await callSummaryModelOnce({ llm, selection, system: request.system, user: request.user, timeoutMs, sessionId, signal })
     if (!res.ok) return { ...res, requestBytes: request.requestBytes }
     if (res.usage && typeof res.usage === 'object') {
       if (Number.isFinite(res.usage.inputTokens)) usage.inputTokens += res.usage.inputTokens
       if (Number.isFinite(res.usage.outputTokens)) usage.outputTokens += res.usage.outputTokens
     }
-    let markdown = res.text
-    if (isSummaryLanguageMismatch(userLanguageText, markdown)) {
-      const translated = await translateSummaryMarkdown({
-        llm, selection, markdown, targetScript: detectPrimaryScript(userLanguageText) ?? 'cjk', timeoutMs, sessionId, signal,
-      })
-      if (translated.aborted) return { ok: false, error: ABORT_TEXT }
-      if (translated.usage && typeof translated.usage === 'object') {
-        if (Number.isFinite(translated.usage.inputTokens)) usage.inputTokens += translated.usage.inputTokens
-        if (Number.isFinite(translated.usage.outputTokens)) usage.outputTokens += translated.usage.outputTokens
-      }
-      // 复检不过（仍不匹配）或骨架损坏 → 保留原文 fail-open，不硬失败。
-      if (translated.ok && !isSummaryLanguageMismatch(userLanguageText, translated.markdown)) markdown = translated.markdown
-    }
     passes += 1
-    // 骨架已在 callSummaryModelOnce 内统一校验（不做反馈重试循环，零额外模型调用）。
-    return { ok: true, markdown, requestBytes: request.requestBytes }
+    // 骨架已在 callSummaryModelOnce 内统一校验（不做反馈重试循环，零额外模型调用）；翻译移到全部批次合并后只做一次。
+    return { ok: true, markdown: res.text, requestBytes: request.requestBytes }
   }
 
   const baseOk = () => ({ passes, provider: selection.provider, model: selection.model, usage, maxTokens: selection.maxTokens })
@@ -676,7 +709,7 @@ async function executeSummaryKernel({
     : requestedBatch
   const singleToolMaxChars = Math.max(1, Math.floor(effectiveBatchTokens * 0.5 * 2.5))
   const anchor = languageAnchorOf(events)
-  const userLanguageText = latestUserTextOf(events)
+  const userLanguageText = languageAnchorTextOf(events)
   const requestByteBudget = Math.floor(effectiveBatchTokens * SUMMARY_BYTES_PER_TOKEN)
 
   const shadowedSeqs = Array.isArray(plan?.shadowedSeqs) ? plan.shadowedSeqs : []
@@ -771,21 +804,36 @@ async function executeSummaryKernel({
       if (!res.ok && res.category === 'max_tokens') {
         // #43 首次长度拒绝：输入瘦身目标收紧一档（90% → 67.5% 硬上限）重试一次；auth/限流/服务端错误不进入此分支。
         const tightened = buildRequest({ mode, transcript: serialized, prev: rolling, ratio: SUMMARY_TIGHTENED_TARGET_RATIO })
-        if (tightened.requestBytes >= res.requestBytes) {
-          return { ok: false, error: `${res.error}（收紧输入后估算未变小：${tightened.requestBytes}B ≥ ${res.requestBytes}B，未重发，直接降级不生成摘要）` }
+        if (tightened.error !== undefined || tightened.requestBytes >= res.requestBytes) {
+          return { ok: false, error: `${res.error}（收紧输入后估算未变小：${tightened.requestBytes}B ≥ ${res.requestBytes}B，未重发，直接降级不生成摘要）`, category: res.category }
         }
         res = await callOnce({ mode, transcript: serialized, prev: rolling, ratio: SUMMARY_TIGHTENED_TARGET_RATIO })
         if (!res.ok) {
-          if (res.category !== 'max_tokens') return { ok: false, error: res.error }
-          return { ok: false, error: `${res.error}（已收紧输入到 ${SUMMARY_TIGHTENED_TARGET_RATIO * 100}% 预算并重试一次仍被长度拒绝，降级不生成摘要）` }
+          if (res.category !== 'max_tokens') return { ok: false, error: res.error, category: res.category }
+          return { ok: false, error: `${res.error}（已收紧输入到 ${SUMMARY_TIGHTENED_TARGET_RATIO * 100}% 预算并重试一次仍被长度拒绝，降级不生成摘要）`, category: res.category }
         }
       }
-      if (!res.ok) return { ok: false, error: res.error }
+      if (!res.ok) return { ok: false, error: res.error, category: res.category }
       rolling = res.markdown
     }
-    // #35 Commitments 机械过滤：只保留能被对应说话人原文逐字支撑的引文承诺（runProgressSummary 与 summarizeEngineWithGuide 共用此内核）。
-    markdown = filterCommitments(rolling, events)
+    markdown = rolling
   }
+
+  // #40 语言不匹配兜底：全部批次合并完成后只翻译一次（低 effort）；复检不过或骨架损坏保留原文 fail-open。
+  if (markdown.trim() !== '' && isSummaryLanguageMismatch(userLanguageText, markdown)) {
+    const translated = await translateSummaryMarkdown({
+      llm, selection, markdown, targetScript: detectPrimaryScript(userLanguageText) ?? 'cjk', timeoutMs, sessionId, signal,
+    })
+    if (translated.aborted) return { ok: false, error: ABORT_TEXT, category: 'aborted' }
+    if (translated.usage && typeof translated.usage === 'object') {
+      if (Number.isFinite(translated.usage.inputTokens)) usage.inputTokens += translated.usage.inputTokens
+      if (Number.isFinite(translated.usage.outputTokens)) usage.outputTokens += translated.usage.outputTokens
+    }
+    if (translated.ok && !isSummaryLanguageMismatch(userLanguageText, translated.markdown)) markdown = translated.markdown
+  }
+
+  // #35 Commitments 机械过滤：只保留能被对应说话人原文逐字支撑的引文承诺（runProgressSummary 与 summarizeEngineWithGuide 共用此内核）。
+  if (freshHistorySeqs.length > 0) markdown = filterCommitments(markdown, events)
 
   if (markdown.trim() === '') return { ok: false, error: emptySummaryErrorText('empty-result') }
   try {
@@ -823,7 +871,7 @@ export async function runProgressSummary({
       parentContext: buildParentContextExcerpt({ ctx, session, tokenMeter: ctx?.get?.('tokenMeter') }),
       warn,
     })
-    if (!core.ok) return { ok: false, error: core.error }
+    if (!core.ok) return { ok: false, error: core.error, category: core.category ?? classifySummaryFailure(core.error, signal) }
     return {
       ok: true,
       markdown: core.markdown,
@@ -891,8 +939,10 @@ export async function summarizeEngineWithGuide({ ctx, engine, input, agent, sign
       abortError.name = 'AbortError'
       throw abortError
     }
-    const error = new Error(core.error)
-    if (/max-tokens/u.test(core.error)) error.noFallback = true
+    const category = core.category ?? classifySummaryFailure(core.error, signal)
+    const error = new Error(`${category}: ${core.error}`)
+    error.category = category
+    error.noFallback = true
     throw error
   }
   return {

@@ -220,3 +220,26 @@ describe('#35 内核接线：摘要产出后经 Commitments 过滤', () => {
     assert.equal(engineRes.result.summary[0].text, EXPECTED_MD)
   })
 })
+
+describe('#35 NONE_LINE 收紧为整行匹配', () => {
+  it('以「无」开头的真实承诺保留；纯 none/无/暂无/n/a 行仍被识别并移除', () => {
+    const md = [
+      '## Commitments & Constraints',
+      '- 无需额外依赖 (user: "请保持简洁")',
+      '- 无法在离线环境运行 (user: "不要改接口")',
+      '- 用户偏好简洁 (user: "请保持简洁")',
+      '- 暂无',
+      '- None',
+      '- N/A',
+      '- 无。',
+    ].join('\n')
+    const out = filterCommitments(md, EVENTS)
+    assert.ok(out.includes('- 无需额外依赖 (user: "请保持简洁")'), '「无」开头的真实承诺必须保留')
+    assert.ok(out.includes('- 无法在离线环境运行 (user: "不要改接口")'), '「无法…」不得被当作 none 行')
+    assert.ok(out.includes('- 用户偏好简洁 (user: "请保持简洁")'))
+    assert.equal(/^-\s*(暂无|None|N\/A|无。)\s*$/mu.test(out), false, '纯 none 行应被移除')
+    const noneOnly = filterCommitments('## Commitments & Constraints\n- 暂无\n- None\n', EVENTS)
+    assert.ok(noneOnly.includes('- 暂无'))
+    assert.equal(noneOnly.includes('- None'), false)
+  })
+})

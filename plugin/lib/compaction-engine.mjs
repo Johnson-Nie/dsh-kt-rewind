@@ -6,8 +6,10 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 // 压缩引擎实例上包装 summarize；开关（compactReplaceNative）打开时用压缩指南文档生成摘要，
 // 关闭时原样调用原生 summarize。原生自动压缩、溢出恢复与 /compact 都走这个钩子。
 
-import { pruneOldToolResults, pruneOldToolResultsWithDigest, shrinkOldToolResults } from './tool-prune.mjs'
-import { measureContextTokens, prewriteStartTokens } from './precompact.mjs'
+import { pruneOldToolResults, pruneOldToolResultsWithDigest } from './tool-prune.mjs'
+import { measureContextTokens } from './precompact.mjs'
+import { readShrinkRoute, shrinkBeforeSummary } from './shrink-before-summary.mjs'
+import { classifySummaryFailure } from './summary-language.mjs'
 
 const PATCH_MARK = Symbol.for('dsh-kt-rewind.compaction-engine-patch')
 
@@ -458,6 +460,10 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         if (Number.isFinite(win) && win > 0) activeContextWindows.set(sessionId, win)
       }
       const invoke = async () => {
+        // #42：挂起会话的自动压缩入口直接返回 null（不落宿主原生自动压缩）；手动路径（compactNow/compactRegion）不受影响。
+        const isManual = manualCompactionALS.getStore() === true
+        const autoSuspended = sessionId !== undefined && !isManual && typeof isAutoCompactionSuspended === 'function' && isAutoCompactionSuspended(sessionId) === true
+        if (autoSuspended && (methodName === 'compactIfNeeded' || methodName === 'compactPressure' || methodName === 'compactStepPressure')) return null
         // 切模型时按新 header 的 provider/model 解析新窗口，避免 tokens 阈值继续用旧模型窗口换算。
         if (sessionId !== undefined && (methodName === 'compactPressure' || methodName === 'compactStepPressure')) {
           const headerArg = args[1]
@@ -579,29 +585,39 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
                 }
               }
               if (!progressMarkdown) {
-                const summaryRes = await runKernel({
-                  ctx,
-                  dataDir: dataDirOf(),
-                  sessionId,
-                  session: agent?.session,
-                  agent,
-                  events: session.snapshotEvents(),
-                  plan: { shadowedSeqs },
-                  focus: '',
-                  timeoutMs: 180_000,
-                  batchTokens: live.compactSummaryBatchTokens,
-                  modelContextWindow: readContextWindow(session),
-                  signal,
-                  warn,
-                })
+                let summaryRes
+                try {
+                  summaryRes = await runKernel({
+                    ctx,
+                    dataDir: dataDirOf(),
+                    sessionId,
+                    session: agent?.session,
+                    agent,
+                    events: session.snapshotEvents(),
+                    plan: { shadowedSeqs },
+                    focus: '',
+                    timeoutMs: 180_000,
+                    batchTokens: live.compactSummaryBatchTokens,
+                    modelContextWindow: readContextWindow(session),
+                    signal,
+                    warn,
+                  })
+                } catch (kernelError) {
+                  if (signal?.aborted === true || kernelError?.name === 'AbortError') throw kernelError
+                  const reason = kernelError && typeof kernelError.message === 'string' ? kernelError.message : String(kernelError)
+                  const category = classifySummaryFailure(reason, signal)
+                  const err = new Error(`guide 压缩摘要失败（${category}）：${reason}`)
+                  err.category = category
+                  err.noFallback = true
+                  throw err
+                }
                 if (summaryRes?.ok !== true || typeof summaryRes.markdown !== 'string' || summaryRes.markdown.trim() === '') {
                   const errText = String(summaryRes?.error ?? '进度摘要为空')
-                  if (/max-tokens|截断/u.test(errText)) {
-                    const err = new Error(`guide 压缩摘要未完整生成：${errText}`)
-                    err.noFallback = true
-                    throw err
-                  }
-                  throw new Error(errText)
+                  const category = summaryRes?.category ?? classifySummaryFailure(errText, signal)
+                  const err = new Error(`guide 压缩摘要未完整生成（${category}）：${errText}`)
+                  err.category = category
+                  err.noFallback = true
+                  throw err
                 }
                 progressMarkdown = summaryRes.markdown
                 meta = summaryRes
@@ -636,7 +652,8 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
             warn('kt-rewind: 未能将宿主压缩输入映射到当前 surface 区间，交回原生压缩')
           }
         } else if (suspendedAuto) {
-          warn('kt-rewind: 自动压缩已熔断挂起，跳过自动接管交宿主原生处理')
+          warn('kt-rewind: 自动压缩已熔断挂起，跳过自动压缩（手动压缩仍可用）')
+          return { summary: [], rawOutput: [], llmStreamCall: false, skipped: 'auto-compaction-suspended' }
         }
         const result = await original.call(this, input, agent, signal)
         return result
@@ -654,16 +671,20 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         }
         const percent = effectiveThresholdPercent(getLive().compactThresholdPercent)
         const tokens = effectiveThresholdTokens(getLive().compactThresholdTokens)
-        if (percent <= 0 && tokens <= 0) return baseConfig
-        // 绝对阈值按当前触发会话窗口换算；窗口未知时降级原生，不猜测。
         const storeSessionId = sessionALS.getStore()
         const configSessionId = typeof storeSessionId === 'string' && storeSessionId !== '' ? storeSessionId : undefined
+        // #42：挂起会话返回禁用自动触发的配置（宿主 config.auto=false 语义）；手动压缩调用链保持原配置。
+        const isManual = manualCompactionALS.getStore() === true
+        const suspendedConfig = configSessionId !== undefined && !isManual && typeof isAutoCompactionSuspended === 'function' && isAutoCompactionSuspended(configSessionId) === true
+        const withAuto = (cfg) => (suspendedConfig ? { ...cfg, auto: false } : cfg)
+        if (percent <= 0 && tokens <= 0) return withAuto(baseConfig)
+        // 绝对阈值按当前触发会话窗口换算；窗口未知时降级原生，不猜测。
         const window = tokens > 0 && configSessionId !== undefined ? ((modelWindowOverrides.get(configSessionId) ?? activeContextWindows.get(configSessionId)) ?? 0) : 0
         const key = `${configSessionId ?? ''}:${percent}:${tokens}:${window}:${String(baseConfig?.thresholdRatio)}`
         if (configCache.key !== key) {
           configCache = { key, config: buildThresholdAdjustedConfig(baseConfig, { percent, tokens, contextWindow: window }) }
         }
-        return configCache.config
+        return withAuto(configCache.config)
       }
       const configDescriptor = Object.getOwnPropertyDescriptor(engine, 'config')
       let configOverridden = false
@@ -802,7 +823,8 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
       } catch (error) {
         warn(`kt-rewind: pre-step tool prune failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
       }
-      // #44：自动压缩触发前先按优先级收缩旧工具结果；估算回到预算内则本轮不触发摘要（跳过 precompactTick）。
+      // #44/#7：自动压缩触发前用统一策略收缩旧工具结果（与 host precompactTick 同一 helper/输入）；
+      // 估算回到触发线下时只跳过摘要启动，仍调用 precompactTick 刷新 breaker usage/窗口。
       let skipSummaryTick = false
       try {
         const session = payload?.agent?.session
@@ -815,37 +837,23 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
             let contextTokens
             if (measured && Number.isFinite(measured.tokens)) contextTokens = measured.tokens
             else if (measured && Number.isFinite(measured.projectedTokens)) contextTokens = measured.projectedTokens
-            const policy = resolveCompactionPolicy({
-              thresholdTokens: live.compactThresholdTokens,
-              thresholdPercent: live.compactThresholdPercent,
-              contextWindow,
-              reservedCompletionTokens: 0,
-              baseConfig: hostBaseConfig(),
+            const shrink = shrinkBeforeSummary({
+              session, tokenMeter: meter, live, contextWindow, contextTokens,
+              route: readShrinkRoute(session), baseConfig: hostBaseConfig(), warn,
             })
-            const triggerTokens = policy.effectiveThresholdTokens
-            const prewriteLine = Number.isFinite(triggerTokens) && triggerTokens > 0 ? prewriteStartTokens(triggerTokens) : NaN
-            if (Number.isFinite(contextTokens) && Number.isFinite(prewriteLine) && contextTokens >= prewriteLine) {
-              const shrink = shrinkOldToolResults({
-                session, tokenMeter: meter, requiredSavings: Math.max(1, Math.ceil(contextTokens - prewriteLine)), modelContextWindow: contextWindow,
-                keepRecent: live.toolPruneKeepRecent, keepTokens: live.toolPruneKeepTokens, warn,
-              })
-              if (shrink.changed > 0) {
-                const saved = Math.max(0, shrink.tokensBefore - shrink.tokensAfter)
-                warn(`kt-rewind: shrunk ${shrink.changed} old tool outputs before auto compaction (${saved} tokens saved)`)
-                if (Math.max(0, contextTokens - saved) < prewriteLine) skipSummaryTick = true
-              }
+            if (shrink.changed > 0) {
+              warn(`kt-rewind: shrunk ${shrink.changed} old tool outputs before auto compaction (${shrink.saved} tokens saved)`)
+              if (shrink.belowTriggerAfter) skipSummaryTick = true
             }
           }
         }
       } catch (error) {
         warn(`kt-rewind: pre-step tool shrink failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
       }
-      if (!skipSummaryTick) {
-        try {
-          const pending = precompactTick?.(payload?.agent)
-          if (pending && typeof pending.then === 'function') pending.catch(() => { /* 预写后台草稿绝不阻塞主对话 */ })
-        } catch { /* 预写后台草稿绝不阻塞主对话 */ }
-      }
+      try {
+        const pending = precompactTick?.(payload?.agent, { skipStart: skipSummaryTick })
+        if (pending && typeof pending.then === 'function') pending.catch(() => { /* 预写后台草稿绝不阻塞主对话 */ })
+      } catch { /* 预写后台草稿绝不阻塞主对话 */ }
       return typeof next === 'function' ? next() : undefined
     }, { prepend: true })
   } catch {

@@ -267,9 +267,14 @@ export function buildCompactionPrompt({ guide, transcript, focus, mode = 'initia
 export function composeCompactReplacement(doc, options = {}) {
   const state = normalizeTurnState(options?.state ?? options?.turnState)
   const framing = turnFraming(state)
-  const text = String(doc ?? '').trim()
-  // 幂等：已包装过的文档原样返回；正文自带框定句/三版 turn 框定行时去重，按目标状态重排一份。
-  if (text.startsWith(COMPACT_PREAMBLE) && text.includes('<compacted-summary>')) return text
+  let text = String(doc ?? '').trim()
+  // #36/#38：已包装过的输入先剥掉旧 preamble / 框定行 / <compacted-summary> 外壳再按目标 state 重组，
+  // 同 state 幂等不重复，换 state 正确替换旧框定。
+  if (text.startsWith(COMPACT_PREAMBLE)) {
+    text = text.slice(COMPACT_PREAMBLE.length).trim()
+    const wrapped = /<compacted-summary>\s*([\s\S]*?)\s*<\/compacted-summary>/u.exec(text)
+    if (wrapped !== null) text = wrapped[1]
+  }
   const body = stripTurnFramingLines(text)
   return `${COMPACT_PREAMBLE}\n${framing.opening}\n\n<compacted-summary>\n${body}\n</compacted-summary>\n\n${framing.tail}`
 }
@@ -293,7 +298,7 @@ export function estimateEventTokens(event) {
   return Math.ceil(chars / 3)
 }
 
-function isRealUserEvent(event) {
+export function isRealUserEvent(event) {
   return event?.type === 'user/message' && event?.data?.source?.kind === 'user'
 }
 
