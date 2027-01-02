@@ -325,3 +325,27 @@ describe('#38 最终回复计入保留预算（planCompact）', () => {
     assert.equal(manualSettled.turnState, 'settled')
   })
 })
+
+describe('#3 压缩熔断通知不得冒充真实用户消息', () => {
+  const notice = (seq) => ({
+    type: 'user/message', seq,
+    data: { id: `n${seq}`, role: 'user', content: [{ type: 'text', text: '自动压缩已连续失败，已熔断挂起，请手动处理。' }], source: { kind: 'plugin:kt-rewind-notice' } },
+  })
+  it('英文会话 + 熔断通知：latestUserTextOf / languageAnchorOf 仍为英文用户消息', async () => {
+    const { latestUserTextOf, languageAnchorOf } = await import('../lib/compaction-host.mjs')
+    const events = [system(0), user(10, 'Please fix the failing tests and report the result.'), assistant(11, 'I will check.'), notice(12)]
+    assert.equal(latestUserTextOf(events), 'Please fix the failing tests and report the result.')
+    assert.equal(languageAnchorOf(events), 'Please fix the failing tests and report the result.')
+  })
+  it('isRealUserEvent(通知) === false，detectTurnState / planCompact 不被通知切分或误判', async () => {
+    const { isRealUserEvent } = await import('../lib/compaction.mjs')
+    const events = [system(0), user(10, 'Please fix the failing tests.'), assistant(11, 'Done and verified.'), notice(12)]
+    assert.equal(isRealUserEvent(notice(12)), false)
+    assert.equal(isRealUserEvent(user(13, 'ok')), true)
+    assert.equal(detectTurnState(events), 'settled')
+    const eventsWithNotice = [system(0), user(10, '第一轮问题'), assistant(11, '完成'), notice(12), user(13, '继续推进')]
+    const plan = planCompact(eventsWithNotice, [0, 10, 11, 12, 13], { keepTokens: 10, estimateTokens: (event) => ({ 0: 0, 10: 10, 11: 10, 12: 1, 13: 10 }[event.seq] ?? 10) })
+    assert.equal(plan.ok, true)
+    assert.equal(plan.keptTurns, 1, '通知不计入保留轮次')
+  })
+})

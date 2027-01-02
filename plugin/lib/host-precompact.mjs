@@ -24,7 +24,7 @@ export function createHostPrecompact(deps) {
   async function notifyUser(agent, text) {
     if (!agent || typeof agent.followup !== 'function') { warn('kt-rewind: 压缩熔断挂起但当前无用户可见通知通道'); return false }
     try {
-      await agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+      await agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'plugin:kt-rewind-notice' } }))
       return true
     } catch (error) {
       warn(`kt-rewind: 压缩熔断用户通知失败: ${messageOf(error)}`)

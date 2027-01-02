@@ -293,7 +293,7 @@ export function estimateEventTokens(event) {
   return Math.ceil(chars / 3)
 }
 
-function isRealUserEvent(event) {
+export function isRealUserEvent(event) {
   return event?.type === 'user/message' && event?.data?.source?.kind === 'user'
 }
 

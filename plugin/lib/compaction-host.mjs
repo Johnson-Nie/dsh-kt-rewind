@@ -67,7 +67,7 @@ export function latestUserTextOf(events) {
     if (event.data?.source?.kind === MARKER_SOURCE_KIND) continue
     if (event.type !== 'user/message') continue
     const kind = event.data?.source?.kind
-    if (kind !== undefined && kind !== 'user') continue
+    if (kind !== 'user') continue
     const text = visibleTextFromContent(messageContentOf(event)).trim()
     if (text === '') continue
     const seq = Number.isInteger(event.seq) ? event.seq : -1

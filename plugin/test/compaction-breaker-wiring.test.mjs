@@ -116,3 +116,16 @@ describe('#42 压缩熔断 host 接线', () => {
     } finally { await h.cleanup() }
   })
 })
+
+describe('#3 熔断通知来源标记', () => {
+  it('host notifyUser 注入的通知消息 source.kind 为 plugin:kt-rewind-notice', async () => {
+    const h = await makeHost({ tokens: 120000 })
+    try {
+      saveBreakerState(h.dir, h.session.id, createCompactionBreaker({ phase: 'verify', budgetTokens: 100000, windowTokens: 200000 }))
+      const notes = []
+      await h.host.precompactTick({ session: h.session, followup: async (message) => { notes.push(message) } })
+      assert.equal(notes.length, 1)
+      assert.equal(notes[0].source?.kind, 'plugin:kt-rewind-notice')
+    } finally { await h.cleanup() }
+  })
+})
