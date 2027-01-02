@@ -31,6 +31,90 @@ export const COMPACTION_PRESERVE_FILENAME = 'compaction-preserve.md'
 const timeoutErrorText = timeoutMs => `压缩摘要生成超时（timeout，超过 ${timeoutMs}ms）`
 const emptySummaryErrorText = finishKind => `模型返回空交接文档（空摘要，finish: ${finishKind || 'unknown'}）`
 
+/** #39 语言锚点：取最新真实用户消息前 200 字节（UTF-8，不截断多字节字符）。 */
+export const LANGUAGE_ANCHOR_BYTES = 200
+/** #39 摘要请求末尾的短尾提醒。 */
+export const SUMMARY_TAIL_REMINDER = [
+  '## Final reminder',
+  '- Record only what the transcript supports; never invent facts, files, commands or results.',
+  '- Mark work that was not done or not verified as "not done"; unsupported claims must not be reported as completed.',
+  '- Keep the exact 7-section summary format from the guide (no extra sections, no whole-document code fence).',
+].join('\n')
+/** #39 请求字节预算：估算 token = chars/3，UTF-8 每字符最多 3 字节 → 9 字节/token 上限；目标占预算 90%，收紧后 67.5%。 */
+export const SUMMARY_BYTES_PER_TOKEN = 9
+export const SUMMARY_TARGET_RATIO = 0.9
+export const SUMMARY_TIGHTENED_TARGET_RATIO = 0.675
+
+function truncateUtf8Bytes(text, maxBytes) {
+  let out = ''
+  let bytes = 0
+  for (const ch of String(text ?? '')) {
+    const size = Buffer.byteLength(ch, 'utf8')
+    if (bytes + size > maxBytes) break
+    out += ch
+    bytes += size
+  }
+  return out
+}
+
+/** 最新真实用户消息（排除旧摘要节点与压缩标记）前 200 字节，作为摘要语言锚点。 */
+export function languageAnchorOf(events) {
+  let latest = null
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || isSummaryEvent(event)) continue
+    if (event.data?.source?.kind === MARKER_SOURCE_KIND) continue
+    if (event.type !== 'user/message') continue
+    const kind = event.data?.source?.kind
+    if (kind !== undefined && kind !== 'user') continue
+    const text = visibleTextFromContent(messageContentOf(event)).trim()
+    if (text === '') continue
+    const seq = Number.isInteger(event.seq) ? event.seq : -1
+    if (latest === null || seq >= latest.seq) latest = { seq, text }
+  }
+  return latest === null ? '' : truncateUtf8Bytes(latest.text, LANGUAGE_ANCHOR_BYTES)
+}
+
+function languageAnchorBlock(anchor) {
+  if (anchor === '') return ''
+  return `## Language anchor (latest user message, first ${LANGUAGE_ANCHOR_BYTES} bytes)\n${anchor}\nWrite the summary in the same primary language as this latest user message.`
+}
+
+/** 请求尾部：可选语言锚点 + 短尾提醒（尾提醒始终是最后一块）。 */
+function withRequestTail(user, anchor) {
+  const parts = [String(user ?? '')]
+  const block = languageAnchorBlock(anchor)
+  if (block !== '') parts.push(block)
+  parts.push(SUMMARY_TAIL_REMINDER)
+  return parts.join('\n\n')
+}
+
+/** 按字节上限裁剪序列化 transcript：保留最新 〔seq:N〕 块，丢弃最旧块并标注可用 kt_recall 回读。 */
+function trimTranscriptToBytes(transcript, maxBytes) {
+  const raw = String(transcript ?? '')
+  if (Buffer.byteLength(raw, 'utf8') <= maxBytes) return raw
+  const marker = '〔earlier transcript entries omitted to fit the request byte budget; use kt_recall with seq to read them〕'
+  const clipMarker = '\n…[transcript clipped to fit the request byte budget; use kt_recall to read the full text]'
+  const blocks = raw.split(/\n\n(?=〔seq:)/u)
+  const kept = []
+  let used = 0
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    const size = Buffer.byteLength(blocks[index], 'utf8') + (kept.length > 0 ? 2 : 0)
+    if (kept.length > 0 && used + size > maxBytes) break
+    kept.unshift(blocks[index])
+    used += size
+  }
+  let out = kept.join('\n\n')
+  if (kept.length < blocks.length) {
+    const withMarker = `${marker}\n\n${out}`
+    if (Buffer.byteLength(withMarker, 'utf8') <= maxBytes) return withMarker
+  }
+  if (Buffer.byteLength(out, 'utf8') > maxBytes) {
+    const markerBytes = Buffer.byteLength(`${marker}\n\n`, 'utf8') + Buffer.byteLength(clipMarker, 'utf8')
+    out = `${marker}\n\n${truncateUtf8Bytes(out, Math.max(0, maxBytes - markerBytes))}${clipMarker}`
+  }
+  return out
+}
+
 /**
  * 读取压缩指南文档：始终使用包内 docs/compaction-guide.md 作为规则与模板；
  * 若 `<dataDir>/compaction-preserve.md` 存在且非空，把它作为「用户自定义保留要求」追加在末尾。
@@ -138,16 +222,18 @@ export function buildParentContextExcerpt({ ctx, session, tokenMeter, budgetToke
 /**
  * 原生压缩器钩子附加指令（guide 已显式替换为 7 段；保留导出兼容，不拼机械保留附录）。
  * @param {string} guide - 指南文档。
+ * @param {{languageAnchor?: string}} [options] - 可选语言锚点（最新用户消息前 200 字节）。
  * @returns {string} 指令文本。
  */
-export function buildEngineCompactionInstruction(guide) {
-  return [
+export function buildEngineCompactionInstruction(guide, options = {}) {
+  const base = [
     String(guide ?? '').trim(),
     '',
     '---',
     '',
     `OUTPUT REQUIREMENTS: Output ONLY the Markdown progress summary using the exact 7 headings from the guide (${SUMMARY_SECTION_HEADINGS.map(h => h.replace(/^## /u, '')).join(' / ')}; Progress includes Done, In Progress, Blocked). Write in the primary language of the conversation. Do not wrap the whole document in code fences. Do not call any tool or speak as a participant. Do not restate AGENTS.md or system prompt rules. Next Steps must name the owning role/member and dispatch tool (send_message / team_task / subagent).`,
   ].join('\n')
+  return withRequestTail(base, typeof options?.languageAnchor === 'string' ? options.languageAnchor : '')
 }
 
 function completeRouteOf(provider, model) {
@@ -492,14 +578,28 @@ async function executeSummaryKernel({
   const toolResultDigests = new Map()
   const condenseDeadline = Date.now() + Math.min(90_000, Math.max(10_000, Math.floor((Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 180_000) * 0.5)))
 
-  const callOnce = async ({ mode, transcript, prev = '' }) => {
+  const callOnce = async ({ mode, transcript, prev = '', byteBudget = 0 }) => {
     if (signal?.aborted) return { ok: false, error: ABORT_TEXT }
-    const { system, user } = buildCompactionPrompt({
-      guide, transcript, focus, mode, previousSummary: prev,
-    })
-    // 父上下文只在首批注入；后续 update 批靠 previousSummary 传递，避免逐批重复膨胀。
-    const combinedUser = passes === 0 && parentContext !== '' ? `${parentContext}\n\n${user}` : user
-    const res = await callSummaryModelOnce({ llm, selection, system, user: combinedUser, timeoutMs, sessionId, signal })
+    const buildPrompt = (transcriptText) => {
+      const { system, user } = buildCompactionPrompt({
+        guide, transcript: transcriptText, focus, mode, previousSummary: prev,
+      })
+      // 父上下文只在首批注入；后续 update 批靠 previousSummary 传递，避免逐批重复膨胀。
+      const combinedUser = passes === 0 && parentContext !== '' ? `${parentContext}\n\n${user}` : user
+      return { system, user: withRequestTail(combinedUser, anchor) }
+    }
+    let fittedTranscript = String(transcript ?? '').trim()
+    let prompt = buildPrompt(fittedTranscript)
+    if (byteBudget > 0) {
+      const totalBytes = Buffer.byteLength(prompt.user, 'utf8')
+      if (totalBytes > byteBudget) {
+        // 字节预算含锚点与尾提醒：overhead 之外的额度才给 transcript，预留的尾提醒不被裁掉。
+        const overheadBytes = totalBytes - Buffer.byteLength(fittedTranscript, 'utf8')
+        fittedTranscript = trimTranscriptToBytes(fittedTranscript, Math.max(128, byteBudget - overheadBytes))
+        prompt = buildPrompt(fittedTranscript)
+      }
+    }
+    const res = await callSummaryModelOnce({ llm, selection, system: prompt.system, user: prompt.user, timeoutMs, sessionId, signal })
     if (!res.ok) return res
     if (res.usage && typeof res.usage === 'object') {
       if (Number.isFinite(res.usage.inputTokens)) usage.inputTokens += res.usage.inputTokens
@@ -517,6 +617,9 @@ async function executeSummaryKernel({
     ? Math.min(requestedBatch, Math.floor(modelContextWindow * 0.4))
     : requestedBatch
   const singleToolMaxChars = Math.max(1, Math.floor(effectiveBatchTokens * 0.5 * 2.5))
+  const anchor = languageAnchorOf(events)
+  const requestByteBudget = Math.floor(effectiveBatchTokens * SUMMARY_BYTES_PER_TOKEN)
+  const targetByteBudget = Math.floor(requestByteBudget * SUMMARY_TARGET_RATIO)
 
   const shadowedSeqs = Array.isArray(plan?.shadowedSeqs) ? plan.shadowedSeqs : []
 
@@ -606,7 +709,7 @@ async function executeSummaryKernel({
       } catch { /* 统计失败不影响摘要 */ }
       if (serialized.trim() === '') continue
       const mode = rolling !== '' ? 'update' : 'initial'
-      const res = await callOnce({ mode, transcript: serialized, prev: rolling })
+      const res = await callOnce({ mode, transcript: serialized, prev: rolling, byteBudget: targetByteBudget })
       if (!res.ok) return { ok: false, error: res.error }
       rolling = res.markdown
     }
