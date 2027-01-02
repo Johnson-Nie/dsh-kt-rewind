@@ -113,6 +113,55 @@ describe('#38 detectTurnState turn 三态判定（纯函数）', () => {
   })
 })
 
+describe('#49 turn 判定只看 surface：被回滚/删除的最终回复不再让压缩误判 settled', () => {
+  const rewindMarker = (seq, startSeq, endSeq) => ({
+    type: 'user/message', seq, surfaceOp: { op: 'replace', startSeq, endSeq },
+    data: { id: `r${seq}`, role: 'user', content: [{ type: 'text', text: '[rewind]' }], source: { kind: 'plugin:kt-rewind' } },
+  })
+  const rawEvents = [
+    { ...system(0), surfaceOp: 'append' },
+    { ...user(10, '第一轮问题'), surfaceOp: 'append' },
+    { ...assistant(11, '第一轮最终回复'), surfaceOp: 'append' },
+    { ...user(20, '第二轮问题'), surfaceOp: 'append' },
+    { ...assistant(21, '', [{ id: 'c1', name: 'bash', arguments: '{}' }]), surfaceOp: 'append' },
+    { ...toolResult(22, 'tool ok', 'c1'), surfaceOp: 'append' },
+    { ...assistant(23, '第二轮最终回复（已被回滚，但仍在全量日志）'), surfaceOp: 'append' },
+    rewindMarker(24, 23, 23),
+  ]
+  const surface = [0, 10, 11, 20, 21, 22, 24]
+
+  it('detectTurnState：全量日志仍含被回滚的最终回复 assistant，但 surface 最新真实消息不是最终回复 → 不判 settled（手动→stopped）', () => {
+    const withoutSurfaceOps = rawEvents.map(({ surfaceOp, ...rest }) => rest)
+    assert.equal(withoutSurfaceOps.some(event => event.seq === 23 && event.type === 'assistant/message'), true, '前提：全量日志含被回滚的最终回复 assistant')
+    assert.equal(detectTurnState(withoutSurfaceOps), TURN_STATE.SETTLED, '对照：无 surface 信息的全量日志仍按原口径判定')
+    assert.equal(detectTurnState(rawEvents), TURN_STATE.ACTIVE, '带 surfaceOp 时自动只看当前 surface')
+    assert.equal(detectTurnState(rawEvents, { manual: true }), TURN_STATE.STOPPED, '手动压缩不判 settled')
+    assert.equal(detectTurnState(rawEvents, { manual: true, surfaceSeqs: surface }), TURN_STATE.STOPPED, '显式 surfaceSeqs 同口径')
+  })
+
+  it('planCompact：回滚最终回复后的全量日志 + 当前 surface → 自动 active、手动 stopped（不再 settled）', () => {
+    const auto = planCompact(rawEvents, surface, { keepTurns: 0 })
+    assert.equal(auto.ok, true, auto.error)
+    assert.equal(auto.turnState, TURN_STATE.ACTIVE)
+    const manual = planCompact(rawEvents, surface, { keepTurns: 0, manual: true })
+    assert.equal(manual.ok, true, manual.error)
+    assert.equal(manual.turnState, TURN_STATE.STOPPED)
+    assert.ok(manual.shadowedSeqs.includes(23) === false, '被回滚最终回复不在 shadowed surface 里')
+  })
+
+  it('buildCompactDocument：手动框定 stopped、自动框定 active，不出现 settled 框定', async () => {
+    const host = hostWith()
+    const session = { ...makeSession(rawEvents), surface: { nodes: surface } }
+    const manualDoc = await host.buildCompactDocument({ session, progressMarkdown: '## Task Overview\n做 X', manual: true })
+    assert.ok(manualDoc.includes(turnFraming('stopped').opening), '手动正文用 stopped 开场白')
+    assert.ok(manualDoc.includes(turnFraming('stopped').tail), '手动正文用 stopped 尾巴')
+    assert.ok(!manualDoc.includes(turnFraming('settled').opening), '不出现 settled 开场白')
+    const autoDoc = await host.buildCompactDocument({ session, progressMarkdown: '## Task Overview\n做 X' })
+    assert.ok(autoDoc.includes(turnFraming('active').opening), '自动正文用 active 开场白')
+    assert.ok(!autoDoc.includes(turnFraming('settled').opening), '不出现 settled 开场白')
+  })
+})
+
 describe('#38 turnFraming 三版开场白与正文尾巴', () => {
   const states = ['active', 'settled', 'stopped']
   it('三态各有非空且互不相同的开场白与尾巴', () => {

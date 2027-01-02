@@ -160,7 +160,8 @@ export function createHostPrecompact(deps) {
     })
     const body = parts.join('\n\n') + metaText
     // issue #36：自动路径正文同样带记录框定句；#38：自动/手动路径都按 turn 三态写入开场白与正文尾巴，旧框定行先剥除避免重复。
-    const state = turnState ?? detectTurnState(rawEvents, { manual: manual === true })
+    // #49：turn 判定只看当前 surface 事件（被回滚/删除的最终回复不再让手动压缩误判 settled）。
+    const state = turnState ?? detectTurnState(surfaceEvents, { manual: manual === true, surfaceSeqs: surfaceEvents.map(event => event.seq) })
     const framing = turnFraming(state)
     const cleanBody = stripTurnFramingLines(body)
     return `${COMPACT_FRAMING_LINE}\n\n${framing.opening}\n\n${cleanBody}\n\n${framing.tail}`

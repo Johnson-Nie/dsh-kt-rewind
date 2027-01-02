@@ -265,21 +265,87 @@ describe('#43 长度拒绝收紧重试与错误分类', () => {
   })
 })
 
-describe('#6 trimTranscriptToBytes 丢弃旧块时必定保留省略/kt_recall 标记', () => {
-  it('2 块、最新块 250B、maxBytes 260：带 marker + 最新块截断且 ≤260B，旧块内容不在', async () => {
-    const { trimTranscriptToBytes } = await import('../lib/compaction-host.mjs')
-    const oldBlock = `〔seq:1〕\n${'OLD-CONTENT-'.repeat(30)}`
-    const newestBlock = `〔seq:2〕\n${'NEW-CONTENT-'.repeat(20)}`
-    const transcript = `${oldBlock}\n\n${newestBlock}`
-    const newestBytes = Buffer.byteLength(newestBlock, 'utf8')
-    const out = trimTranscriptToBytes(transcript, 260)
-    assert.ok(Buffer.byteLength(out, 'utf8') <= 260, `结果必须 ≤260B，实际 ${Buffer.byteLength(out, 'utf8')}`)
-    assert.match(out, /earlier transcript entries omitted/u, '必须保留省略标记')
-    assert.match(out, /kt_recall/u, '必须提示可用 kt_recall 回读')
-    assert.ok(out.includes('〔seq:2〕'), '保留最新块开头')
-    assert.ok(out.includes('NEW-CONTENT-'), '保留最新块内容（可截断）')
+describe('#51 trimTranscriptToBytes 省略标记五项要素与极小预算保护', () => {
+  const trim = host.trimTranscriptToBytes
+  const bytesOf = text => Buffer.byteLength(text, 'utf8')
+  const oldBlock = `〔seq:1〕\n${'OLD-CONTENT-'.repeat(30)}`
+  const newestBlock = `〔seq:2〕\n${'NEW-CONTENT-'.repeat(20)}`
+  const oldBytes = bytesOf(oldBlock)
+  const newestBytes = bytesOf(newestBlock)
+  const transcript = `${oldBlock}\n\n${newestBlock}`
+  const MARKER_SHAPE = /〔摘要请求的对话转录已省略：省略 \d+ 字节（范围：[^）]+）；仅在此摘要请求中，原输出完整保存在会话日志，可用 kt_recall 按 seq 回读；禁止对被省略内容计数\/汇总\/推断〕/gu
+  const countMarkers = text => (text.match(MARKER_SHAPE) ?? []).length
+
+  it('旧断言调整：极小预算 260B 下优先保完整标记不被截断（可超极小 limit），N 为实际省略字节数', () => {
+    const rawBytes = bytesOf(transcript)
+    const out = trim(transcript, 260)
+    assert.ok(bytesOf(out) > 260, `极小预算下允许超出 260B 以保全完整标记，实际 ${bytesOf(out)}B`)
+    assert.equal(countMarkers(out), 1, '返回一条口径完整的省略标记')
+    assert.match(out, /仅在此摘要请求中/u, '要素：仅在此摘要请求中')
+    assert.match(out, /原输出完整保存在会话日志/u, '要素：原输出完整')
+    assert.match(out, /禁止对被省略内容计数\/汇总\/推断/u, '要素：禁止计数/汇总/推断')
+    assert.match(out, /kt_recall 按 seq 回读/u, '要素：kt_recall 取回')
+    assert.match(out, new RegExp(`省略 ${rawBytes} 字节`, 'u'), '要素：N = 实际省略字节数（全部）')
+    assert.match(out, /范围：[^）]*〔seq:1〕–〔seq:2〕/u, '要素：省略范围')
+    assert.ok(out.endsWith('〕'), '标记完整未截断')
+    assert.ok(!out.includes('OLD-CONTENT-') && !out.includes('NEW-CONTENT-'), '极小预算不保留正文')
+  })
+
+  it('单块超限：正常预算保留开头 + 同口径尾部标记且 ≤ maxBytes，N 为真实截断字节数', () => {
+    const longBlock = `〔seq:2〕\n${'NEW-CONTENT-'.repeat(60)}`
+    const longBytes = bytesOf(longBlock)
+    const limit = 500
+    const out = trim(longBlock, limit)
+    assert.ok(bytesOf(out) <= limit, `结果必须 ≤${limit}B，实际 ${bytesOf(out)}B`)
+    assert.equal(countMarkers(out), 1, '尾部标记口径完整')
+    assert.ok(out.includes('NEW-CONTENT-'), '保留开头内容')
+    const clipAt = out.lastIndexOf('\n〔摘要请求的对话转录已省略')
+    assert.ok(clipAt > 0, '尾部标记前有保留内容')
+    const kept = out.slice(0, clipAt)
+    const omitted = longBytes - bytesOf(kept)
+    assert.ok(omitted > 0)
+    assert.ok(out.includes(`省略 ${omitted} 字节`), `N 应为真实截断字节数 ${omitted}`)
+    assert.match(out, /范围：[^）]*〔seq:2〕/u)
+  })
+
+  it('单块超限且极小预算：返回完整尾部标记（不截断标记），N 为实际省略字节数', () => {
+    const out = trim(newestBlock, 5)
+    assert.ok(bytesOf(out) > 5, '极小预算下允许超出 5B 以保全完整标记')
+    assert.equal(countMarkers(out), 1)
+    assert.ok(out.endsWith('〕'))
+    assert.ok(out.includes(`省略 ${newestBytes} 字节`), 'N = 整块实际省略字节数')
+    assert.match(out, /范围：[^）]*〔seq:2〕/u)
+  })
+
+  it('丢弃旧块 + 正常预算：旧块标记含真实省略字节数/范围，结果 ≤ maxBytes，旧块内容不在', () => {
+    const limit = 600
+    const out = trim(transcript, limit)
+    assert.ok(bytesOf(out) <= limit, `结果必须 ≤${limit}B，实际 ${bytesOf(out)}B`)
+    assert.equal(countMarkers(out), 1, '只丢旧块且最新块完整时一条标记')
+    assert.ok(out.includes(`省略 ${oldBytes} 字节`), `N 应为旧块实际字节数 ${oldBytes}`)
+    assert.match(out, /范围：较早 1 条：[^）]*〔seq:1〕/u)
+    assert.ok(out.includes('〔seq:2〕') && out.includes(newestBlock), '最新块完整保留')
     assert.ok(!out.includes('OLD-CONTENT-'), '旧块内容不应出现')
-    assert.ok(newestBytes > 200 && newestBytes < 260, `前提：最新块本身能放下（${newestBytes}B）`)
+  })
+
+  it('丢弃旧块且最新块需截断：kept 标记与 clip 标记同口径，各自 N 为真实省略字节数，结果 ≤ maxBytes', () => {
+    const longNewest = `〔seq:2〕\n${'NEW-CONTENT-'.repeat(60)}`
+    const longNewestBytes = bytesOf(longNewest)
+    const limit = 850
+    const out = trim(`${oldBlock}\n\n${longNewest}`, limit)
+    assert.ok(bytesOf(out) <= limit, `结果必须 ≤${limit}B，实际 ${bytesOf(out)}B`)
+    assert.equal(countMarkers(out), 2, '旧块省略标记 + 尾部截断标记均为同一口径')
+    assert.ok(out.includes(`省略 ${oldBytes} 字节`), '旧块标记 N = 旧块实际字节数')
+    assert.ok(out.includes('NEW-CONTENT-'), '保留最新块开头')
+    assert.ok(!out.includes('OLD-CONTENT-'))
+    const clipAt = out.lastIndexOf('\n〔摘要请求的对话转录已省略')
+    const bodyStart = out.indexOf('\n\n') + 2
+    assert.ok(bodyStart > 1 && clipAt > bodyStart, '居中含保留的最新块片段')
+    const kept = out.slice(bodyStart, clipAt)
+    const omitted = longNewestBytes - bytesOf(kept)
+    assert.ok(omitted > 0, `前提：最新块被截断（保留 ${bytesOf(kept)}B / 共 ${longNewestBytes}B）`)
+    assert.ok(out.includes(`省略 ${omitted} 字节`), `clip 标记 N 应为真实截断字节数 ${omitted}`)
+    assert.match(out, /范围：[^）]*〔seq:2〕尾部/u)
   })
 })
 
@@ -315,6 +381,34 @@ describe('#39 请求预算不足时明确失败，不发超预算请求', () => 
     assert.equal(res.category, 'budget_insufficient')
     assert.match(res.error, /固定开销|字节预算|budget/iu)
     assert.equal(llm.streamCalls.length, 0, '预算不足不得发出超预算请求')
+  })
+})
+
+describe('#49 语言锚点只看 surface：被回滚的中文用户消息不作锚点', () => {
+  const EN = 'Please fix the three compaction issues and report the exact verification evidence.'
+  const ZH = '请把压缩摘要改写成中文，保留所有技术标识符和文件路径不变。'
+  const rewindMarker = (seq, startSeq, endSeq) => ({
+    type: 'user/message', seq, surfaceOp: { op: 'replace', startSeq, endSeq },
+    data: { role: 'user', content: [{ type: 'text', text: 'continue' }], source: { kind: 'plugin:kt-rewind' } },
+  })
+  it('中文用户消息被回滚、surface 仅英文用户 → 锚点为英文（不再锚中文）', () => {
+    const events = [
+      { ...kUser(1, EN), surfaceOp: 'append' },
+      { ...kAssistant(2, 'Working on it.'), surfaceOp: 'append' },
+      { ...kUser(3, ZH), surfaceOp: 'append' },
+      rewindMarker(4, 3, 3),
+    ]
+    assert.equal(host.languageAnchorTextOf(events), EN)
+    assert.equal(host.languageAnchorOf(events), EN)
+  })
+  it('正常 surface（中文用户消息仍在 surface 上）锚点仍为中文；无 surface 信息的历史调用回退全量', () => {
+    const visible = [
+      { ...kUser(1, EN), surfaceOp: 'append' },
+      { ...kAssistant(2, 'Working on it.'), surfaceOp: 'append' },
+      { ...kUser(3, ZH), surfaceOp: 'append' },
+    ]
+    assert.equal(host.languageAnchorOf(visible), ZH)
+    assert.equal(host.languageAnchorOf([kUser(1, EN), kAssistant(2, 'Working on it.'), kUser(3, ZH)]), ZH)
   })
 })
 

@@ -594,7 +594,8 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
     assert.equal(res.ok, true, res.error)
     assert.equal(res.passes, 0)
     assert.equal(llm.streamCalls.length, 0)
-    assert.equal(res.markdown, SEVEN_MD, '自动提取上一轮 <compacted-summary> 正文且不重复套标签')
+    // #50 调整：空增量短路同样经过 Commitments 过滤，无引文/不可核验条目删除后写 - none。
+    assert.equal(res.markdown, afterCommitmentsFilter(SEVEN_MD), '自动提取上一轮 <compacted-summary> 正文且不重复套标签（Commitments 段经 #50 过滤）')
 
     const res2 = await runProgressSummary({
       ctx: makeKernelCtx(llm), dataDir, sessionId: 's-empty2', events: [oldSummaryEvent],
@@ -603,7 +604,7 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
     })
     assert.equal(res2.ok, true)
     assert.equal(res2.passes, 0)
-    assert.equal(res2.markdown, SEVEN_MD)
+    assert.equal(res2.markdown, afterCommitmentsFilter(SEVEN_MD), '#50：显式 previousSummary 的空增量短路同样过滤不可核验承诺')
     assert.equal(llm.streamCalls.length, 0)
   })
 

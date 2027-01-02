@@ -98,10 +98,20 @@ function isSubstantiveLanguageSample(text) {
   return proseWords >= LANGUAGE_ANCHOR_MIN_WORDS && enoughDominantChars
 }
 
-/** 语言锚点文本：从最近 3 条真实用户消息向前找最近一条足够长的，全部过短则退回最新一条。 */
+/**
+ * #49：取当前 surface 可见事件；事件无 surfaceOp 时回退全量（兼容由 messages 合成的事件）。
+ */
+function surfaceVisibleEvents(events) {
+  const list = Array.isArray(events) ? events : []
+  if (!list.some(event => event && typeof event === 'object' && event.surfaceOp !== undefined)) return list
+  const visible = new Set(currentSurfaceSeqs(list))
+  return list.filter(event => event && typeof event === 'object' && Number.isInteger(event.seq) && visible.has(event.seq))
+}
+
+/** 语言锚点文本：从当前 surface 最近 3 条真实用户消息向前找最近一条足够长的，全部过短则退回最新一条；被回滚的用户消息不作锚点。 */
 export function languageAnchorTextOf(events) {
   const samples = []
-  for (const event of Array.isArray(events) ? events : []) {
+  for (const event of surfaceVisibleEvents(events)) {
     if (!event || isSummaryEvent(event)) continue
     if (event.data?.source?.kind === MARKER_SOURCE_KIND) continue
     if (event.type !== 'user/message') continue
@@ -138,14 +148,33 @@ function withRequestTail(user, anchor) {
   return parts.join('\n\n')
 }
 
-/** 按字节上限裁剪序列化 transcript：保留最新 〔seq:N〕 块，丢弃旧块时必定保留省略与 kt_recall 回读标记。 */
+/** #51：省略标记统一口径（与 #41 同一文案要素）——真实省略字节数、省略范围、仅此摘要请求、原输出完整、禁止计数/汇总/推断、kt_recall 回读。 */
+function transcriptOmissionMarker(omittedBytes, rangeText) {
+  return `〔摘要请求的对话转录已省略：省略 ${omittedBytes} 字节（范围：${rangeText}）；仅在此摘要请求中，原输出完整保存在会话日志，可用 kt_recall 按 seq 回读；禁止对被省略内容计数/汇总/推断〕`
+}
+
+function transcriptSeqSpan(text, fallback) {
+  const seqs = Array.from(String(text ?? '').matchAll(/〔seq:(\d+)〕/gu), match => match[1])
+  if (seqs.length === 0) return fallback
+  const first = seqs[0]
+  const last = seqs[seqs.length - 1]
+  return first === last ? `〔seq:${first}〕` : `〔seq:${first}〕–〔seq:${last}〕`
+}
+
+function transcriptLastSeq(text) {
+  const seqs = Array.from(String(text ?? '').matchAll(/〔seq:(\d+)〕/gu), match => match[1])
+  return seqs.length > 0 ? `〔seq:${seqs[seqs.length - 1]}〕` : '当前块'
+}
+
+/**
+ * 按字节上限裁剪序列化 transcript：保留最新 〔seq:N〕 块；丢弃旧块与尾部截断使用同一口径的完整省略标记。
+ * 正常预算结果 ≤ maxBytes；预算不足以容纳完整标记时优先返回完整标记（不截断标记，可能超出极小 limit）。
+ */
 export function trimTranscriptToBytes(transcript, maxBytes) {
   const raw = String(transcript ?? '')
   const limit = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0
-  if (Buffer.byteLength(raw, 'utf8') <= limit) return raw
-  const marker = '〔earlier transcript entries omitted to fit the request byte budget; use kt_recall with seq to read them〕'
-  const clipMarker = '\n…[transcript clipped to fit the request byte budget; use kt_recall to read the full text]'
-  const shortMarker = '〔earlier entries omitted; use kt_recall〕'
+  const rawBytes = Buffer.byteLength(raw, 'utf8')
+  if (rawBytes <= limit) return raw
   const blocks = raw.split(/\n\n(?=〔seq:)/u)
   const kept = []
   let used = 0
@@ -156,25 +185,33 @@ export function trimTranscriptToBytes(transcript, maxBytes) {
     used += size
   }
   const out = kept.join('\n\n')
-  if (limit <= 0) return ''
+  const outBytes = Buffer.byteLength(out, 'utf8')
+  const clipMarkerFor = omitted => `\n${transcriptOmissionMarker(omitted, `${transcriptLastSeq(out)}尾部`)}`
   if (kept.length < blocks.length) {
-    const markerBlock = `${marker}\n\n`
+    const dropped = blocks.slice(0, blocks.length - kept.length)
+    const droppedBytes = dropped.reduce((sum, block) => sum + Buffer.byteLength(block, 'utf8'), 0)
+    const droppedRange = `较早 ${dropped.length} 条：${transcriptSeqSpan(dropped.join('\n\n'), '无 seq 标记')}`
+    const markerBlock = `${transcriptOmissionMarker(droppedBytes, droppedRange)}\n\n`
     const markerBytes = Buffer.byteLength(markerBlock, 'utf8')
-    const clipBytes = Buffer.byteLength(clipMarker, 'utf8')
-    if (markerBytes + Buffer.byteLength(out, 'utf8') <= limit) return `${markerBlock}${out}`
-    const bodyBudget = limit - markerBytes - clipBytes
-    if (bodyBudget >= 0) return `${markerBlock}${truncateUtf8Bytes(out, bodyBudget)}${clipMarker}`
-    // 极端预算：完整 marker+clipMarker 放不下时退回短标记，仍保证含 kt_recall 且 ≤ limit。
-    const shortBytes = Buffer.byteLength(shortMarker, 'utf8')
-    if (shortBytes >= limit) return truncateUtf8Bytes(shortMarker, limit)
-    const tailBudget = limit - shortBytes - 1
-    const tail = tailBudget > 0 ? truncateUtf8Bytes(out, tailBudget) : ''
-    return tail === '' ? shortMarker : `${shortMarker}\n${tail}`
+    if (limit > 0 && markerBytes + outBytes <= limit) return `${markerBlock}${out}`
+    const bodyBudget = limit - markerBytes - Buffer.byteLength(clipMarkerFor(outBytes), 'utf8')
+    if (limit > 0 && bodyBudget >= 0) {
+      const body = truncateUtf8Bytes(out, bodyBudget)
+      const omitted = outBytes - Buffer.byteLength(body, 'utf8')
+      return `${markerBlock}${body}${clipMarkerFor(omitted)}`
+    }
+    // 极端预算：连完整标记都放不下时返回覆盖全部省略内容的完整标记（不截断，允许超出极小 limit）。
+    return transcriptOmissionMarker(rawBytes, `全部 ${blocks.length} 条：${transcriptSeqSpan(raw, '无 seq 标记')}`)
   }
-  // 单个块自身超限：保留开头并拼接截断标记。
-  const clipBytes = Buffer.byteLength(clipMarker, 'utf8')
-  if (limit <= clipBytes) return truncateUtf8Bytes(`${shortMarker}${clipMarker}`, limit)
-  return `${truncateUtf8Bytes(out, limit - clipBytes)}${clipMarker}`
+  // 单个块自身超限：保留开头并拼接同口径截断标记。
+  const bodyBudget = limit - Buffer.byteLength(clipMarkerFor(outBytes), 'utf8')
+  if (limit > 0 && bodyBudget >= 0) {
+    const body = truncateUtf8Bytes(out, bodyBudget)
+    const omitted = outBytes - Buffer.byteLength(body, 'utf8')
+    if (body === '') return transcriptOmissionMarker(omitted, `${transcriptLastSeq(out)}全文超出预算`)
+    return `${body}${clipMarkerFor(omitted)}`
+  }
+  return transcriptOmissionMarker(outBytes, `${transcriptLastSeq(out)}全文超出预算`)
 }
 
 /**
@@ -832,8 +869,9 @@ async function executeSummaryKernel({
     if (translated.ok && !isSummaryLanguageMismatch(userLanguageText, translated.markdown)) markdown = translated.markdown
   }
 
-  // #35 Commitments 机械过滤：只保留能被对应说话人原文逐字支撑的引文承诺（runProgressSummary 与 summarizeEngineWithGuide 共用此内核）。
-  if (freshHistorySeqs.length > 0) markdown = filterCommitments(markdown, events)
+  // #35/#50 Commitments 机械过滤：只保留能被对应说话人原文逐字支撑的引文承诺（runProgressSummary 与 summarizeEngineWithGuide 共用此内核）。
+  // 空增量短路（shadowed 仅旧摘要节点，markdown = basePrevious）同样过滤，避免旧摘要里的编造承诺原样带入新摘要。
+  markdown = filterCommitments(markdown, events)
 
   if (markdown.trim() === '') return { ok: false, error: emptySummaryErrorText('empty-result') }
   try {
