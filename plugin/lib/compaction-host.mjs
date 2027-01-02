@@ -18,6 +18,7 @@ import { conversationModelOf } from './conversation-model.mjs'
 import { messageOf } from './errors.mjs'
 import { currentSurfaceSeqs } from './handoff.mjs'
 import { stripSummaryPreservedExtras } from './preservation.mjs'
+import { buildSummaryTranslationPrompt, isSummaryLanguageMismatch } from './summary-language.mjs'
 import { cleanPromptText, messageContentOf, projectTrajectory, renderParentView, visibleTextFromContent } from './trajectory.mjs'
 
 const SUMMARY_TIMEOUT_MS = 180_000
@@ -57,8 +58,8 @@ function truncateUtf8Bytes(text, maxBytes) {
   return out
 }
 
-/** 最新真实用户消息（排除旧摘要节点与压缩标记）前 200 字节，作为摘要语言锚点。 */
-export function languageAnchorOf(events) {
+/** 最新真实用户消息全文（排除旧摘要节点与压缩标记）；没有则返回空串。 */
+export function latestUserTextOf(events) {
   let latest = null
   for (const event of Array.isArray(events) ? events : []) {
     if (!event || isSummaryEvent(event)) continue
@@ -71,7 +72,12 @@ export function languageAnchorOf(events) {
     const seq = Number.isInteger(event.seq) ? event.seq : -1
     if (latest === null || seq >= latest.seq) latest = { seq, text }
   }
-  return latest === null ? '' : truncateUtf8Bytes(latest.text, LANGUAGE_ANCHOR_BYTES)
+  return latest === null ? '' : latest.text
+}
+
+/** 最新真实用户消息前 200 字节，作为摘要语言锚点。 */
+export function languageAnchorOf(events) {
+  return truncateUtf8Bytes(latestUserTextOf(events), LANGUAGE_ANCHOR_BYTES)
 }
 
 function languageAnchorBlock(anchor) {
@@ -565,6 +571,32 @@ export async function condenseToolOutputForCtx(ctx, { seq, text, timeoutMs = 30_
  * 共享滚动摘要核心：历史批次 initial/update 增量合并（支持空增量短路），统一 7 段骨架。
  * 内部统一失败关闭并累计 usage/passes；外部包装按各自契约选择返回形状。
  */
+const TRANSLATION_MAX_TOKENS = 2048
+const TRANSLATION_TIMEOUT_MS = 60_000
+
+function stripOuterSummaryFence(text) {
+  const raw = String(text ?? '').trim()
+  const match = /^```[a-z]*\s*\n([\s\S]*?)\n```\s*$/iu.exec(raw)
+  return match ? match[1].trim() : raw
+}
+
+/** #40 语言不匹配兜底：低 effort 只译摘要，标题/数字/引文/路径原样；失败或复检不过保留原文（fail-open）。 */
+async function translateSummaryMarkdown({ llm, selection, markdown, timeoutMs, sessionId, signal }) {
+  const prompt = buildSummaryTranslationPrompt(markdown)
+  const limitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : SUMMARY_TIMEOUT_MS
+  const tr = await callSummaryModelOnce({
+    llm, selection, system: prompt.system, user: prompt.user,
+    timeoutMs: Math.min(limitMs, TRANSLATION_TIMEOUT_MS), sessionId, signal,
+    label: '摘要翻译调用', validateSkeleton: false,
+    maxOutputTokens: Math.min(selection.maxTokens || DEFAULT_SUMMARY_MAX_TOKENS, TRANSLATION_MAX_TOKENS),
+  })
+  if (signal?.aborted) return { aborted: true }
+  if (!tr.ok) return { ok: false, usage: tr.usage }
+  const candidate = stripOuterSummaryFence(tr.text)
+  if (!validateSummarySkeleton(candidate).ok) return { ok: false, usage: tr.usage }
+  return { ok: true, markdown: candidate, usage: tr.usage }
+}
+
 async function executeSummaryKernel({
   guide, events, plan, focus = '', previousSummary,
   llm, selection, timeoutMs, batchTokens, modelContextWindow, sessionId, signal,
@@ -605,9 +637,20 @@ async function executeSummaryKernel({
       if (Number.isFinite(res.usage.inputTokens)) usage.inputTokens += res.usage.inputTokens
       if (Number.isFinite(res.usage.outputTokens)) usage.outputTokens += res.usage.outputTokens
     }
+    let markdown = res.text
+    if (isSummaryLanguageMismatch(userLanguageText, markdown)) {
+      const translated = await translateSummaryMarkdown({ llm, selection, markdown, timeoutMs, sessionId, signal })
+      if (translated.aborted) return { ok: false, error: ABORT_TEXT }
+      if (translated.usage && typeof translated.usage === 'object') {
+        if (Number.isFinite(translated.usage.inputTokens)) usage.inputTokens += translated.usage.inputTokens
+        if (Number.isFinite(translated.usage.outputTokens)) usage.outputTokens += translated.usage.outputTokens
+      }
+      // 复检不过（仍不匹配）或骨架损坏 → 保留原文 fail-open，不硬失败。
+      if (translated.ok && !isSummaryLanguageMismatch(userLanguageText, translated.markdown)) markdown = translated.markdown
+    }
     passes += 1
     // 骨架已在 callSummaryModelOnce 内统一校验（不做反馈重试循环，零额外模型调用）。
-    return { ok: true, markdown: res.text }
+    return { ok: true, markdown }
   }
 
   const baseOk = () => ({ passes, provider: selection.provider, model: selection.model, usage, maxTokens: selection.maxTokens })
@@ -618,6 +661,7 @@ async function executeSummaryKernel({
     : requestedBatch
   const singleToolMaxChars = Math.max(1, Math.floor(effectiveBatchTokens * 0.5 * 2.5))
   const anchor = languageAnchorOf(events)
+  const userLanguageText = latestUserTextOf(events)
   const requestByteBudget = Math.floor(effectiveBatchTokens * SUMMARY_BYTES_PER_TOKEN)
   const targetByteBudget = Math.floor(requestByteBudget * SUMMARY_TARGET_RATIO)
 

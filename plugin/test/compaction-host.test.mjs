@@ -562,7 +562,7 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
       type: 'user/message', seq: 4, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 3 },
       data: { role: 'user', source: { kind: 'plugin:kt-rewind-compact' }, content: [{ type: 'text', text: `PREFIX\n<compacted-summary>\n${SEVEN_MD}\n</compacted-summary>` }] },
     }
-    const events = [oldSummaryEvent, kUser(10, 'NEW_TURN_AFTER_COMPACT'), kAssistant(11, '新回答')]
+    const events = [oldSummaryEvent, kUser(10, '新问题 NEW_TURN_AFTER_COMPACT'), kAssistant(11, '新回答')]
     const llm = makeKernelLlm(async () => ({ text: DOC }))
     const res = await runProgressSummary({
       ctx: makeKernelCtx(llm), dataDir, sessionId: 's-second', events,
@@ -608,8 +608,8 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-kernel-'))
     t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
     const events = [
-      kUser(1, 'OLD_HISTORY_QUESTION'), kAssistant(2, 'OLD_HISTORY_ANS'),
-      kUser(10, 'LONG_TURN_REQUEST'), kAssistant(11, 'PREFIX_STEP_1'), kAssistant(12, 'PREFIX_STEP_2'),
+      kUser(1, '旧历史问题 OLD_HISTORY_QUESTION'), kAssistant(2, 'OLD_HISTORY_ANS'),
+      kUser(10, '长回合请求 LONG_TURN_REQUEST'), kAssistant(11, 'PREFIX_STEP_1'), kAssistant(12, 'PREFIX_STEP_2'),
       kAssistant(13, 'KEPT_SUFFIX_1'), kAssistant(14, 'KEPT_SUFFIX_2'),
     ]
     const histMd = sevenWith('历史进度')
