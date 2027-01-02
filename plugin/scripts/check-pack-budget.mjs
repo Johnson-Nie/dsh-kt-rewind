@@ -16,10 +16,14 @@ const PACKAGE_ROOT = path.resolve(HERE, '..')
 
 /** 当前发布预算（单位：字节）。解包体积受运行时源码下限约束，理由见 docs/npm-package-hygiene.md。 */
 export const PACK_BUDGET = Object.freeze({
-  // 集成交付实测（89 文件）：解包 1,623,853 B / 打包 432,452 B；上限留约 4% 余量并阻断继续膨胀。
+  // 上次集成交付实测（89 文件）：解包 1,623,853 B / 打包 432,452 B，上限 1,690,000 / 450,000。
+  // 本次 #33–#48 合入后实测（98 文件）：解包 1,728,099 B / 打包 463,672 B；16 个 issue 新增运行时模块
+  // （summary-language、summary-commitments、compaction-breaker、squad-receipt、squad-status、
+  // squad-team-hint、squad-steer-ledger 等）使体积增长，上限按实测 ×1.04 向上取整到 5,000 的倍数校准，
+  // 留约 4% 余量并继续阻断膨胀。
   // 调高预算必须同步 docs/npm-package-hygiene.md 的记录与理由。
-  maxUnpackedBytes: 1_690_000,
-  maxPackedBytes: 450_000,
+  maxUnpackedBytes: 1_800_000,
+  maxPackedBytes: 485_000,
 })
 
 /** 必须随 npm 包发布的运行/说明文件。 */
