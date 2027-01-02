@@ -6,7 +6,9 @@ import { messageContentOf, visibleTextFromContent } from './trajectory.mjs'
 
 const HEADING_LINE = /^(#{1,6})\s+(.*)$/u
 const COMMITMENTS_TITLE = /commitment|承诺|约定/iu
-const CLAIM = /\((user|assistant promised)\s*:\s*["“]([^"”]+)["”]\)\s*$/iu
+// #50 引文允许内含英文双引号：外层 ASCII 双引号或中文引号，贪婪匹配到行尾最后一个闭合 `")`/`”)`，不跨行。
+// 捕获组 2 = ASCII 外层引号内容（含转义 `\"` 或未转义内嵌 `"`）；捕获组 3 = 中文外层引号内容。
+const CLAIM = /\((user|assistant promised)\s*:\s*(?:"([^\n]*)"|“([^\n]*)”)\)\s*$/iu
 // #35 整行匹配：只把「- none / - 无 / - 暂无 / - n/a」（允许空白、大小写与句末标点）当作空段占位，避免误删「- 无法…」等真实承诺。
 const NONE_LINE = /^\s*[-*]?\s*(?:none|无|暂无|n\/a)\s*[。.]?\s*$/iu
 
@@ -54,16 +56,17 @@ function collectSources(events) {
       if (text !== '') assistant.push(text)
     }
   }
-  return { user: normalize(user.join('\n')), assistant: normalize(assistant.join('\n')) }
+  // #50 逐条消息单独归一化保存，校验时逐条 includes，不跨消息边界拼接。
+  return { user: user.map(normalize), assistant: assistant.map(normalize) }
 }
 
 function verifiedItem(line, sources) {
   const match = CLAIM.exec(String(line).trim())
   if (match === null) return false
-  const quote = normalize(match[2])
+  const quote = normalize(match[2] !== undefined ? match[2].replace(/\\"/gu, '"') : match[3])
   if (Array.from(quote).length < 2) return false
   const speaker = match[1].toLowerCase() === 'user' ? 'user' : 'assistant'
-  return sources[speaker].includes(quote)
+  return sources[speaker].some(text => text.includes(quote))
 }
 
 /** 只过滤 Commitments 段：小写+空白归一化后引文须为对应说话人原文子串（≥2 rune），否则整条删除；删空写 `- none`。 */

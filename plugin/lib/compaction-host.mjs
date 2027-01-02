@@ -869,8 +869,9 @@ async function executeSummaryKernel({
     if (translated.ok && !isSummaryLanguageMismatch(userLanguageText, translated.markdown)) markdown = translated.markdown
   }
 
-  // #35 Commitments 机械过滤：只保留能被对应说话人原文逐字支撑的引文承诺（runProgressSummary 与 summarizeEngineWithGuide 共用此内核）。
-  if (freshHistorySeqs.length > 0) markdown = filterCommitments(markdown, events)
+  // #35/#50 Commitments 机械过滤：只保留能被对应说话人原文逐字支撑的引文承诺（runProgressSummary 与 summarizeEngineWithGuide 共用此内核）。
+  // 空增量短路（shadowed 仅旧摘要节点，markdown = basePrevious）同样过滤，避免旧摘要里的编造承诺原样带入新摘要。
+  markdown = filterCommitments(markdown, events)
 
   if (markdown.trim() === '') return { ok: false, error: emptySummaryErrorText('empty-result') }
   try {

@@ -128,6 +128,55 @@ describe('#35 Commitments 机械过滤纯函数', () => {
     assert.equal(out.includes('标记里的引文'), false)
     assert.ok(out.includes('真实承诺 (user: "请保持简洁")'))
   })
+
+  it('#50 引文内含英文双引号：转义与未转义内嵌都保留，编造仍删，多行不跨行误匹配', () => {
+    const events = [
+      kUser(2, '不要用 "foo" 和 "bar" 作为变量名，保持现有命名'),
+      kAssistant(3, '好的，我不会使用 "baz" 作为变量名'),
+    ]
+    const md = [
+      '## Commitments & Constraints',
+      '- 未转义内嵌双引号 (user: "不要用 "foo" 和 "bar" 作为变量名，保持现有命名")',
+      '- 转义内嵌双引号 (user: "不要用 \\"foo\\" 和 \\"bar\\" 作为变量名，保持现有命名")',
+      '- 中文引号包裹内嵌英文双引号 (user: “不要用 "foo" 和 "bar" 作为变量名，保持现有命名”)',
+      '- 助手引文含双引号 (assistant promised: "我不会使用 "baz" 作为变量名")',
+      '- 编造引文含双引号 (user: "不要用 "qux" 作为变量名")',
+      '- 跨行伪造开头 (user: "不要用 "foo"',
+      '和 "bar" 作为变量名，保持现有命名")',
+    ].join('\n')
+    const out = filterCommitments(md, events)
+    assert.ok(out.includes('- 未转义内嵌双引号 (user: "不要用 "foo" 和 "bar" 作为变量名，保持现有命名")'), '未转义内嵌双引号真承诺保留')
+    assert.ok(out.includes('- 转义内嵌双引号 (user: "不要用 \\"foo\\" 和 \\"bar\\" 作为变量名，保持现有命名")'), '转义 \\" 真承诺保留')
+    assert.ok(out.includes('- 中文引号包裹内嵌英文双引号 (user: “不要用 "foo" 和 "bar" 作为变量名，保持现有命名”)'), '中文外层引号 + 内嵌英文双引号保留')
+    assert.ok(out.includes('- 助手引文含双引号 (assistant promised: "我不会使用 "baz" 作为变量名")'), '助手含双引号引文保留')
+    assert.equal(out.includes('qux'), false, '含双引号的编造引文仍删除')
+    assert.equal(out.includes('跨行伪造开头'), false, '跨行开头不误匹配')
+    assert.equal(/^和 "bar" 作为变量名，保持现有命名"\)\s*$/mu.test(out), false, '跨行续行不误匹配')
+  })
+
+  it('#50 来源池逐条消息校验：跨消息边界拼出的引文不命中，单条内跨行/空白归一化真引文保留', () => {
+    const events = [
+      kUser(2, 'Always keep the API stable and'),
+      kUser(3, 'never ship on Friday please.'),
+      kUser(4, 'Please  Keep\n The   Build Green'),
+      kAssistant(5, 'I will update the docs and'),
+      kAssistant(6, 'add regression tests before merging.'),
+    ]
+    const md = [
+      '## Commitments & Constraints',
+      '- 跨用户消息边界拼接 (user: "the api stable and never ship on friday")',
+      '- 跨助手消息边界拼接 (assistant promised: "update the docs and add regression tests")',
+      '- 单条用户消息内跨行与多空白归一化 (user: "please keep the build green")',
+      '- 单条用户消息真实片段 (user: "never ship on friday please")',
+      '- 单条助手消息真实片段 (assistant promised: "add regression tests before merging")',
+    ].join('\n')
+    const out = filterCommitments(md, events)
+    assert.equal(out.includes('- 跨用户消息边界拼接 (user: "the api stable and never ship on friday")'), false, '跨用户消息边界拼出的引文不命中，整条删除')
+    assert.equal(out.includes('- 跨助手消息边界拼接 (assistant promised: "update the docs and add regression tests")'), false, '跨助手消息边界拼出的引文不命中，整条删除')
+    assert.ok(out.includes('- 单条用户消息内跨行与多空白归一化 (user: "please keep the build green")'), '单条消息内换行/多空白归一化后真引文保留')
+    assert.ok(out.includes('- 单条用户消息真实片段 (user: "never ship on friday please")'))
+    assert.ok(out.includes('- 单条助手消息真实片段 (assistant promised: "add regression tests before merging")'))
+  })
 })
 
 const SEVEN_MD = [
@@ -151,6 +200,11 @@ const EXPECTED_MD = SEVEN_MD.replace('- 用户偏好简洁', [
   '- 用户偏好简洁 (user: "请保持简洁")',
   '- 助手承诺补测试 (assistant promised: "我会补上单元测试")',
 ].join('\n'))
+
+// #50：shadowed 仅旧摘要节点时，旧摘要正文（含真承诺与编造承诺）及过滤后的期望结果。
+const OLD_SUMMARY_BASE = SEVEN_MD
+const OLD_SUMMARY_WITH_MODEL_MD = MODEL_MD
+const EXPECTED_OLD_SUMMARY_MD = EXPECTED_MD
 
 function makeKernelLlm(onCall) {
   const streamCalls = []
@@ -219,6 +273,54 @@ describe('#35 内核接线：摘要产出后经 Commitments 过滤', () => {
     assert.equal(engineRes.ok, true, engineRes.error)
     assert.equal(engineRes.result.summary[0].text, EXPECTED_MD)
   })
+
+  it('#50 空增量短路（shadowed 仅旧摘要节点）：旧摘要里的编造承诺同样被过滤，真承诺保留，不调用模型', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-kernel-commit-empty-delta-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const oldSummaryEvent = {
+      type: 'user/message', seq: 4, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 3 },
+      data: {
+        role: 'user', source: { kind: 'plugin:kt-rewind-compact' },
+        content: [{ type: 'text', text: `<compacted-summary>\n${OLD_SUMMARY_WITH_MODEL_MD}\n</compacted-summary>` }],
+      },
+    }
+    const events = [
+      { ...kUser(2, '请保持简洁，继续实现登录页'), surfaceOp: 'append' },
+      { ...kAssistant(3, '好的，我会补上单元测试'), surfaceOp: 'append' },
+      oldSummaryEvent,
+    ]
+    const llm = makeKernelLlm(async () => ({ text: '' }))
+    const res = await runProgressSummary({ ctx: makeKernelCtx(llm), dataDir, sessionId: 'sess-commit-empty-delta', events, plan: { shadowedSeqs: [4] } })
+    assert.equal(res.ok, true, res.error)
+    assert.equal(llm.streamCalls.length, 0, '空增量短路不重写旧摘要、不调用模型')
+    assert.equal(res.markdown, EXPECTED_OLD_SUMMARY_MD, '编造承诺删除、真承诺保留')
+    assert.equal(res.markdown.includes('永远不要删除旧数据'), false)
+    assert.equal(res.markdown.includes('我今晚就发布到生产'), false)
+  })
+
+  it('#50 空增量短路且来源池为空：旧摘要的无引文/编造引文条目按不可核验删除，删空写 - none', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-kernel-commit-empty-pool-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const fabricatedOnly = OLD_SUMMARY_BASE.replace('- 用户偏好简洁', [
+      '- 用户要求保留旧数据 (user: "永远不要删除旧数据")',
+      '- 无引文旧格式条目',
+    ].join('\n'))
+    const events = [{
+      type: 'user/message', seq: 4, surfaceOp: 'append',
+      data: {
+        role: 'user', source: { kind: 'plugin:kt-rewind-compact' },
+        content: [{ type: 'text', text: `<compacted-summary>\n${fabricatedOnly}\n</compacted-summary>` }],
+      },
+    }]
+    const llm = makeKernelLlm(async () => ({ text: '' }))
+    const res = await runProgressSummary({ ctx: makeKernelCtx(llm), dataDir, sessionId: 'sess-commit-empty-pool', events, plan: { shadowedSeqs: [4] } })
+    assert.equal(res.ok, true, res.error)
+    assert.equal(llm.streamCalls.length, 0)
+    assert.ok(res.markdown.endsWith('## Commitments & Constraints\n- none'), '来源池为空：全部条目删除并写 - none')
+    assert.equal(res.markdown.includes('永远不要删除旧数据'), false)
+    assert.equal(res.markdown.includes('无引文旧格式条目'), false)
+  })
+
 })
 
 describe('#35 NONE_LINE 收紧为整行匹配', () => {
