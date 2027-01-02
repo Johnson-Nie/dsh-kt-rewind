@@ -18,6 +18,8 @@ import { conversationModelOf } from './conversation-model.mjs'
 import { messageOf } from './errors.mjs'
 import { currentSurfaceSeqs } from './handoff.mjs'
 import { stripSummaryPreservedExtras } from './preservation.mjs'
+import { filterCommitments } from './summary-commitments.mjs'
+import { buildSummaryTranslationPrompt, detectPrimaryScript, isSummaryLanguageMismatch } from './summary-language.mjs'
 import { cleanPromptText, messageContentOf, projectTrajectory, renderParentView, visibleTextFromContent } from './trajectory.mjs'
 
 const SUMMARY_TIMEOUT_MS = 180_000
@@ -30,6 +32,95 @@ export const COMPACTION_PRESERVE_FILENAME = 'compaction-preserve.md'
 
 const timeoutErrorText = timeoutMs => `压缩摘要生成超时（timeout，超过 ${timeoutMs}ms）`
 const emptySummaryErrorText = finishKind => `模型返回空交接文档（空摘要，finish: ${finishKind || 'unknown'}）`
+
+/** #39 语言锚点：取最新真实用户消息前 200 字节（UTF-8，不截断多字节字符）。 */
+export const LANGUAGE_ANCHOR_BYTES = 200
+/** #39 摘要请求末尾的短尾提醒。 */
+export const SUMMARY_TAIL_REMINDER = [
+  '## Final reminder',
+  '- Record only what the transcript supports; never invent facts, files, commands or results.',
+  '- Mark work that was not done or not verified as "not done"; unsupported claims must not be reported as completed.',
+  '- Keep the exact 7-section summary format from the guide (no extra sections, no whole-document code fence).',
+].join('\n')
+/** #39 请求字节预算：估算 token = chars/3，UTF-8 每字符最多 3 字节 → 9 字节/token 上限；目标占预算 90%，收紧后 67.5%。 */
+export const SUMMARY_BYTES_PER_TOKEN = 9
+export const SUMMARY_TARGET_RATIO = 0.9
+export const SUMMARY_TIGHTENED_TARGET_RATIO = 0.675
+
+function truncateUtf8Bytes(text, maxBytes) {
+  let out = ''
+  let bytes = 0
+  for (const ch of String(text ?? '')) {
+    const size = Buffer.byteLength(ch, 'utf8')
+    if (bytes + size > maxBytes) break
+    out += ch
+    bytes += size
+  }
+  return out
+}
+
+/** 最新真实用户消息全文（排除旧摘要节点与压缩标记）；没有则返回空串。 */
+export function latestUserTextOf(events) {
+  let latest = null
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || isSummaryEvent(event)) continue
+    if (event.data?.source?.kind === MARKER_SOURCE_KIND) continue
+    if (event.type !== 'user/message') continue
+    const kind = event.data?.source?.kind
+    if (kind !== undefined && kind !== 'user') continue
+    const text = visibleTextFromContent(messageContentOf(event)).trim()
+    if (text === '') continue
+    const seq = Number.isInteger(event.seq) ? event.seq : -1
+    if (latest === null || seq >= latest.seq) latest = { seq, text }
+  }
+  return latest === null ? '' : latest.text
+}
+
+/** 最新真实用户消息前 200 字节，作为摘要语言锚点。 */
+export function languageAnchorOf(events) {
+  return truncateUtf8Bytes(latestUserTextOf(events), LANGUAGE_ANCHOR_BYTES)
+}
+
+function languageAnchorBlock(anchor) {
+  if (anchor === '') return ''
+  return `## Language anchor (latest user message, first ${LANGUAGE_ANCHOR_BYTES} bytes)\n${anchor}\nWrite the summary in the same primary language as this latest user message.`
+}
+
+/** 请求尾部：可选语言锚点 + 短尾提醒（尾提醒始终是最后一块）。 */
+function withRequestTail(user, anchor) {
+  const parts = [String(user ?? '')]
+  const block = languageAnchorBlock(anchor)
+  if (block !== '') parts.push(block)
+  parts.push(SUMMARY_TAIL_REMINDER)
+  return parts.join('\n\n')
+}
+
+/** 按字节上限裁剪序列化 transcript：保留最新 〔seq:N〕 块，丢弃最旧块并标注可用 kt_recall 回读。 */
+function trimTranscriptToBytes(transcript, maxBytes) {
+  const raw = String(transcript ?? '')
+  if (Buffer.byteLength(raw, 'utf8') <= maxBytes) return raw
+  const marker = '〔earlier transcript entries omitted to fit the request byte budget; use kt_recall with seq to read them〕'
+  const clipMarker = '\n…[transcript clipped to fit the request byte budget; use kt_recall to read the full text]'
+  const blocks = raw.split(/\n\n(?=〔seq:)/u)
+  const kept = []
+  let used = 0
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    const size = Buffer.byteLength(blocks[index], 'utf8') + (kept.length > 0 ? 2 : 0)
+    if (kept.length > 0 && used + size > maxBytes) break
+    kept.unshift(blocks[index])
+    used += size
+  }
+  let out = kept.join('\n\n')
+  if (kept.length < blocks.length) {
+    const withMarker = `${marker}\n\n${out}`
+    if (Buffer.byteLength(withMarker, 'utf8') <= maxBytes) return withMarker
+  }
+  if (Buffer.byteLength(out, 'utf8') > maxBytes) {
+    const markerBytes = Buffer.byteLength(`${marker}\n\n`, 'utf8') + Buffer.byteLength(clipMarker, 'utf8')
+    out = `${marker}\n\n${truncateUtf8Bytes(out, Math.max(0, maxBytes - markerBytes))}${clipMarker}`
+  }
+  return out
+}
 
 /**
  * 读取压缩指南文档：始终使用包内 docs/compaction-guide.md 作为规则与模板；
@@ -92,10 +183,13 @@ export function classifySummaryFailure(reason, signal) {
   const raw = String(reason ?? '')
   if (/AbortError|aborted|已中止|中止/u.test(raw)) return 'aborted'
   if (/超时|timeout|timed out/iu.test(raw)) return 'timeout'
-  if (/max-tokens/iu.test(raw)) return 'max_tokens'
+  // 长度类：max-tokens / max_tokens / finish_reason=length / too long / context length 等统一归 max_tokens（保持既有类别名兼容）。
+  if (/max[-_ ]?tokens?|finish_reason\s*[=:]\s*length|finish[^\n]*length|\blength\b|too long|context length|token limit|输出上限|长度/iu.test(raw)) return 'max_tokens'
   if (/tool-call|工具调用/iu.test(raw)) return 'tool_call'
   if (/空摘要|empty summary|返回空/iu.test(raw)) return 'empty_summary'
   if (/骨架校验|skeleton/iu.test(raw)) return 'skeleton_failed'
+  if (/rate.?limit|too many requests|\b429\b|限流|请求过于频繁/iu.test(raw)) return 'rate_limit'
+  if (/service unavailable|internal server error|bad gateway|server error|\b5\d\d\b|overloaded|服务端|服务不可用/iu.test(raw)) return 'server_error'
   if (SUMMARY_AUTH_CONFIG_PATTERN.test(raw)) return 'auth_config'
   return 'model_failed'
 }
@@ -138,16 +232,18 @@ export function buildParentContextExcerpt({ ctx, session, tokenMeter, budgetToke
 /**
  * 原生压缩器钩子附加指令（guide 已显式替换为 7 段；保留导出兼容，不拼机械保留附录）。
  * @param {string} guide - 指南文档。
+ * @param {{languageAnchor?: string}} [options] - 可选语言锚点（最新用户消息前 200 字节）。
  * @returns {string} 指令文本。
  */
-export function buildEngineCompactionInstruction(guide) {
-  return [
+export function buildEngineCompactionInstruction(guide, options = {}) {
+  const base = [
     String(guide ?? '').trim(),
     '',
     '---',
     '',
     `OUTPUT REQUIREMENTS: Output ONLY the Markdown progress summary using the exact 7 headings from the guide (${SUMMARY_SECTION_HEADINGS.map(h => h.replace(/^## /u, '')).join(' / ')}; Progress includes Done, In Progress, Blocked). Write in the primary language of the conversation. Do not wrap the whole document in code fences. Do not call any tool or speak as a participant. Do not restate AGENTS.md or system prompt rules. Next Steps must name the owning role/member and dispatch tool (send_message / team_task / subagent).`,
   ].join('\n')
+  return withRequestTail(base, typeof options?.languageAnchor === 'string' ? options.languageAnchor : '')
 }
 
 function completeRouteOf(provider, model) {
@@ -311,7 +407,10 @@ export async function callSummaryModelOnce({
   llm, selection, system, user, timeoutMs, sessionId, signal,
   label = '压缩摘要模型调用', validateSkeleton = true, maxOutputTokens,
 }) {
-  const fail = (error) => ({ ok: false, error, category: classifySummaryFailure(error, signal) })
+  const fail = (error, finish) => ({
+    ok: false, error, category: classifySummaryFailure(error, signal), reason: error,
+    finish: typeof finish?.kind === 'string' ? finish.kind : null,
+  })
   if (signal?.aborted) return fail(ABORT_TEXT)
   const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : SUMMARY_TIMEOUT_MS
   const maxTokens = Math.min(selection.maxTokens || DEFAULT_SUMMARY_MAX_TOKENS, SAFE_SUMMARY_MAX_TOKENS, Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? Math.trunc(maxOutputTokens) : Infinity)
@@ -359,19 +458,19 @@ export async function callSummaryModelOnce({
         return fail('压缩摘要模型流未正常结束（缺少 finish 事件），未采用半截文本')
       }
       const failureText = finishFailureText(finish, label)
-      if (failureText !== undefined) return fail(failureText)
+      if (failureText !== undefined) return fail(failureText, finish)
       const blocks = assembler.blocks()
       if (blocks.some(block => block?.type === 'tool-call')) {
-        return fail(`${label}返回了工具调用（tool-calls）而非纯文本摘要`)
+        return fail(`${label}返回了工具调用（tool-calls）而非纯文本摘要`, finish)
       }
       const text = blocks.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('')
-      if (text.trim() === '') return fail(emptySummaryErrorText(finish.kind))
+      if (text.trim() === '') return fail(emptySummaryErrorText(finish.kind), finish)
       if (validateSkeleton === true) {
         // 7 段摘要骨架校验统一收拢在调用器内（交接与压缩同一条控制流）；一句工具结论不走骨架校验。
         const skeleton = validateSummarySkeleton(text)
-        if (!skeleton.ok) return fail(`摘要骨架校验失败：${skeleton.error}`)
+        if (!skeleton.ok) return fail(`摘要骨架校验失败：${skeleton.error}`, finish)
       }
-      return { ok: true, text, usage: assembler.usage, category: 'ok' }
+      return { ok: true, text, usage: assembler.usage, category: 'ok', finish: finish.kind, reason: 'ok' }
     } catch (error) {
       if (signal?.aborted) return fail(ABORT_TEXT)
       if (timedOut) return fail(timeoutErrorText(effectiveTimeout))
@@ -479,6 +578,32 @@ export async function condenseToolOutputForCtx(ctx, { seq, text, timeoutMs = 30_
  * 共享滚动摘要核心：历史批次 initial/update 增量合并（支持空增量短路），统一 7 段骨架。
  * 内部统一失败关闭并累计 usage/passes；外部包装按各自契约选择返回形状。
  */
+const TRANSLATION_MAX_TOKENS = 2048
+const TRANSLATION_TIMEOUT_MS = 60_000
+
+function stripOuterSummaryFence(text) {
+  const raw = String(text ?? '').trim()
+  const match = /^```[a-z]*\s*\n([\s\S]*?)\n```\s*$/iu.exec(raw)
+  return match ? match[1].trim() : raw
+}
+
+/** #40 语言不匹配兜底：低 effort 只译摘要，标题/数字/引文/路径原样；失败或复检不过保留原文（fail-open）。 */
+async function translateSummaryMarkdown({ llm, selection, markdown, targetScript = 'cjk', timeoutMs, sessionId, signal }) {
+  const prompt = buildSummaryTranslationPrompt(markdown, targetScript)
+  const limitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : SUMMARY_TIMEOUT_MS
+  const tr = await callSummaryModelOnce({
+    llm, selection, system: prompt.system, user: prompt.user,
+    timeoutMs: Math.min(limitMs, TRANSLATION_TIMEOUT_MS), sessionId, signal,
+    label: '摘要翻译调用', validateSkeleton: false,
+    maxOutputTokens: Math.min(selection.maxTokens || DEFAULT_SUMMARY_MAX_TOKENS, TRANSLATION_MAX_TOKENS),
+  })
+  if (signal?.aborted) return { aborted: true }
+  if (!tr.ok) return { ok: false, usage: tr.usage }
+  const candidate = stripOuterSummaryFence(tr.text)
+  if (!validateSummarySkeleton(candidate).ok) return { ok: false, usage: tr.usage }
+  return { ok: true, markdown: candidate, usage: tr.usage }
+}
+
 async function executeSummaryKernel({
   guide, events, plan, focus = '', previousSummary,
   llm, selection, timeoutMs, batchTokens, modelContextWindow, sessionId, signal,
@@ -492,22 +617,55 @@ async function executeSummaryKernel({
   const toolResultDigests = new Map()
   const condenseDeadline = Date.now() + Math.min(90_000, Math.max(10_000, Math.floor((Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 180_000) * 0.5)))
 
-  const callOnce = async ({ mode, transcript, prev = '' }) => {
-    if (signal?.aborted) return { ok: false, error: ABORT_TEXT }
-    const { system, user } = buildCompactionPrompt({
-      guide, transcript, focus, mode, previousSummary: prev,
-    })
-    // 父上下文只在首批注入；后续 update 批靠 previousSummary 传递，避免逐批重复膨胀。
-    const combinedUser = passes === 0 && parentContext !== '' ? `${parentContext}\n\n${user}` : user
-    const res = await callSummaryModelOnce({ llm, selection, system, user: combinedUser, timeoutMs, sessionId, signal })
-    if (!res.ok) return res
+  const buildRequest = ({ mode, transcript, prev = '', ratio = SUMMARY_TARGET_RATIO }) => {
+    const buildPrompt = (transcriptText) => {
+      const { system, user } = buildCompactionPrompt({
+        guide, transcript: transcriptText, focus, mode, previousSummary: prev,
+      })
+      // 父上下文只在首批注入；后续 update 批靠 previousSummary 传递，避免逐批重复膨胀。
+      const combinedUser = passes === 0 && parentContext !== '' ? `${parentContext}\n\n${user}` : user
+      return { system, user: withRequestTail(combinedUser, anchor) }
+    }
+    let fittedTranscript = String(transcript ?? '').trim()
+    let prompt = buildPrompt(fittedTranscript)
+    const byteBudget = Math.floor(requestByteBudget * ratio)
+    if (byteBudget > 0) {
+      const totalBytes = Buffer.byteLength(prompt.user, 'utf8')
+      if (totalBytes > byteBudget) {
+        // 字节预算含锚点与尾提醒：overhead 之外的额度才给 transcript，预留的尾提醒不被裁掉。
+        const overheadBytes = totalBytes - Buffer.byteLength(fittedTranscript, 'utf8')
+        fittedTranscript = trimTranscriptToBytes(fittedTranscript, Math.max(128, byteBudget - overheadBytes))
+        prompt = buildPrompt(fittedTranscript)
+      }
+    }
+    return { system: prompt.system, user: prompt.user, requestBytes: Buffer.byteLength(prompt.user, 'utf8') }
+  }
+
+  const callOnce = async ({ mode, transcript, prev = '', ratio = SUMMARY_TARGET_RATIO }) => {
+    if (signal?.aborted) return { ok: false, error: ABORT_TEXT, category: 'aborted' }
+    const request = buildRequest({ mode, transcript, prev, ratio })
+    const res = await callSummaryModelOnce({ llm, selection, system: request.system, user: request.user, timeoutMs, sessionId, signal })
+    if (!res.ok) return { ...res, requestBytes: request.requestBytes }
     if (res.usage && typeof res.usage === 'object') {
       if (Number.isFinite(res.usage.inputTokens)) usage.inputTokens += res.usage.inputTokens
       if (Number.isFinite(res.usage.outputTokens)) usage.outputTokens += res.usage.outputTokens
     }
+    let markdown = res.text
+    if (isSummaryLanguageMismatch(userLanguageText, markdown)) {
+      const translated = await translateSummaryMarkdown({
+        llm, selection, markdown, targetScript: detectPrimaryScript(userLanguageText) ?? 'cjk', timeoutMs, sessionId, signal,
+      })
+      if (translated.aborted) return { ok: false, error: ABORT_TEXT }
+      if (translated.usage && typeof translated.usage === 'object') {
+        if (Number.isFinite(translated.usage.inputTokens)) usage.inputTokens += translated.usage.inputTokens
+        if (Number.isFinite(translated.usage.outputTokens)) usage.outputTokens += translated.usage.outputTokens
+      }
+      // 复检不过（仍不匹配）或骨架损坏 → 保留原文 fail-open，不硬失败。
+      if (translated.ok && !isSummaryLanguageMismatch(userLanguageText, translated.markdown)) markdown = translated.markdown
+    }
     passes += 1
     // 骨架已在 callSummaryModelOnce 内统一校验（不做反馈重试循环，零额外模型调用）。
-    return { ok: true, markdown: res.text }
+    return { ok: true, markdown, requestBytes: request.requestBytes }
   }
 
   const baseOk = () => ({ passes, provider: selection.provider, model: selection.model, usage, maxTokens: selection.maxTokens })
@@ -517,6 +675,9 @@ async function executeSummaryKernel({
     ? Math.min(requestedBatch, Math.floor(modelContextWindow * 0.4))
     : requestedBatch
   const singleToolMaxChars = Math.max(1, Math.floor(effectiveBatchTokens * 0.5 * 2.5))
+  const anchor = languageAnchorOf(events)
+  const userLanguageText = latestUserTextOf(events)
+  const requestByteBudget = Math.floor(effectiveBatchTokens * SUMMARY_BYTES_PER_TOKEN)
 
   const shadowedSeqs = Array.isArray(plan?.shadowedSeqs) ? plan.shadowedSeqs : []
 
@@ -606,11 +767,24 @@ async function executeSummaryKernel({
       } catch { /* 统计失败不影响摘要 */ }
       if (serialized.trim() === '') continue
       const mode = rolling !== '' ? 'update' : 'initial'
-      const res = await callOnce({ mode, transcript: serialized, prev: rolling })
+      let res = await callOnce({ mode, transcript: serialized, prev: rolling, ratio: SUMMARY_TARGET_RATIO })
+      if (!res.ok && res.category === 'max_tokens') {
+        // #43 首次长度拒绝：输入瘦身目标收紧一档（90% → 67.5% 硬上限）重试一次；auth/限流/服务端错误不进入此分支。
+        const tightened = buildRequest({ mode, transcript: serialized, prev: rolling, ratio: SUMMARY_TIGHTENED_TARGET_RATIO })
+        if (tightened.requestBytes >= res.requestBytes) {
+          return { ok: false, error: `${res.error}（收紧输入后估算未变小：${tightened.requestBytes}B ≥ ${res.requestBytes}B，未重发，直接降级不生成摘要）` }
+        }
+        res = await callOnce({ mode, transcript: serialized, prev: rolling, ratio: SUMMARY_TIGHTENED_TARGET_RATIO })
+        if (!res.ok) {
+          if (res.category !== 'max_tokens') return { ok: false, error: res.error }
+          return { ok: false, error: `${res.error}（已收紧输入到 ${SUMMARY_TIGHTENED_TARGET_RATIO * 100}% 预算并重试一次仍被长度拒绝，降级不生成摘要）` }
+        }
+      }
       if (!res.ok) return { ok: false, error: res.error }
       rolling = res.markdown
     }
-    markdown = rolling
+    // #35 Commitments 机械过滤：只保留能被对应说话人原文逐字支撑的引文承诺（runProgressSummary 与 summarizeEngineWithGuide 共用此内核）。
+    markdown = filterCommitments(rolling, events)
   }
 
   if (markdown.trim() === '') return { ok: false, error: emptySummaryErrorText('empty-result') }

@@ -24,6 +24,9 @@ const SEVEN_MD = [
   '## Next Steps', '- 主 Agent 用 send_message 派成员 A 实现', '',
   '## Commitments & Constraints', '- 用户偏好简洁',
 ].join('\n')
+
+/** #35 Commitments 机械过滤：SEVEN_MD 的旧格式无引文条目会被删空写 - none。 */
+const afterCommitmentsFilter = md => md.replace('- 用户偏好简洁', '- none')
 const DOC = SEVEN_MD
 const sevenWith = tag => SEVEN_MD.replace('- 实现 X', `- ${tag}`)
 
@@ -241,7 +244,7 @@ describe('/kt-rewind compact（共享内核端到端稳定契约）', () => {
     assert.equal(joined.includes('<compacted-summary>'), false)
   })
 
-  it('模型流以 max-tokens 结束即使已有部分文字也拒绝，不修改会话', async (t) => {
+  it('模型流以 max-tokens 结束即使已有部分文字也拒绝（收紧输入重试一次仍失败），不修改会话', async (t) => {
     const { app, llm } = await makeApp(t, { text: '半篇进度摘要', finishReason: { kind: 'max-tokens' } })
     runFourTurns(app)
     const before = visibleText(app.session)
@@ -249,7 +252,7 @@ describe('/kt-rewind compact（共享内核端到端稳定契约）', () => {
     assert.equal(result.kind, 'error')
     assert.match(result.text, /max-tokens/u)
     assert.match(result.text, /未修改会话/u)
-    assert.equal(llm.calls.filter(call => call.kind === 'stream').length, 1)
+    assert.equal(llm.calls.filter(call => call.kind === 'stream').length, 2, '首次长度拒绝后按收紧预算重试一次，仍拒绝则失败')
     assert.equal(visibleText(app.session), before)
   })
 
@@ -478,7 +481,7 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
       })
       assert.equal(res.ok, true, res.error)
       assert.equal(res.passes, 1)
-      assert.equal(res.markdown, SEVEN_MD, '剥离首尾 ```markdown 围栏')
+      assert.equal(res.markdown, afterCommitmentsFilter(SEVEN_MD), '剥离首尾 ```markdown 围栏；无引文承诺条目过滤为 - none')
       assert.equal(res.markdown.includes('<compacted-summary>'), false)
       assert.equal(res.markdown.includes('MUST KEEP — user-stated'), false)
       assert.equal(res.provider, 'p-kernel')
@@ -529,7 +532,7 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
     assert.equal(res.ok, true, res.error)
     assert.equal(llm.streamCalls.length, 4)
     assert.equal(res.passes, 4)
-    assert.equal(res.markdown, sevenWith('MERGED_MD_4'))
+    assert.equal(res.markdown, afterCommitmentsFilter(sevenWith('MERGED_MD_4')))
     assert.deepEqual(res.usage, { inputTokens: 40, outputTokens: 20 }, '各次 usage 累加')
 
     const users = llm.streamCalls.map(opt => opt.messages.at(-1).content[0].text)
@@ -562,7 +565,7 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
       type: 'user/message', seq: 4, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 3 },
       data: { role: 'user', source: { kind: 'plugin:kt-rewind-compact' }, content: [{ type: 'text', text: `PREFIX\n<compacted-summary>\n${SEVEN_MD}\n</compacted-summary>` }] },
     }
-    const events = [oldSummaryEvent, kUser(10, 'NEW_TURN_AFTER_COMPACT'), kAssistant(11, '新回答')]
+    const events = [oldSummaryEvent, kUser(10, '新问题 NEW_TURN_AFTER_COMPACT'), kAssistant(11, '新回答')]
     const llm = makeKernelLlm(async () => ({ text: DOC }))
     const res = await runProgressSummary({
       ctx: makeKernelCtx(llm), dataDir, sessionId: 's-second', events,
@@ -608,8 +611,8 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-kernel-'))
     t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
     const events = [
-      kUser(1, 'OLD_HISTORY_QUESTION'), kAssistant(2, 'OLD_HISTORY_ANS'),
-      kUser(10, 'LONG_TURN_REQUEST'), kAssistant(11, 'PREFIX_STEP_1'), kAssistant(12, 'PREFIX_STEP_2'),
+      kUser(1, '旧历史问题 OLD_HISTORY_QUESTION'), kAssistant(2, 'OLD_HISTORY_ANS'),
+      kUser(10, '长回合请求 LONG_TURN_REQUEST'), kAssistant(11, 'PREFIX_STEP_1'), kAssistant(12, 'PREFIX_STEP_2'),
       kAssistant(13, 'KEPT_SUFFIX_1'), kAssistant(14, 'KEPT_SUFFIX_2'),
     ]
     const histMd = sevenWith('历史进度')
@@ -621,7 +624,7 @@ describe('runProgressSummary（共享进度摘要内核）', () => {
     assert.equal(res.ok, true, res.error)
     assert.equal(llm.streamCalls.length, 1)
     assert.equal(res.passes, 1)
-    assert.equal(res.markdown, histMd, '不再拼接任何单轮接续段')
+    assert.equal(res.markdown, afterCommitmentsFilter(histMd), '不再拼接任何单轮接续段；无引文承诺条目过滤为 - none')
     const userText = llm.streamCalls[0].messages.at(-1).content[0].text
     assert.ok(userText.includes('OLD_HISTORY_QUESTION') && userText.includes('LONG_TURN_REQUEST') && userText.includes('PREFIX_STEP_2'))
     for (const h of SUMMARY_SECTION_HEADINGS) assert.ok(llm.streamCalls[0].system.includes(h), '只使用 7 段骨架')
@@ -827,7 +830,7 @@ describe('summarizeEngineWithGuide（兼容包装：内部走共享内核）', (
     const res2 = await summarizeEngineWithGuide(second.args)
     assert.equal(llm2.calls[0].maxTokens, 2048)
     assert.equal(res2.result.maxTokens, 2048)
-    assert.equal(res2.result.summary[0].text, customMd)
+    assert.equal(res2.result.summary[0].text, afterCommitmentsFilter(customMd))
   })
 
   it('模型失败契约保持：tool-calls 与空结果报错，max-tokens 标记 noFallback 避免重复计费', async () => {
