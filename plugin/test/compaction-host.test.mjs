@@ -905,7 +905,10 @@ describe('#43 非 max_tokens 失败分类与不回退', () => {
       calls,
       stream(options) {
         calls.push(options)
-        return (async function* () { throw new Error(message) })()
+        return (async function* () {
+          yield* []
+          throw new Error(message)
+        })()
       },
     }
   }
