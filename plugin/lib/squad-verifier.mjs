@@ -63,6 +63,7 @@ export function verifierContractText(stateDir, cliPath) {
     `- 先查台账：\`${cliPath} check --cmd "<验证命令>" --cwd <工作区> [--scope <范围>] --ledger ${ledger}\`；reusable=true（同命令、同覆盖范围、同代码指纹的绿记录）直接引用 entry id + 指纹 + 命令 + 退出码，不重跑。覆盖规则（验证覆盖范围不得小于原记录）：记录带 --scope 的只能被同一 canonical scope 的 check 复用，当前 check 不带 --scope 或 scope 不同一律不复用；记录不带 --scope（全仓）的可被无 scope 或带 scope 的 check 复用（全仓指纹未变才命中）。`,
     `- 只有 reusable=false（无绿记录、指纹变化，或 scope 覆盖不一致）才真跑：\`${cliPath} record --task <verifier 任务 id> --cmd "<命令>" --exit <退出码> --cwd <工作区> --scope <范围> --actor verifier --ledger ${ledger}\`，check 与 record 用同一 --scope（全量检查不传），红记录同样入账。`,
     '- 结论块：结论（通过/不通过）、引用绿记录（未重跑）、真跑验证（命令+退出码+指纹+entry id）、问题清单（严重级别、现象、证据/期望 vs 实际、复现命令）。',
+    '- 回报格式：结论打头，队长只看前 4KiB 内联；长报告写报告文件（超过 4KiB 的回答会由回执落盘为 `<task>-report.md` 并附路径）。',
     '- 发现问题不直接改代码、不改原写任务、不直接指挥原成员：问题清单交队长，由队长 reopen 原写任务并转派原实现成员返工；你只负责复验。',
   ].join('\n')
 }

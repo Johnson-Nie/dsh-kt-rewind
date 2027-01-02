@@ -1,0 +1,136 @@
+// lib/squad-receipt.mjs — 小队成员回执组装与长报告落盘（#45）。
+// 成员答案 ≤4KiB 原样内联；超过 4KiB 时全文（上限 1MiB）落盘到插件数据目录 `<task>-report.md`，
+// 回执只内联前 4KiB 并附报告路径。目录/文件权限 0700/0600。
+import fs from 'node:fs'
+import path from 'node:path'
+
+export const RECEIPT_INLINE_LIMIT = 4096
+export const RECEIPT_REPORT_MAX_BYTES = 1024 * 1024
+
+/** 把 task id 安全化为文件名片段（不允许路径分隔、..、首尾点号）。 */
+export function sanitizeReceiptTaskId(taskId) {
+  const safe = String(taskId ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/gu, '_')
+    .replace(/\.{2,}/gu, '_')
+    .replace(/^[._-]+|[._-]+$/gu, '')
+    .slice(0, 80)
+  return safe || 'member'
+}
+
+/** 按 UTF-8 字节上限截断，不切坏多字节字符。 */
+export function sliceUtf8(text, maxBytes) {
+  const raw = String(text ?? '')
+  const buf = Buffer.from(raw, 'utf8')
+  if (buf.length <= maxBytes) return raw
+  let end = maxBytes
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1
+  return buf.subarray(0, end).toString('utf8')
+}
+
+/**
+ * 组装成员回执。
+ * @returns {{text: string, inline: string, reportPath: string|null, truncated: boolean, reportTruncated: boolean, totalBytes: number}}
+ */
+export function buildMemberReceipt({ taskId, answer, dataDir } = {}) {
+  const raw = typeof answer === 'string' ? answer : String(answer ?? '')
+  const totalBytes = Buffer.byteLength(raw, 'utf8')
+  if (totalBytes <= RECEIPT_INLINE_LIMIT) {
+    return { text: raw, inline: raw, reportPath: null, truncated: false, reportTruncated: false, totalBytes }
+  }
+  const inline = sliceUtf8(raw, RECEIPT_INLINE_LIMIT)
+  const reportTruncated = totalBytes > RECEIPT_REPORT_MAX_BYTES
+  let reportPath = null
+  if (typeof dataDir === 'string' && dataDir) {
+    reportPath = path.join(path.resolve(dataDir), `${sanitizeReceiptTaskId(taskId)}-report.md`)
+    fs.mkdirSync(path.dirname(reportPath), { recursive: true, mode: 0o700 })
+    try { fs.chmodSync(path.dirname(reportPath), 0o700) } catch { /* Windows 忽略 */ }
+    const body = sliceUtf8(raw, RECEIPT_REPORT_MAX_BYTES)
+    fs.writeFileSync(reportPath, body, { encoding: 'utf8', mode: 0o600 })
+    try { fs.chmodSync(reportPath, 0o600) } catch { /* Windows 忽略 */ }
+  }
+  const note = `\n\n[squad-receipt] 成员回答超过 4KiB 内联上限（共 ${totalBytes} 字节），仅内联前 4KiB；全文已落盘：${reportPath ?? '（未提供数据目录）'}${reportTruncated ? '（报告超过 1MiB 上限，已截断为前 1MiB）' : ''}`
+  return { text: inline + note, inline, reportPath, truncated: true, reportTruncated, totalBytes }
+}
+
+function textOfContent(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n')
+}
+
+/** 读成员会话末条 assistant 文本。 */
+export function lastAssistantText(agent) {
+  let events = []
+  try {
+    const session = agent?.session
+    if (typeof session?.snapshotEvents === 'function') events = session.snapshotEvents()
+    else if (Array.isArray(session?.events)) events = session.events
+  } catch { events = [] }
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i]
+    if (event?.type === 'assistant/message') {
+      const text = textOfContent(event?.data?.content)
+      if (text.trim()) return text
+    }
+  }
+  return ''
+}
+
+/** 成员答案来源：派单工具结果文本，或 activation 后按成员名读会话末条 assistant 文本。 */
+export function extractMemberAnswer(result, { ctx } = {}) {
+  if (!result || result.isError) return ''
+  const value = result.value
+  if (value && typeof value === 'object' && value.kind === 'activation') {
+    const name = value.name
+    if (typeof name === 'string' && name) {
+      try {
+        const agents = ctx?.get?.('agents')
+        const list = typeof agents?.list === 'function' ? agents.list() : []
+        const member = list.find((a) => a?.name === name || a?.session?.header?.name === name || a?.id === name)
+        return lastAssistantText(member)
+      } catch { return '' }
+    }
+    return ''
+  }
+  if (typeof value === 'string' && value.trim()) return value
+  if (value && typeof value === 'object') {
+    for (const key of ['text', 'output', 'summary', 'finalMessage', 'message']) {
+      if (typeof value[key] === 'string' && value[key].trim()) return value[key]
+    }
+  }
+  return textOfContent(result.content)
+}
+
+/** 推断回执报告文件名用的 task id：显式参数 → 结果字段 → prompt 里的 task-xxx → member。 */
+export function inferReceiptTaskId(exec, result) {
+  const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {}
+  for (const cand of [args.task_id, args.taskId, result?.value?.taskId, result?.value?.task_id]) {
+    if (typeof cand === 'string' && cand.trim()) return cand.trim()
+  }
+  const hay = [args.prompt, args.description, args.name, result?.value?.name].filter((x) => typeof x === 'string').join(' ')
+  const match = hay.match(/\btask-[A-Za-z0-9_-]+/u)
+  return match ? match[0] : 'member'
+}
+
+/** 用回执文本替换派单结果里的文本块（保留非文本块）。 */
+export function rewriteResultText(decision, result, text) {
+  if (decision.kind !== 'accept') return decision
+  if (decision.value !== undefined && decision.content === undefined) return decision
+  const base = Array.isArray(decision.content) ? decision.content : (Array.isArray(result?.content) ? result.content : [])
+  const content = []
+  let placed = false
+  for (const block of base) {
+    if (block && typeof block === 'object' && block.type === 'text') {
+      if (!placed) { content.push({ ...block, text }); placed = true }
+    } else {
+      content.push(block && typeof block === 'object' ? { ...block } : block)
+    }
+  }
+  if (!placed) content.push({ type: 'text', text })
+  return {
+    kind: 'accept',
+    content,
+    ...(decision.additionalContexts ? { additionalContexts: decision.additionalContexts } : {}),
+  }
+}

@@ -17,6 +17,7 @@ import { spawnSync } from 'node:child_process'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { ensureSquadStateDir, pruneSquadStateDirs, squadRootDir, squadStateDir } from './squad-state.mjs'
 import { SQUAD_PRESET_ID } from './squad-preset.mjs'
+import { buildMemberReceipt, extractMemberAnswer, inferReceiptTaskId, rewriteResultText } from './squad-receipt.mjs'
 
 const WORKTREE_TOOL_NAME = 'squad_worktree'
 const MEMBER_SECTION_NAME = 'squad-worktree:member'
@@ -862,6 +863,20 @@ export function installSquadWorktrees({ ctx, getLive, warn, dataDirOf, dataDir }
     const decision = await next()
     if (disposed || !decision || decision.kind !== 'accept') return decision
     const name = exec?.name
+    // #45 成员回执：队长收到成员最终回答（派单工具结果）时组装回执；≤4KiB 原样内联，超限落盘并改写结果。
+    if (DELEGATION_TOOLS.has(name)) {
+      try {
+        if (!isSquadRootAgent(ctx, exec.agent)) return decision
+        const answer = extractMemberAnswer(result, { ctx })
+        if (!answer) return decision
+        const receipt = buildMemberReceipt({ taskId: inferReceiptTaskId(exec, result), answer, dataDir: resolveDataDir() })
+        if (!receipt.truncated) return decision
+        return rewriteResultText(decision, result, receipt.text)
+      } catch (error) {
+        logWarn(`squad-receipt: 回执组装失败：${messageOf(error)}`)
+        return decision
+      }
+    }
     if (name !== 'team_task_create' && name !== 'team_task_update') return decision
     try {
       if (!isSquadRootAgent(ctx, exec.agent)) return decision
