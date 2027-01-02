@@ -6,7 +6,7 @@ import { buildCompactionStats, countSummarizedSteps, measureSummaryTokens, pickT
 import { createPrecompactManager, measureContextTokens, measurePressureSignals } from './precompact.mjs'
 import { installCompactionOverride, resolveCompactionPolicy, resolveRetainBudgetTokens } from './compaction-engine.mjs'
 import { messageOf } from './errors.mjs'
-import { planCompact } from './compaction.mjs'
+import { COMPACT_FRAMING_LINE, planCompact } from './compaction.mjs'
 import { buildContextPanel } from './context-panel.mjs'
 
 export function createHostPrecompact(deps) {
@@ -134,7 +134,9 @@ export function createHostPrecompact(deps) {
       readFiles: mech.readFiles || [],
       modifiedFiles: mech.modifiedFiles || [],
     })
-    return parts.join('\n\n') + metaText
+    const body = parts.join('\n\n') + metaText
+    // issue #36：自动路径正文同样带记录框定句；已带则不重复叠加。
+    return body.includes(COMPACT_FRAMING_LINE) ? body : `${COMPACT_FRAMING_LINE}\n\n${body}`
   }
 
   // 自动压缩后台预写：只在接近自动压缩触发线（阈值 - 60,000 token）时尝试启动，内部再做开关与冷静期判定。
