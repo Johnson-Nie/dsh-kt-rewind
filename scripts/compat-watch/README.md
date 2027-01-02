@@ -24,7 +24,7 @@ scripts/compat-watch/install-launchd.sh --uninstall # 卸载（保留日志与�
 
 ## 自动适配代理用的模型
 
-`model.patch.yml` 通过 `dsh --profile headless --patch` 覆写 `agent-default-model`，固定为 **DeepSeek V4.1 Flash Eco 1214 · Open Design**（`opendesign/deepseek-v4.1-flash-eco-1214`，provider `magpie`）。只有测试/安装失败、需要改代码时才调用模型；直接升级依赖就能全绿的新版不会消耗模型调用。
+`model.patch.yml` 通过 `dsh --profile headless --patch` 覆写 `agent-default-model`，固定为 **DeepSeek V4.1 Flash · WorkBuddy AI**（`workbuddy-ai/deepseek-v4.1-flash`，provider `magpie`）。只有测试/安装失败、需要改代码时才调用模型；直接升级依赖就能全绿的新版不会消耗模型调用。代理启动阶段报 `UNKNOWN_MODEL` 等配置错误时，流水线立即判 `agent-unavailable` 并中止：不空跑第二轮、不记入 `lastFailedVersion`（下一轮定时巡检自动重试），失败报告写明原始错误。
 
 ## 一次巡检做什么
 

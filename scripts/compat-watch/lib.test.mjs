@@ -6,6 +6,7 @@ import {
   appendVerifiedVersionToCompatTest,
   bumpPatch,
   buildChangelogEntry,
+  classifyAgentFailure,
   compareVersions,
   parseFeedVersion,
   preparePackageJson,
@@ -175,5 +176,16 @@ describe('发布元数据', () => {
     assert.equal(parsed.version, '0.4.10')
     assert.equal(parsed.packages[''].version, '0.4.10')
     assert.equal(parsed.packages['node_modules/a'].version, '1.0.0')
+  })
+})
+
+describe('自动适配代理可用性', () => {
+  it('模型配置错误或进程无输出退出判为代理不可用，代理给出结论的普通失败不误判', () => {
+    const unknownModel = classifyAgentFailure({ code: 1, output: 'dsh: UNKNOWN_MODEL: pi-ai provider "magpie" has no configured model "x/y"\n' })
+    assert.equal(unknownModel.unavailable, true)
+    assert.match(unknownModel.detail, /UNKNOWN_MODEL.*magpie.*no configured model/u)
+    assert.equal(classifyAgentFailure({ code: 1, output: '' }).unavailable, true)
+    assert.equal(classifyAgentFailure({ code: 0, output: 'adapted feature to dual-path host API' }).unavailable, false)
+    assert.equal(classifyAgentFailure({ code: 1, output: '无法自动适配：既有契约测试把旧宿主行为写死' }).unavailable, false)
   })
 })

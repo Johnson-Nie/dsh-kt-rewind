@@ -19,6 +19,7 @@ import {
   appendVerifiedVersionToCompatTest,
   buildChangelogEntry,
   bumpPatch,
+  classifyAgentFailure,
   findWeakenedTestAssertions,
   parseFeedVersion,
   preparePackageJson,
@@ -42,7 +43,7 @@ const REPORT_DIR = path.join(STATE_DIR, 'reports')
 const STATE_FILE = path.join(STATE_DIR, 'state.json')
 const LAST_RUN_FILE = path.join(STATE_DIR, 'last-run.json')
 const MODEL_PATCH = path.join(HERE, 'model.patch.yml')
-const MODEL_NAME = 'DeepSeek V4.1 Flash Eco 1214 · Open Design（opendesign/deepseek-v4.1-flash-eco-1214）'
+const MODEL_NAME = 'DeepSeek V4.1 Flash · WorkBuddy AI（workbuddy-ai/deepseek-v4.1-flash）'
 const REGISTRY = process.env.KT_WATCH_REGISTRY || 'https://registry.npmjs.org'
 const HOST_PACKAGE = '@deepseek-ai/dsh-session'
 const DESKTOP_ASAR_CANDIDATES = [
@@ -324,7 +325,7 @@ function finish(result) {
   }
   if (result.summary.status === 'published' || result.summary.status === 'dry-run-success') {
     if (state.lastFailedVersion === result.summary.candidate) delete state.lastFailedVersion
-  } else if (result.summary.status === 'failed' && result.summary.candidate) {
+  } else if (result.summary.status === 'failed' && result.summary.candidate && result.summary.stage !== 'agent-unavailable') {
     state.lastFailedVersion = result.summary.candidate
   }
   writeJson(STATE_FILE, state)
@@ -411,6 +412,37 @@ async function runPipeline(candidate, { baseline, oldVersion, meta, args, compat
     })
     saveLog(`agent-round${agentRounds}.log`, `${agent.output}\n\n===== PROMPT =====\n${prompt}\n`)
     log(`代理退出码=${agent.code}，输出末尾：${tail(agent.output.trim(), 300).replace(/\s+/gu, ' ')}`)
+    const agentFailure = classifyAgentFailure(agent)
+    if (agentFailure.unavailable) {
+      log(`自动适配代理不可用（启动阶段失败），立即中止：${agentFailure.detail}`)
+      const report = [
+        `# kt-rewind 自动适配中止：代理不可用（DSH ${candidate}）`,
+        '',
+        `- 时间：${new Date().toISOString()}`,
+        `- 基线：${baseline}`,
+        `- 代理轮数：${agentRounds}（模型 ${MODEL_NAME}）`,
+        `- worktree：${workDir}`,
+        `- 代理日志：${path.join(run.dir, `agent-round${agentRounds}.log`)}`,
+        '',
+        '## 代理错误',
+        '',
+        '```',
+        tail(agent.output.trim(), 2000),
+        '```',
+        '',
+        '## 结论（基础设施故障，不是候选版本或插件源码的问题）',
+        '',
+        '- 自动适配代理在启动阶段就失败了，没有对 plugin/ 做任何改动；重试下一轮没有意义，流水线已立即中止。',
+        `- 请检查 scripts/compat-watch/model.patch.yml 指定的模型是否仍在 ~/.dsh/profiles/headless 的模型列表里（当前：${MODEL_NAME}），修正后重跑。`,
+        '- 本次不记入 lastFailedVersion，下一轮定时巡检会自动重试。',
+        '- 本次未执行 git commit / merge / push / tag / npm 发布；worktree 与日志已保留。',
+      ].join('\n')
+      const reportFile = path.join(REPORT_DIR, `failed-agent-unavailable-${candidate}-${run.id}.md`)
+      mkdirSync(REPORT_DIR, { recursive: true })
+      writeFileSync(reportFile, `${report}\n`)
+      notify('kt-rewind 自动适配中止：代理不可用', `DSH ${candidate} 的自动适配代理未启动成功：${agentFailure.detail}（${reportFile}）`)
+      return { summary: statusSummary('failed', { candidate, stage: 'agent-unavailable', agentRounds, worktree: workDir, report: reportFile, detail: agentFailure.detail }) }
+    }
     const integrityProblems = findWeakenedTestAssertions(testSnapshot, collectExistingTests(pluginDir))
     if (integrityProblems.length > 0) {
       saveLog(`test-integrity-round${agentRounds}.log`, `${integrityProblems.join('\n')}\n`)

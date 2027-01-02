@@ -347,3 +347,21 @@ export function syncLockVersion(lockText, newVersion) {
   if (lock.packages && lock.packages[''] !== undefined) lock.packages[''].version = newVersion
   return `${JSON.stringify(lock, null, 2)}\n`
 }
+
+/**
+ * 判断自动适配代理是否根本没跑起来（模型/配置等基础设施故障）。
+ * dsh 启动阶段报 UNKNOWN_MODEL / UNKNOWN_PROVIDER，或进程非零退出且没有任何输出时，
+ * 重试下一轮没有意义，流水线应直接判「代理不可用」而不是写「适配未通过」。
+ * 代理正常运行后给出的失败结论（非零退出但带输出）不算不可用，仍按原流程重试/出报告。
+ * @param {{ code: number | null, output: string }} agent
+ * @returns {{ unavailable: boolean, detail: string }}
+ */
+export function classifyAgentFailure(agent) {
+  const output = typeof agent?.output === 'string' ? agent.output : ''
+  const configError = /UNKNOWN_(?:MODEL|PROVIDER)[^\n]*/u.exec(output)
+  if (configError !== null) return { unavailable: true, detail: configError[0].trim() }
+  if (agent?.code !== 0 && output.trim() === '') {
+    return { unavailable: true, detail: `代理进程退出码=${agent?.code ?? 'null'}，无任何输出` }
+  }
+  return { unavailable: false, detail: '' }
+}

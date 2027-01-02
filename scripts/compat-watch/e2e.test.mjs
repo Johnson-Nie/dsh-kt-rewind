@@ -257,6 +257,11 @@ const FEATURE_DUAL = ${JSON.stringify(FEATURE_DUAL)}
 const ADAPTIVE_MODULE = ${JSON.stringify(ADAPTIVE_MODULE)}
 const ADAPTIVE_TEST = ${JSON.stringify(ADAPTIVE_TEST)}
 
+if (mode === 'unavailable') {
+  console.error('dsh: UNKNOWN_MODEL: pi-ai provider "magpie" has no configured model "stale/model"')
+  process.exit(1)
+}
+
 if (mode === 'adapt' || mode === 'tamper') {
   writeFileSync(path.join(cwd, 'plugin/lib/feature.mjs'), FEATURE_DUAL)
   writeFileSync(path.join(cwd, 'plugin/lib/adaptive.mjs'), ADAPTIVE_MODULE)
@@ -548,5 +553,27 @@ describe('compat-watch 发布流水线离线 e2e', { concurrency: false }, () =>
       await world.cleanup()
     }
   })
-})
 
+  it('代理启动即因模型配置失败：立即判代理不可用，不空跑第二轮、不记入 lastFailedVersion', async () => {
+    const world = await buildWorld({ candidate: '0.4.2', initialFeature: 'dual', conflict: true, agentMode: 'unavailable' })
+    try {
+      const result = await runWatch(world)
+      const summary = readSummary(world)
+      assert.equal(result.status, 1, `必须显式失败\nstdout:\n${result.stdout}`)
+      assert.equal(summary.status, 'failed')
+      assert.equal(summary.stage, 'agent-unavailable')
+      assert.equal(summary.agentRounds, 1)
+      assert.equal(world.remoteGit(['rev-parse', 'main']).trim(), world.seedSha, '失败时主分支不得前进')
+      assert.equal(world.remoteGit(['tag', '-l']).trim(), '', '失败时不得打 tag')
+      assert.equal(readFileSync(world.agentLog, 'utf8').trim().split('\n').length, 1, '代理不可用不应空跑第二轮')
+      assert.ok(existsSync(summary.report), '应写失败报告')
+      const report = readFileSync(summary.report, 'utf8')
+      assert.match(report, /UNKNOWN_MODEL/u, '报告要保留代理的原始错误')
+      assert.match(report, /代理不可用/u, '报告要明确写代理不可用，而不是适配未通过')
+      assert.match(report, /未执行 git commit/u, '报告要说明未提交未推送')
+      assert.notEqual(JSON.parse(readFileSync(path.join(world.stateDir, 'state.json'), 'utf8')).lastFailedVersion, '0.4.2', '代理不可用属于基础设施故障，不应记为候选适配失败')
+    } finally {
+      await world.cleanup()
+    }
+  })
+})

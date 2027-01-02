@@ -118,7 +118,8 @@ export async function mountPlugin(opts = {}) {
   /** @type {any[]} */
   const fibers = []
   /** @param {any} plugin @param {unknown} [config] */
-  const mount = async (plugin, config) => { fibers.push(await root.plugin(plugin, config)) }
+  // Cordis 4.3.1-alpha.3 起 Fiber 可 await，await 的结果是插件实例（对象插件为 undefined），必须先保存 Fiber 再等待。
+  const mount = async (plugin, config) => { const fiber = root.plugin(plugin, config); fibers.push(fiber); await fiber }
   const { facility, records, opened, specVersions, globalOf } = makeDomainFacility({
     mediumVersion: opts.mediumVersion,
     seedGlobal: opts.seedGlobal,

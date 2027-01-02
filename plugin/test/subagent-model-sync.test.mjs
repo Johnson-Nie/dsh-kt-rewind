@@ -200,10 +200,12 @@ describe('Host apply 挂载契约（默认 off + 设置页热开关）', () => {
     root.provide('llm', llm)
     root.provide('sessions', { get() { return undefined } })
     root.provide('commands', { register() {}, list() { return [] }, find() { return undefined } })
-    const fiber = await root.plugin({
+    // Cordis 4.3.1-alpha.3 起 Fiber 可 await，await 的结果不再是 Fiber，先保存引用再等待。
+    const fiber = root.plugin({
       ...plugin,
       apply: (ctx) => plugin.apply(ctx, config),
     })
+    await fiber
 
     try {
       root.emit('settings/document-updated', 'llm-pi-ai', 7)
@@ -255,10 +257,11 @@ describe('Host apply 挂载契约（默认 off + 设置页热开关）', () => {
     root.provide('llm', llm)
     root.provide('sessions', { get() { return undefined } })
     root.provide('commands', { register() {}, list() { return [] }, find() { return undefined } })
-    const fiber = await root.plugin({
+    const fiber = root.plugin({
       ...plugin,
       apply: (ctx) => plugin.apply(ctx, config),
     })
+    await fiber
 
     try {
       await waitFor(() => settings.state.allowedModels.some(item => item.model === 'kimi/k3'))
