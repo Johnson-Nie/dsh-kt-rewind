@@ -1,7 +1,8 @@
 // lib/squad-receipt.mjs — 小队成员回执组装与长报告落盘（#45）。
 // 最终回执（内联答案 + 落盘路径 note + 预留后缀如 team_hint）总字节 ≤4KiB：
-// 内联预算 = 4096 − note 字节 − 预留字节；超限时全文（上限 1MiB）落盘到插件数据目录 `<task>-report.md`。
+// 内联预算 = 4096 − note 字节 − 预留字节；超限时全文（上限 1MiB）落盘到插件数据目录 `<task>[-<unique>]-<nonce>-report.md`。
 // 目录/文件权限 0700/0600。
+import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -33,7 +34,11 @@ export function sliceUtf8(text, maxBytes) {
  * 组装成员回执。
  * @returns {{text: string, inline: string, reportPath: string|null, truncated: boolean, reportTruncated: boolean, totalBytes: number}}
  */
-export function buildMemberReceipt({ taskId, answer, dataDir, reserveBytes = 0 } = {}) {
+export function receiptNonce() {
+  return `${Date.now().toString(36)}${randomBytes(3).toString('hex')}`
+}
+
+export function buildMemberReceipt({ taskId, answer, dataDir, reserveBytes = 0, unique } = {}) {
   const raw = typeof answer === 'string' ? answer : String(answer ?? '')
   const totalBytes = Buffer.byteLength(raw, 'utf8')
   const reserve = Number.isFinite(reserveBytes) && reserveBytes > 0 ? Math.ceil(reserveBytes) : 0
@@ -44,7 +49,8 @@ export function buildMemberReceipt({ taskId, answer, dataDir, reserveBytes = 0 }
   const reportTruncated = totalBytes > RECEIPT_REPORT_MAX_BYTES
   let reportPath = null
   if (typeof dataDir === 'string' && dataDir) {
-    reportPath = path.join(path.resolve(dataDir), `${sanitizeReceiptTaskId(taskId)}-report.md`)
+    const tag = unique === undefined || unique === null || unique === '' ? '' : `-${sanitizeReceiptTaskId(unique)}`
+    reportPath = path.join(path.resolve(dataDir), `${sanitizeReceiptTaskId(taskId)}${tag}-${receiptNonce()}-report.md`)
     fs.mkdirSync(path.dirname(reportPath), { recursive: true, mode: 0o700 })
     try { fs.chmodSync(path.dirname(reportPath), 0o700) } catch { /* Windows 忽略 */ }
     const body = sliceUtf8(raw, RECEIPT_REPORT_MAX_BYTES)
@@ -120,10 +126,59 @@ export function inferReceiptTaskId(exec, result) {
   return match ? match[0] : 'member'
 }
 
+const PRIMARY_TEXT_KEYS = new Set(['content', 'text', 'result', 'value', 'output', 'summary', 'finalMessage', 'answer'])
+
+/** 收集 value 结构里的文本槽位（字符串字段/text 块/content 数组项），带主次优先级。 */
+function collectTextSlots(root) {
+  const primary = []
+  const meta = []
+  const visit = (node, path) => {
+    const key = path[path.length - 1]
+    if (typeof node === 'string') {
+      if (PRIMARY_TEXT_KEYS.has(key)) primary.push({ path, len: Buffer.byteLength(node, 'utf8') })
+      else if (key === 'message') meta.push({ path, len: Buffer.byteLength(node, 'utf8') })
+      return
+    }
+    if (Array.isArray(node)) {
+      node.forEach((item, i) => {
+        if (typeof item === 'string' && PRIMARY_TEXT_KEYS.has(key)) primary.push({ path: [...path, i], len: Buffer.byteLength(item, 'utf8') })
+        else visit(item, [...path, i])
+      })
+      return
+    }
+    if (!node || typeof node !== 'object') return
+    if (node.type === 'text' && typeof node.text === 'string') {
+      primary.push({ path: [...path, 'text'], len: Buffer.byteLength(node.text, 'utf8') })
+      return
+    }
+    for (const k of Object.keys(node)) visit(node[k], [...path, k])
+  }
+  visit(root, [])
+  return primary.length > 0 ? primary : meta
+}
+
+/** 改写 value-only 决策的 value（字符串或对象文本字段），其它字段原样保留。 */
+function rewriteValueText(value, text) {
+  if (typeof value === 'string') return text
+  const slots = collectTextSlots(value)
+  if (slots.length === 0) return value
+  const maxLen = Math.max(...slots.map((s) => s.len))
+  const targets = slots.filter((s) => s.len === maxLen || s.len > RECEIPT_INLINE_LIMIT)
+  const clone = structuredClone(value)
+  for (const { path } of targets) {
+    let node = clone
+    for (let i = 0; i < path.length - 1; i += 1) node = node[path[i]]
+    node[path[path.length - 1]] = text
+  }
+  return clone
+}
+
 /** 用回执文本替换派单结果里的文本块（保留非文本块）。 */
 export function rewriteResultText(decision, result, text) {
   if (decision.kind !== 'accept') return decision
-  if (decision.value !== undefined && decision.content === undefined) return decision
+  if (decision.value !== undefined && decision.content === undefined) {
+    return { ...decision, value: rewriteValueText(decision.value, text) }
+  }
   const base = Array.isArray(decision.content) ? decision.content : (Array.isArray(result?.content) ? result.content : [])
   const content = []
   let placed = false

@@ -13,6 +13,7 @@ import {
   enqueueSteer,
   formatNotDelivered,
   listUndelivered,
+  markSteerDelivered,
   steerLedgerPath,
   wrapSteerContent,
 } from '../lib/squad-steer-ledger.mjs'
@@ -43,6 +44,16 @@ test('来源标记 user/agent、入队 unacked、ack 落盘', () => {
     const before = JSON.parse(fs.readFileSync(file, 'utf8'))
     assert.equal(before.entries.length, 2)
 
+    // #52 步边界 ack 只认已投递条目：未置 deliveredAt 的 enqueue 不被 ack
+    const early = ackSteer({ dataDir: dir, rootSessionId: 'root-1', targetAgentId: 'm1', now: 1500 })
+    assert.equal(early.acked, 0)
+    assert.equal(listUndelivered({ dataDir: dir, rootSessionId: 'root-1', targetAgentId: 'm1' }).length, 2)
+    // 模拟 subagents.prompt 成功返回：标记 deliveredAt 并原子写盘
+    assert.equal(markSteerDelivered({ dataDir: dir, rootSessionId: 'root-1', id: u.entry.id, now: 1600 }).delivered, 1)
+    assert.equal(markSteerDelivered({ dataDir: dir, rootSessionId: 'root-1', id: a.entry.id, now: 1601 }).delivered, 1)
+    const deliveredOnDisk = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.deepEqual(deliveredOnDisk.entries.map((e) => e.deliveredAt), [1600, 1601])
+
     const acked = ackSteer({ dataDir: dir, rootSessionId: 'root-1', targetAgentId: 'm1', now: 2000 })
     assert.equal(acked.acked, 2)
     const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -56,15 +67,18 @@ test('来源标记 user/agent、入队 unacked、ack 落盘', () => {
 test('上限：未确认队列最多 16 条 / 256KiB', () => {
   const dir = tempDir()
   try {
+    const queued = []
     for (let i = 0; i < STEER_MAX_ENTRIES; i += 1) {
       const res = enqueueSteer({ dataDir: dir, rootSessionId: 'root-2', targetAgentId: 'm1', text: `消息 ${i}`, now: 1000 + i })
       assert.equal(res.ok, true, `第 ${i + 1} 条应入队成功`)
+      queued.push(res.entry)
     }
     const over = enqueueSteer({ dataDir: dir, rootSessionId: 'root-2', targetAgentId: 'm1', text: '第 17 条', now: 2000 })
     assert.equal(over.ok, false)
     assert.match(over.error, /16/u)
-    // ack 后释放名额
-    ackSteer({ dataDir: dir, rootSessionId: 'root-2', targetAgentId: 'm1', now: 2100 })
+    // 已投递条目 ack 后释放名额（#52：先标记 deliveredAt 才能被步边界 ack）
+    for (const e of queued) markSteerDelivered({ dataDir: dir, rootSessionId: 'root-2', id: e.id, now: 2050 })
+    assert.equal(ackSteer({ dataDir: dir, rootSessionId: 'root-2', targetAgentId: 'm1', now: 2100 }).acked, STEER_MAX_ENTRIES)
     const afterAck = enqueueSteer({ dataDir: dir, rootSessionId: 'root-2', targetAgentId: 'm1', text: '新消息', now: 2101 })
     assert.equal(afterAck.ok, true)
 
@@ -127,8 +141,10 @@ test('cancelSteer：只删除指定未确认条目并原子写盘；已确认条
     assert.equal(res.cancelled, 1)
     const pending = listUndelivered({ dataDir: dir, rootSessionId: 'root-c' })
     assert.deepEqual(pending.map((e) => e.id), ['id-b'])
-    // 已确认条目不能被 cancel 删除
-    ackSteer({ dataDir: dir, rootSessionId: 'root-c', ids: ['id-b'], now: 10 })
+    // 已确认条目不能被 cancel 删除（#52：先置 deliveredAt 再步边界 ack）
+    assert.equal(markSteerDelivered({ dataDir: dir, rootSessionId: 'root-c', id: 'id-b', now: 9 }).delivered, 1)
+    assert.equal(markSteerDelivered({ dataDir: dir, rootSessionId: 'root-c', id: 'id-missing', now: 9 }).delivered, 0)
+    assert.equal(ackSteer({ dataDir: dir, rootSessionId: 'root-c', ids: ['id-b'], now: 10 }).acked, 1)
     assert.equal(cancelSteer({ dataDir: dir, rootSessionId: 'root-c', id: 'id-b' }).cancelled, 0)
     const file = steerLedgerPath(dir, 'root-c')
     const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -285,7 +301,7 @@ test('pruneSquadStateDirs mtime 同时看 ledger.jsonl 与 steer-ledger.json', (
   }
 })
 
-test('squad-mode tools/pre-execute：成员步边界 ack 账本条目', async () => {
+test('#52 squad-mode tools/pre-execute：成员步边界只 ack 已投递账本条目', async () => {
   const { createSquadMode } = await import('../lib/squad-mode.mjs')
   const dir = tempDir()
   try {
@@ -311,8 +327,15 @@ test('squad-mode tools/pre-execute：成员步边界 ack 账本条目', async ()
     }
     const mode = createSquadMode({ ctx, dataDir: dir })
     try {
-      enqueueSteer({ dataDir: dir, rootSessionId: 'lead-1', targetAgentId: 'member-ack', text: '请先跑 lint', source: 'user', now: 7000 })
+      const queued = enqueueSteer({ dataDir: dir, rootSessionId: 'lead-1', targetAgentId: 'member-ack', text: '请先跑 lint', source: 'user', now: 7000 })
       assert.equal(listUndelivered({ dataDir: dir, rootSessionId: 'lead-1', targetAgentId: 'member-ack' }).length, 1)
+      // #52 已入队但尚未投递（无 deliveredAt）：成员步边界不得 ack，留给 run 结束报 [not delivered]
+      for (const fn of listeners.get('tools/pre-execute') || []) {
+        await fn({ name: 'bash', agent: member, arguments: {} }, async () => ({ kind: 'allow' }))
+      }
+      assert.equal(listUndelivered({ dataDir: dir, rootSessionId: 'lead-1', targetAgentId: 'member-ack' }).length, 1)
+      // subagents.prompt 成功返回后置 deliveredAt：下一工具步边界才 ack
+      markSteerDelivered({ dataDir: dir, rootSessionId: 'lead-1', id: queued.entry.id, now: 7001 })
       for (const fn of listeners.get('tools/pre-execute') || []) {
         await fn({ name: 'bash', agent: member, arguments: {} }, async () => ({ kind: 'allow' }))
       }

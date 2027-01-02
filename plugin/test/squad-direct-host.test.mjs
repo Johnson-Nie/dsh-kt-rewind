@@ -164,18 +164,19 @@ test('#10 Host tidyCall squadDirectSend：未知目标、跨队成员、非小�
   }
 })
 
-test('#48 Host tidyCall squadDirectSend：透传来源并写入 steer 账本（user/agent）', async () => {
+test('#52 Host tidyCall squadDirectSend：通道层强制 user 来源，忽略入参自报 agent', async () => {
   const { app, live, call } = await setup()
   try {
     const d1 = inner(await call({ op: 'squadDirectSend', rootSessionId: 'root-squad', targetAgentId: 'child-a', text: '用户消息', source: 'user' }))
     assert.equal(d1.source, 'user')
     assert.equal(d1.userAuthorized, true)
+    // 旧语义透传 source=agent；#52 起 tidyCall/UI 通道固定按 user 投递，入参 source 被忽略。
     const d2 = inner(await call({ op: 'squadDirectSend', rootSessionId: 'root-squad', targetAgentId: 'child-a', text: '成员建议', source: 'agent' }))
-    assert.equal(d2.source, 'agent')
-    assert.equal(d2.userAuthorized, false)
-    assert.ok(live.promptCalls[1].request.content[0].text.includes('不是用户指令'))
+    assert.equal(d2.source, 'user')
+    assert.equal(d2.userAuthorized, true)
+    assert.equal(live.promptCalls[1].request.content[0].text, '成员建议')
     const pending = listUndelivered({ dataDir: app.dataDir, rootSessionId: 'root-squad', targetAgentId: 'child-a' })
-    assert.deepEqual(pending.map((e) => e.source), ['user', 'agent'])
+    assert.deepEqual(pending.map((e) => e.source), ['user', 'user'])
   } finally {
     await app.dispose()
   }

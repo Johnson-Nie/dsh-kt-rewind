@@ -165,7 +165,7 @@ export function createHostServices(deps) {
         rootAgent,
         targetAgentId,
         text: op?.text,
-        ...(typeof op?.source === 'string' && op.source ? { source: op.source } : {}),
+        source: 'user', // #52 通道层强制：tidyCall/UI 直连一律按用户来源，忽略入参自报的 source
         ...(typeof dataDirOf === 'function' ? { dataDir: dataDirOf() } : {}),
         ...(typeof op?.requestId === 'string' && op.requestId !== '' ? { requestId: op.requestId } : {}),
         ...(typeof op?.now === 'number' && Number.isFinite(op.now) ? { now: op.now } : {}),

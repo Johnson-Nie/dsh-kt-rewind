@@ -10,6 +10,7 @@ import {
   buildMemberReceipt,
   extractMemberAnswer,
   lastAssistantText,
+  rewriteResultText,
   sanitizeReceiptTaskId,
 } from '../lib/squad-receipt.mjs'
 import { memberContractText } from '../lib/squad-mode.mjs'
@@ -42,7 +43,8 @@ test('>4KiB 落盘：回执带路径、回执总长 ≤4KiB、目录 0700 文件
     assert.ok(bytes > RECEIPT_INLINE_LIMIT)
     const receipt = buildMemberReceipt({ taskId: 'task-42', answer, dataDir: dir })
     assert.equal(receipt.truncated, true)
-    assert.equal(receipt.reportPath, path.join(dir, 'task-42-report.md'))
+    assert.equal(path.dirname(receipt.reportPath), dir)
+    assert.match(path.basename(receipt.reportPath), /^task-42-[A-Za-z0-9_-]+-report\.md$/u)
     assert.equal(fs.readFileSync(receipt.reportPath, 'utf8'), answer)
     assert.ok(receipt.text.startsWith(receipt.inline))
     assert.ok(Buffer.byteLength(receipt.inline, 'utf8') <= RECEIPT_INLINE_LIMIT)
@@ -203,7 +205,9 @@ test('hook：队长收到成员长回答时改写派单结果并落盘报告', a
     )
     assert.equal(decision.kind, 'accept')
     const text = decision.content.map((b) => b.text).join('\n')
-    const reportPath = path.join(dataDir, 'task-77-report.md')
+    const reportName = text.match(/task-77-[A-Za-z0-9_-]+-report\.md/u)?.[0]
+    assert.ok(reportName, '回执 note 应带唯一后缀报告文件名')
+    const reportPath = path.join(dataDir, reportName)
     assert.ok(fs.existsSync(reportPath))
     assert.ok(text.includes(reportPath))
     assert.ok(text.startsWith(answer.slice(0, 100)))
@@ -220,5 +224,91 @@ test('hook：队长收到成员长回答时改写派单结果并落盘报告', a
   } finally {
     host.dispose()
     fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('#52 同 taskId 两次 >4KiB：报告文件名唯一后缀不互相覆盖，两份都在且路径一致', () => {
+  const dir = tempDir()
+  try {
+    const answerA = `[done] 第一份\n${'甲'.repeat(3000)}`
+    const answerB = `[done] 第二份\n${'乙'.repeat(3000)}`
+    const first = buildMemberReceipt({ taskId: 'task-same', answer: answerA, dataDir: dir })
+    const second = buildMemberReceipt({ taskId: 'task-same', answer: answerB, dataDir: dir })
+    assert.equal(first.truncated && second.truncated, true)
+    assert.notEqual(first.reportPath, second.reportPath)
+    assert.match(path.basename(first.reportPath), /^task-same-[A-Za-z0-9_-]+-report\.md$/u)
+    assert.match(path.basename(second.reportPath), /^task-same-[A-Za-z0-9_-]+-report\.md$/u)
+    assert.equal(fs.readFileSync(first.reportPath, 'utf8'), answerA)
+    assert.equal(fs.readFileSync(second.reportPath, 'utf8'), answerB)
+    assert.ok(first.text.includes(first.reportPath))
+    assert.ok(second.text.includes(second.reportPath))
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(first.reportPath).mode & 0o777, 0o600)
+      assert.equal(fs.statSync(second.reportPath).mode & 0o777, 0o600)
+      assert.equal(fs.statSync(dir).mode & 0o777, 0o700)
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#52 4KiB 边界：恰好 4096 字节原样内联不落盘，4097 字节落盘', () => {
+  const dir = tempDir()
+  try {
+    const exact = 'a'.repeat(RECEIPT_INLINE_LIMIT)
+    const at = buildMemberReceipt({ taskId: 'task-edge', answer: exact, dataDir: dir })
+    assert.equal(at.truncated, false)
+    assert.equal(at.reportPath, null)
+    assert.equal(at.text, exact)
+    assert.deepEqual(fs.readdirSync(dir), [])
+    const over = buildMemberReceipt({ taskId: 'task-edge', answer: `${exact}b`, dataDir: dir })
+    assert.equal(over.truncated, true)
+    assert.ok(fs.existsSync(over.reportPath))
+    assert.ok(over.text.includes(over.reportPath))
+    assert.ok(Buffer.byteLength(over.text, 'utf8') <= RECEIPT_INLINE_LIMIT)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#52 value-only 决策改写：字符串与对象文本字段都替换为回执，accept 等字段不变', () => {
+  const dir = tempDir()
+  try {
+    const answer = `[done] value-only 长报告\n${'岗'.repeat(3200)}`
+    const receipt = buildMemberReceipt({ taskId: 'task-value', answer, dataDir: dir })
+    assert.equal(receipt.truncated, true)
+    // value 为字符串
+    const strOut = rewriteResultText({ kind: 'accept', value: answer }, { value: { text: answer } }, receipt.text)
+    assert.equal(strOut.kind, 'accept')
+    assert.equal(strOut.value, receipt.text)
+    assert.ok(strOut.value.includes(receipt.reportPath))
+    // value 为对象：递归替换文本字段，accept/meta 等其它字段保持
+    const objOut = rewriteResultText(
+      { kind: 'accept', value: { accept: true, value: answer, meta: { ok: true, n: 2 } } },
+      { value: { text: answer } },
+      receipt.text,
+    )
+    assert.equal(objOut.kind, 'accept')
+    assert.equal(objOut.value.accept, true)
+    assert.equal(objOut.value.value, receipt.text)
+    assert.deepEqual(objOut.value.meta, { ok: true, n: 2 })
+    assert.ok(objOut.value.value.includes(receipt.reportPath))
+    // content 数组形状（text 块）
+    const arrOut = rewriteResultText(
+      { kind: 'accept', value: { accept: true, content: [{ type: 'text', text: answer }, { type: 'text', text: '尾部短说明' }] } },
+      { value: { text: answer } },
+      receipt.text,
+    )
+    assert.equal(arrOut.value.accept, true)
+    assert.equal(arrOut.value.content[0].text, receipt.text)
+    assert.equal(arrOut.value.content[1].text, '尾部短说明')
+    // ≤4KiB：text === 原答案时保持原值不变
+    const shortOut = rewriteResultText({ kind: 'accept', value: { accept: true, value: '短答案' } }, { value: { text: '短答案' } }, '短答案')
+    assert.equal(shortOut.value.value, '短答案')
+    // 非 accept 决策原样透传
+    const deny = { kind: 'deny', reason: 'x' }
+    assert.equal(rewriteResultText(deny, { value: { text: answer } }, receipt.text), deny)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })

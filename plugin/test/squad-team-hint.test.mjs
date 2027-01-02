@@ -119,6 +119,33 @@ test('#47 anySquadMemberRunning 只看本 root 小队后代：别的 root 的成
   assert.equal(anySquadMemberRunning(ctx, rootB), false)
 })
 
+test('#52 anySquadMemberRunning 读 agent.session.running（与 board isRunning 对齐）', () => {
+  const root = { id: 'root-s', session: { header: { id: 'root-s', delegationDepth: 0 } } }
+  const member = { id: 'm-s', session: { running: true, header: { id: 'm-s', parentSession: 'root-s', delegationDepth: 1 } } }
+  const agents = [root, member]
+  const ctx = { get: (s) => (s === 'agents' ? { list: () => agents, get: (id) => agents.find((a) => a.id === id) } : undefined) }
+  // 仅 session.running=true（无 agent.running 布尔、无 status）的成员也算在跑
+  assert.equal(anySquadMemberRunning(ctx, root), true)
+  // session.running=false 且 status 非 running：不算在跑
+  member.session.running = false
+  member.status = 'idle'
+  assert.equal(anySquadMemberRunning(ctx, root), false)
+  // 显式 agent.running 布尔优先于 session.running（board isRunning 同款读法）
+  member.session.running = true
+  member.running = false
+  assert.equal(anySquadMemberRunning(ctx, root), false)
+})
+
+test('#52 awaitingAccept 启发式：completed 且有 ownerId 视为待 accept，无 owner 不计入', () => {
+  const cats = classifyTeamTasks([
+    { id: 'task-owned', status: 'completed', ownerId: 'm1', blockedBy: [] },
+    { id: 'task-no-owner', status: 'completed', blockedBy: [] },
+    { id: 'task-empty-owner', status: 'completed', ownerId: '', blockedBy: [] },
+    { id: 'task-open', status: 'in_progress', ownerId: 'm1', blockedBy: [] },
+  ])
+  assert.deepEqual(cats.awaitingAccept, ['task-owned'])
+})
+
 test('有成员在跑不生成；无成员在跑才生成', () => {
   const tasks = [{ id: 'task-1', status: 'pending', blockedBy: [] }]
   assert.equal(buildTeamHint(tasks, { membersRunning: true }), '')
@@ -205,8 +232,9 @@ test('hook：回执投递且无成员在跑时附 team_hint；有成员在跑时
     const longText = (longRes.content || []).map((b) => b.text).join('\n')
     assert.ok(Buffer.byteLength(longText, 'utf8') <= 4096, `带 hint 的回执总字节 ${Buffer.byteLength(longText, 'utf8')} 应 ≤4096`)
     assert.ok(longText.includes('<team-hint>'))
-    assert.ok(longText.includes('task-next-report.md'))
-    assert.ok(fs.existsSync(path.join(dataDir, 'task-next-report.md')))
+    const reportName = longText.match(/task-next-[A-Za-z0-9_-]+-report\.md/u)?.[0]
+    assert.ok(reportName, '长回执应带唯一后缀的报告路径')
+    assert.ok(fs.existsSync(path.join(dataDir, reportName)))
 
     // 有成员在跑：不附 hint，短回执原样内联
     memberAgent.status = 'running'

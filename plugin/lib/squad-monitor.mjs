@@ -347,7 +347,7 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
         // 已报告的未投递条目立即 ack：每条最多报告一次并清出队列（纯文本回复无工具调用也能释放 16 条上限）。
         if (notified) {
           try {
-            ackSteer({ dataDir: dir, rootSessionId: rootId, ids: entries.map((e) => e.id), now: at })
+            ackSteer({ dataDir: dir, rootSessionId: rootId, ids: entries.map((e) => e.id), includeUndelivered: true, now: at })
           } catch (error) {
             toWarn(`squad-monitor: 未投递清单 ack 失败：${messageOf(error)}`)
           }
