@@ -92,6 +92,7 @@ describe('#39 语言锚点与请求尾提醒', () => {
     assert.ok(user.endsWith(host.SUMMARY_TAIL_REMINDER), '尾提醒必须是请求的最后一块')
     assert.match(host.SUMMARY_TAIL_REMINDER, /not done/iu)
     assert.match(host.SUMMARY_TAIL_REMINDER, /unsupported|no support/iu)
+    assert.ok(host.SUMMARY_TAIL_REMINDER.includes('(not supported by tool output)'), '尾提醒必须要求无支撑标记')
     assert.match(host.SUMMARY_TAIL_REMINDER, /7[- ]section|7 headings|seven/iu)
   })
 
@@ -300,5 +301,19 @@ describe('#8 短回复不劫持语言锚点', () => {
     assert.equal(res.ok, true, res.error)
     assert.equal(llm.streamCalls.length, 1, '不应触发翻译二次调用')
     assert.match(userTextOf(llm.streamCalls[0]), /Language anchor[\s\S]*请把压缩摘要改写成中文/u)
+  })
+})
+
+describe('#39 请求预算不足时明确失败，不发超预算请求', () => {
+  it('overhead ≥ byteBudget：不调用模型，返回含原因的 budget_insufficient 失败', async (t) => {
+    const dataDir = await makeDataDir(t, 'kt-budget-fail-')
+    const events = [kUser(2, '请把摘要写完整'), kAssistant(3, '好的')]
+    const llm = makeKernelLlm(() => ({ text: SEVEN_MD }))
+    const ctx = makeKernelCtx(llm)
+    const res = await runProgressSummary({ ctx, dataDir, sessionId: 'sess-budget-fail', events, plan: { shadowedSeqs: [2, 3] }, modelContextWindow: 200 })
+    assert.equal(res.ok, false)
+    assert.equal(res.category, 'budget_insufficient')
+    assert.match(res.error, /固定开销|字节预算|budget/iu)
+    assert.equal(llm.streamCalls.length, 0, '预算不足不得发出超预算请求')
   })
 })

@@ -41,6 +41,7 @@ export const SUMMARY_TAIL_REMINDER = [
   '## Final reminder',
   '- Record only what the transcript supports; never invent facts, files, commands or results.',
   '- Mark work that was not done or not verified as "not done"; unsupported claims must not be reported as completed.',
+  '- Mark any claim that is not supported by tool output as "(not supported by tool output)" and never present it as verified.',
   '- Keep the exact 7-section summary format from the guide (no extra sections, no whole-document code fence).',
 ].join('\n')
 /** #39 请求字节预算：估算 token = chars/3，UTF-8 每字符最多 3 字节 → 9 字节/token 上限；目标占预算 90%，收紧后 67.5%。 */
@@ -669,7 +670,15 @@ async function executeSummaryKernel({
       if (totalBytes > byteBudget) {
         // 字节预算含锚点与尾提醒：overhead 之外的额度才给 transcript，预留的尾提醒不被裁掉。
         const overheadBytes = totalBytes - Buffer.byteLength(fittedTranscript, 'utf8')
-        fittedTranscript = trimTranscriptToBytes(fittedTranscript, Math.max(128, byteBudget - overheadBytes))
+        const transcriptBudget = byteBudget - overheadBytes
+        // #39 预算不足时不强行 Math.max(128, …) 发超预算请求，直接返回明确失败原因。
+        if (transcriptBudget <= 0) {
+          return {
+            error: `摘要请求固定开销 ${overheadBytes}B ≥ 字节预算 ${byteBudget}B（请求预算 ${requestByteBudget}B，比例 ${ratio}），未发送超预算请求`,
+            category: 'budget_insufficient',
+          }
+        }
+        fittedTranscript = trimTranscriptToBytes(fittedTranscript, transcriptBudget)
         prompt = buildPrompt(fittedTranscript)
       }
     }
@@ -679,6 +688,7 @@ async function executeSummaryKernel({
   const callOnce = async ({ mode, transcript, prev = '', ratio = SUMMARY_TARGET_RATIO }) => {
     if (signal?.aborted) return { ok: false, error: ABORT_TEXT, category: 'aborted' }
     const request = buildRequest({ mode, transcript, prev, ratio })
+    if (request.error !== undefined) return { ok: false, error: request.error, category: request.category ?? 'budget_insufficient', requestBytes: 0 }
     const res = await callSummaryModelOnce({ llm, selection, system: request.system, user: request.user, timeoutMs, sessionId, signal })
     if (!res.ok) return { ...res, requestBytes: request.requestBytes }
     if (res.usage && typeof res.usage === 'object') {
@@ -806,16 +816,16 @@ async function executeSummaryKernel({
       if (!res.ok && res.category === 'max_tokens') {
         // #43 首次长度拒绝：输入瘦身目标收紧一档（90% → 67.5% 硬上限）重试一次；auth/限流/服务端错误不进入此分支。
         const tightened = buildRequest({ mode, transcript: serialized, prev: rolling, ratio: SUMMARY_TIGHTENED_TARGET_RATIO })
-        if (tightened.requestBytes >= res.requestBytes) {
-          return { ok: false, error: `${res.error}（收紧输入后估算未变小：${tightened.requestBytes}B ≥ ${res.requestBytes}B，未重发，直接降级不生成摘要）` }
+        if (tightened.error !== undefined || tightened.requestBytes >= res.requestBytes) {
+          return { ok: false, error: `${res.error}（收紧输入后估算未变小：${tightened.requestBytes}B ≥ ${res.requestBytes}B，未重发，直接降级不生成摘要）`, category: res.category }
         }
         res = await callOnce({ mode, transcript: serialized, prev: rolling, ratio: SUMMARY_TIGHTENED_TARGET_RATIO })
         if (!res.ok) {
-          if (res.category !== 'max_tokens') return { ok: false, error: res.error }
-          return { ok: false, error: `${res.error}（已收紧输入到 ${SUMMARY_TIGHTENED_TARGET_RATIO * 100}% 预算并重试一次仍被长度拒绝，降级不生成摘要）` }
+          if (res.category !== 'max_tokens') return { ok: false, error: res.error, category: res.category }
+          return { ok: false, error: `${res.error}（已收紧输入到 ${SUMMARY_TIGHTENED_TARGET_RATIO * 100}% 预算并重试一次仍被长度拒绝，降级不生成摘要）`, category: res.category }
         }
       }
-      if (!res.ok) return { ok: false, error: res.error }
+      if (!res.ok) return { ok: false, error: res.error, category: res.category }
       rolling = res.markdown
     }
     // #35 Commitments 机械过滤：只保留能被对应说话人原文逐字支撑的引文承诺（runProgressSummary 与 summarizeEngineWithGuide 共用此内核）。
