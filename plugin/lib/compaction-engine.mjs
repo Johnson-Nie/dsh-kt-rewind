@@ -459,6 +459,10 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         if (Number.isFinite(win) && win > 0) activeContextWindows.set(sessionId, win)
       }
       const invoke = async () => {
+        // #42：挂起会话的自动压缩入口直接返回 null（不落宿主原生自动压缩）；手动路径（compactNow/compactRegion）不受影响。
+        const isManual = manualCompactionALS.getStore() === true
+        const autoSuspended = sessionId !== undefined && !isManual && typeof isAutoCompactionSuspended === 'function' && isAutoCompactionSuspended(sessionId) === true
+        if (autoSuspended && (methodName === 'compactIfNeeded' || methodName === 'compactPressure' || methodName === 'compactStepPressure')) return null
         // 切模型时按新 header 的 provider/model 解析新窗口，避免 tokens 阈值继续用旧模型窗口换算。
         if (sessionId !== undefined && (methodName === 'compactPressure' || methodName === 'compactStepPressure')) {
           const headerArg = args[1]
@@ -637,7 +641,8 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
             warn('kt-rewind: 未能将宿主压缩输入映射到当前 surface 区间，交回原生压缩')
           }
         } else if (suspendedAuto) {
-          warn('kt-rewind: 自动压缩已熔断挂起，跳过自动接管交宿主原生处理')
+          warn('kt-rewind: 自动压缩已熔断挂起，跳过自动压缩（手动压缩仍可用）')
+          return { summary: [], rawOutput: [], llmStreamCall: false, skipped: 'auto-compaction-suspended' }
         }
         const result = await original.call(this, input, agent, signal)
         return result
@@ -655,16 +660,20 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
         }
         const percent = effectiveThresholdPercent(getLive().compactThresholdPercent)
         const tokens = effectiveThresholdTokens(getLive().compactThresholdTokens)
-        if (percent <= 0 && tokens <= 0) return baseConfig
-        // 绝对阈值按当前触发会话窗口换算；窗口未知时降级原生，不猜测。
         const storeSessionId = sessionALS.getStore()
         const configSessionId = typeof storeSessionId === 'string' && storeSessionId !== '' ? storeSessionId : undefined
+        // #42：挂起会话返回禁用自动触发的配置（宿主 config.auto=false 语义）；手动压缩调用链保持原配置。
+        const isManual = manualCompactionALS.getStore() === true
+        const suspendedConfig = configSessionId !== undefined && !isManual && typeof isAutoCompactionSuspended === 'function' && isAutoCompactionSuspended(configSessionId) === true
+        const withAuto = (cfg) => (suspendedConfig ? { ...cfg, auto: false } : cfg)
+        if (percent <= 0 && tokens <= 0) return withAuto(baseConfig)
+        // 绝对阈值按当前触发会话窗口换算；窗口未知时降级原生，不猜测。
         const window = tokens > 0 && configSessionId !== undefined ? ((modelWindowOverrides.get(configSessionId) ?? activeContextWindows.get(configSessionId)) ?? 0) : 0
         const key = `${configSessionId ?? ''}:${percent}:${tokens}:${window}:${String(baseConfig?.thresholdRatio)}`
         if (configCache.key !== key) {
           configCache = { key, config: buildThresholdAdjustedConfig(baseConfig, { percent, tokens, contextWindow: window }) }
         }
-        return configCache.config
+        return withAuto(configCache.config)
       }
       const configDescriptor = Object.getOwnPropertyDescriptor(engine, 'config')
       let configOverridden = false

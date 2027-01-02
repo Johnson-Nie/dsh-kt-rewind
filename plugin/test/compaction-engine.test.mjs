@@ -1027,3 +1027,48 @@ describe('#44 pre-step 自动压缩前先按优先级瘦身旧工具结果', () 
     assert.equal(off2.s.appended.filter(e => e.type === 'tool/result').length, 0)
   })
 })
+
+describe('#42 挂起真正停止自动压缩', () => {
+  it('挂起时自动 summarize 不落原生、自动入口返回 null、config.auto=false；手动 compactNow 仍执行并复位；再武装后自动恢复', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-suspended-auto-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const env = makeEnv()
+    let suspended = true
+    let kernelCalls = 0
+    let manualResets = 0
+    env.engine.compactIfNeeded = async () => ({ nativeIfNeeded: true })
+    env.engine.compactStepPressure = async () => ({ nativePressure: true })
+    env.engine.compactRange = function () { return { auto: this.config.auto } }
+    env.engine.compactNow = function () { return { auto: this.config.auto, ok: true } }
+    const handle = installCompactionOverride({
+      ctx: env.ctx,
+      getLive: () => ({ compactReplaceNative: true, compactThresholdPercent: 50 }),
+      dataDirOf: () => dataDir,
+      warn: () => {},
+      runProgressSummaryImpl: async () => { kernelCalls += 1; return { ok: true, markdown: '## 摘要\n挂起恢复后的摘要' } },
+      isAutoCompactionSuspended: (id) => id === 'session-engine-test' && suspended,
+      onManualCompaction: () => { manualResets += 1; suspended = false },
+    })
+    handle.sync()
+    t.after(() => handle.dispose())
+
+    const autoRes = await env.engine.summarize(env.input, env.agent)
+    assert.equal(autoRes.skipped, 'auto-compaction-suspended')
+    assert.equal(env.native.calls, 0, '挂起时不得回落宿主原生自动摘要')
+    assert.equal(kernelCalls, 0)
+    assert.equal(await env.engine.compactIfNeeded(env.agent, {}), null)
+    assert.equal(await env.engine.compactStepPressure(env.agent, {}), null)
+    const cfgView = await env.engine.compactRange(0, 1, env.agent)
+    assert.equal(cfgView.auto, false, '挂起会话的 config 禁用自动触发')
+
+    const manual = await env.engine.compactNow(env.agent)
+    assert.equal(manual.ok, true, '手动 compactNow 仍可压缩')
+    assert.notEqual(manual.auto, false, '手动路径不禁用自动配置')
+    assert.equal(manualResets, 1, '手动压缩复位熔断挂起')
+
+    const resumed = await env.engine.summarize(env.input, env.agent)
+    assert.equal(kernelCalls, 1, '再武装后自动压缩恢复接管')
+    assert.equal(env.native.calls, 0)
+    assert.ok(JSON.stringify(resumed).includes('挂起恢复后的摘要'))
+  })
+})
