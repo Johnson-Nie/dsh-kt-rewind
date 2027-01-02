@@ -12,6 +12,9 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { appendTraceToBoard, formatBoardTrace, pickMemberTraceTask } from './squad-board-trace.mjs'
 import { SQUAD_PRESET_ID } from './squad-preset.mjs'
 import { isSquadDescendant } from './squad-mode.mjs'
+import { lastAssistantText } from './squad-receipt.mjs'
+import { parseMemberStatusLine } from './squad-status.mjs'
+import { formatNotDelivered, listUndelivered } from './squad-steer-ledger.mjs'
 
 const QUOTA_ERROR_PATTERN = /(?:\b429\b|\b402\b|insufficient[_\s-]?quota|quota(?:[_\s-]?(?:exceeded|exhausted|limit))?|exceeded your current quota|rate[_\s-]?limit(?:ed|error)?|too many requests|resource[_\s-]?exhausted|billing|credit balance|payment required|insufficient[_\s-]?balance|usage limit|配额|限流|额度(?:用尽|不足|超限)|余额不足)/i
 
@@ -71,7 +74,7 @@ function memberDisplayName(agent, task) {
  * @param {(fn: () => void, ms: number) => any} [deps.setIntervalFn]
  * @param {(timer: any) => void} [deps.clearIntervalFn]
  */
-export function createSquadMonitor({ ctx, getLive, warn, now = () => Date.now(), setIntervalFn, clearIntervalFn } = {}) {
+export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => Date.now(), setIntervalFn, clearIntervalFn } = {}) {
   const logWarn = typeof warn === 'function' ? warn : () => {}
   const toWarn = (message) => {
     try { logWarn(message) } catch { /* ignore */ }
@@ -237,6 +240,71 @@ export function createSquadMonitor({ ctx, getLive, warn, now = () => Date.now(),
     return result
   }
 
+  /** #46 supervisor 复查：成员 run 结束/告警时按成员最终状态行复查已完成任务，partial/blocked 则重开并通知队长。 */
+  async function recheckMemberCompletion(agent, at = now()) {
+    if (!agent) return null
+    let descendant = false
+    try { descendant = isSquadDescendant(ctx, agent) } catch { descendant = false }
+    if (!descendant) return null
+    const memberId = agent?.id
+    const parsed = parseMemberStatusLine(lastAssistantText(agent))
+    if (!parsed) return { memberId, status: 'none', reverted: [] }
+    if (parsed.status === 'done') return { memberId, status: 'done', reason: parsed.reason, reverted: [] }
+    const agents = liveAgents()
+    const root = resolveRootAgent(agent, agents)
+    const reverted = []
+    let teams
+    try { teams = ctx?.get?.('agentTeams') } catch { teams = undefined }
+    if (teams && typeof teams.listTasks === 'function' && typeof teams.updateTask === 'function' && root) {
+      let tasks = []
+      try { tasks = await teams.listTasks(root) } catch (error) {
+        toWarn(`squad-monitor: 复查读取任务板失败：${messageOf(error)}`)
+      }
+      for (const task of tasks || []) {
+        if (!task || task.status !== 'completed' || task.ownerId !== memberId) continue
+        try {
+          await teams.updateTask(agent, { id: task.id, taskId: task.id, expectedRevision: task.revision, action: 'reopen' })
+          reverted.push(task.id)
+        } catch (error) {
+          toWarn(`squad-monitor: 复查恢复任务 ${task.id} 失败：${messageOf(error)}`)
+        }
+      }
+    }
+    if (reverted.length > 0) {
+      const name = memberDisplayName(agent)
+      await notifyLead(
+        root,
+        `[小队 Monitor] 成员 ${name}（会话 ${memberId}）最终状态行 [${parsed.status}] ${parsed.reason || ''}，已把已完成任务 ${reverted.join('、')} 恢复为 claim 前状态（pending，无 owner），请队长复核。`,
+      )
+    }
+    return { memberId, status: parsed.status, reason: parsed.reason, reverted, at }
+  }
+
+  /** 成员 run 结束/告警统一入口：supervisor 复查（#46）+ 未投递 steer 清单附回执尾部（#48）。 */
+  async function handleMemberRunEnd(agent, at = now()) {
+    let result = null
+    try {
+      result = await recheckMemberCompletion(agent, at)
+    } catch (error) {
+      toWarn(`squad-monitor: 成员结束复查失败：${messageOf(error)}`)
+    }
+    let notDelivered = 0
+    try {
+      const dir = typeof dataDirOf === 'function' ? dataDirOf() : undefined
+      const root = resolveRootAgent(agent, liveAgents())
+      const rootId = root?.id ?? agent?.session?.header?.parentSession
+      const entries = dir && rootId ? listUndelivered({ dataDir: dir, rootSessionId: rootId, targetAgentId: agent?.id }) : []
+      if (entries.length > 0) {
+        notDelivered = entries.length
+        const base = lastAssistantText(agent) || `[小队 Monitor] 成员 ${memberDisplayName(agent)} 运行结束`
+        await notifyLead(root, `${base}\n\n${formatNotDelivered(entries)}`)
+      }
+    } catch (error) {
+      toWarn(`squad-monitor: 未投递清单处理失败：${messageOf(error)}`)
+    }
+    return { ...result, notDelivered }
+  }
+
   /** 处理 provider 配额/限流错误：把小队成员标记 paused、任务板留痕并通知队长。 */
   async function handleAgentError(agent, error, at = now()) {
     if (!isActive()) return null
@@ -246,6 +314,7 @@ export function createSquadMonitor({ ctx, getLive, warn, now = () => Date.now(),
     if (!descendant) return null
     const memberId = agent?.id
     if (!memberId) return null
+    try { await recheckMemberCompletion(agent, at) } catch (error2) { toWarn(`squad-monitor: 告警复查失败：${messageOf(error2)}`) }
     const summary = summarizeQuotaError(error)
     const state = memberStates.get(memberId) || {}
     const signature = summary
@@ -307,6 +376,12 @@ export function createSquadMonitor({ ctx, getLive, warn, now = () => Date.now(),
       void handleAgentError(agent, error).catch((err) => toWarn(`squad-monitor: 处理 agent/error 失败：${messageOf(err)}`))
     })
     : null
+  const removeAgentStatus = typeof ctx?.on === 'function'
+    ? ctx.on('agent/status', (payload) => {
+      if (payload?.status !== 'idle' || !payload?.agent) return
+      void handleMemberRunEnd(payload.agent).catch((err) => toWarn(`squad-monitor: 处理 agent/status 失败：${messageOf(err)}`))
+    })
+    : null
 
   function tick() {
     try {
@@ -343,10 +418,13 @@ export function createSquadMonitor({ ctx, getLive, warn, now = () => Date.now(),
       }
       if (typeof removeSessionEvent === 'function') { try { removeSessionEvent() } catch { /* ignore */ } }
       if (typeof removeAgentError === 'function') { try { removeAgentError() } catch { /* ignore */ } }
+      if (typeof removeAgentStatus === 'function') { try { removeAgentStatus() } catch { /* ignore */ } }
     },
     scan,
     recordActivity,
     handleAgentError,
+    recheckMemberCompletion,
+    handleMemberRunEnd,
     getMemberStates() {
       /** @type {Record<string, any>} */
       const out = {}

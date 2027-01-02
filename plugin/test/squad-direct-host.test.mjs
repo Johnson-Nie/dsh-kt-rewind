@@ -3,6 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mountPlugin, createLiveSession, settle } from './helpers/ctx-harness.mjs'
 import { SQUAD_RECORD_TYPE } from '../lib/constants.mjs'
+import { listUndelivered } from '../lib/squad-steer-ledger.mjs'
 
 async function setup(overrides = {}) {
   const live = {
@@ -158,6 +159,23 @@ test('#10 Host tidyCall squadDirectSend：未知目标、跨队成员、非小�
     assert.equal(live.promptCalls.length, 0)
     assert.equal(live.updates.length, 0)
     assert.equal(boardRecords(live.root.session).length, before)
+  } finally {
+    await app.dispose()
+  }
+})
+
+test('#48 Host tidyCall squadDirectSend：透传来源并写入 steer 账本（user/agent）', async () => {
+  const { app, live, call } = await setup()
+  try {
+    const d1 = inner(await call({ op: 'squadDirectSend', rootSessionId: 'root-squad', targetAgentId: 'child-a', text: '用户消息', source: 'user' }))
+    assert.equal(d1.source, 'user')
+    assert.equal(d1.userAuthorized, true)
+    const d2 = inner(await call({ op: 'squadDirectSend', rootSessionId: 'root-squad', targetAgentId: 'child-a', text: '成员建议', source: 'agent' }))
+    assert.equal(d2.source, 'agent')
+    assert.equal(d2.userAuthorized, false)
+    assert.ok(live.promptCalls[1].request.content[0].text.includes('不是用户指令'))
+    const pending = listUndelivered({ dataDir: app.dataDir, rootSessionId: 'root-squad', targetAgentId: 'child-a' })
+    assert.deepEqual(pending.map((e) => e.source), ['user', 'agent'])
   } finally {
     await app.dispose()
   }

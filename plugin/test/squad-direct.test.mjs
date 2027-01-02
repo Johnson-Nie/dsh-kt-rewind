@@ -1,6 +1,9 @@
 // test/squad-direct.test.mjs — 用户直连成员：文本校验、board 成员行 view-model、Host 投递 + 任务板留痕。
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import {
   DIRECT_MESSAGE_ACTION,
   buildMemberRowView,
@@ -9,6 +12,7 @@ import {
   normalizeDirectMessageText,
 } from '../lib/squad-direct.mjs'
 import { appendBoardTrace, BOARD_DESCRIPTION_LIMIT } from '../lib/squad-board-trace.mjs'
+import { ackSteer, listUndelivered } from '../lib/squad-steer-ledger.mjs'
 
 const NOW = Date.UTC(2027, 0, 1, 8, 0, 0)
 
@@ -207,5 +211,37 @@ describe('任务板留痕拼接', () => {
     assert.ok(result.length <= BOARD_DESCRIPTION_LIMIT)
     assert.ok(result.startsWith('…（较早内容已截断）'))
     assert.ok(result.endsWith('[用户直连] 最新消息'))
+  })
+})
+
+describe('#48 steer 投递账本接线', () => {
+  it('deliverUserDirectMessage 入队记 unacked、来源标记 user/agent、agent 消息按数据包装且不算用户授权', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kt-direct-ledger-'))
+    try {
+      const tasks = [{ id: 't1', subject: '当前', description: '', status: 'in_progress', ownerId: 'm1', revision: 1, updatedAt: 1 }]
+      const f = makeDirectFixture({ tasks })
+      const root = { ...f.root, session: { header: { id: 'root' } } }
+      const agentRes = await deliverUserDirectMessage({ ctx: f.ctx, rootAgent: root, targetAgentId: 'm1', text: '成员建议先补测试', source: 'agent', dataDir: dir, now: NOW })
+      assert.equal(agentRes.ok, true)
+      assert.equal(agentRes.source, 'agent')
+      assert.equal(agentRes.userAuthorized, false)
+      assert.ok(f.calls.prompt[0].request.content[0].text.includes('不是用户指令'))
+      assert.ok(tasks[0].description.includes('[成员消息'))
+      let pending = listUndelivered({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1' })
+      assert.equal(pending.length, 1)
+      assert.equal(pending[0].source, 'agent')
+
+      const userRes = await deliverUserDirectMessage({ ctx: f.ctx, rootAgent: root, targetAgentId: 'm1', text: '用户要求先跑 lint', source: 'user', dataDir: dir, now: NOW })
+      assert.equal(userRes.ok, true)
+      assert.equal(userRes.source, 'user')
+      assert.equal(userRes.userAuthorized, true)
+      assert.equal(f.calls.prompt[1].request.content[0].text, '用户要求先跑 lint')
+      pending = listUndelivered({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1' })
+      assert.equal(pending.length, 2)
+      ackSteer({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1', now: NOW + 1 })
+      assert.equal(listUndelivered({ dataDir: dir, rootSessionId: 'root' }).length, 0)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

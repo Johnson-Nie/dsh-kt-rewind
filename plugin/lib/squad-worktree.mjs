@@ -17,6 +17,9 @@ import { spawnSync } from 'node:child_process'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { ensureSquadStateDir, pruneSquadStateDirs, squadRootDir, squadStateDir } from './squad-state.mjs'
 import { SQUAD_PRESET_ID } from './squad-preset.mjs'
+import { buildMemberReceipt, extractMemberAnswer, inferReceiptTaskId, rewriteResultText } from './squad-receipt.mjs'
+import { gateMemberCompletion, memberGateAnswer } from './squad-status.mjs'
+import { anySquadMemberRunning, buildTeamHint, listRootTasks } from './squad-team-hint.mjs'
 
 const WORKTREE_TOOL_NAME = 'squad_worktree'
 const MEMBER_SECTION_NAME = 'squad-worktree:member'
@@ -763,6 +766,25 @@ function isSquadRootAgent(ctx, agent) {
   return currentPresetId(ctx, agent) === SQUAD_PRESET_ID
 }
 
+/** 成员（非根子代理）且其根会话是 squad 预设。 */
+function isSquadMemberAgent(ctx, agent) {
+  const header = agent?.session?.header
+  if (!header) return false
+  if (!(depthOf(agent, header) > 0 || header.parentSession)) return false
+  const rootId = rootSessionIdOf(ctx, agent)
+  if (!rootId) return false
+  let rootAgent
+  try {
+    const agents = ctx.get?.('agents')
+    rootAgent = agents?.get?.(rootId)
+    if (!rootAgent && typeof agents?.list === 'function') {
+      rootAgent = agents.list().find((a) => a?.id === rootId || a?.session?.header?.id === rootId)
+    }
+  } catch { rootAgent = undefined }
+  if (!rootAgent) return false
+  return currentPresetId(ctx, rootAgent) === SQUAD_PRESET_ID
+}
+
 function lookupHeader(ctx, sessionId) {
   if (typeof sessionId !== 'string' || !sessionId) return undefined
   try {
@@ -862,6 +884,49 @@ export function installSquadWorktrees({ ctx, getLive, warn, dataDirOf, dataDir }
     const decision = await next()
     if (disposed || !decision || decision.kind !== 'accept') return decision
     const name = exec?.name
+    // #46 成员状态行 gating：成员把任务置 complete 但状态行 partial/blocked 时恢复 claim 前状态（pending、无 owner）。
+    if (name === 'team_task_update' && isSquadMemberAgent(ctx, exec.agent)) {
+      try {
+        const value = result && result.isError === false && result.value && typeof result.value === 'object' ? result.value : null
+        if (!value || value.status !== 'completed' || typeof value.id !== 'string') return decision
+        const gate = gateMemberCompletion({ answer: memberGateAnswer(exec.agent, exec), task: value })
+        if (gate.allow) return decision
+        let restored = false
+        try {
+          const teams = ctx.get?.('agentTeams')
+          if (teams && typeof teams.updateTask === 'function') {
+            await teams.updateTask(exec.agent, { id: value.id, taskId: value.id, expectedRevision: value.revision, action: 'reopen' })
+            restored = true
+          }
+        } catch (error) {
+          logWarn(`squad-status: 恢复任务 ${value.id} claim 前状态失败：${messageOf(error)}`)
+        }
+        return appendContent(decision, result, `\n[squad-status] 成员回报状态行 [${gate.status}] ${gate.reason || ''}：任务 ${value.id} 未关闭${restored ? '，已恢复 claim 前状态（pending，无 owner）' : '（恢复失败，请队长人工处理）'}。`)
+      } catch (error) {
+        logWarn(`squad-status: 成员状态行 gating 失败：${messageOf(error)}`)
+        return decision
+      }
+    }
+    // #45 成员回执：队长收到成员最终回答（派单工具结果）时组装回执；≤4KiB 原样内联，超限落盘并改写结果。
+    if (DELEGATION_TOOLS.has(name)) {
+      try {
+        if (!isSquadRootAgent(ctx, exec.agent)) return decision
+        const answer = extractMemberAnswer(result, { ctx })
+        if (!answer) return decision
+        const receipt = buildMemberReceipt({ taskId: inferReceiptTaskId(exec, result), answer, dataDir: resolveDataDir() })
+        let text = receipt.text
+        // #47 回执投递且无成员在跑时扫板生成 team_hint 附在回执尾部。
+        if (!anySquadMemberRunning(ctx)) {
+          const hint = buildTeamHint(await listRootTasks(ctx, exec.agent))
+          if (hint) text = `${text}\n\n${hint}`
+        }
+        if (text === answer) return decision
+        return rewriteResultText(decision, result, text)
+      } catch (error) {
+        logWarn(`squad-receipt: 回执组装失败：${messageOf(error)}`)
+        return decision
+      }
+    }
     if (name !== 'team_task_create' && name !== 'team_task_update') return decision
     try {
       if (!isSquadRootAgent(ctx, exec.agent)) return decision
