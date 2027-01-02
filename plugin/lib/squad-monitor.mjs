@@ -368,7 +368,8 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
     if (!descendant) return null
     const memberId = agent?.id
     if (!memberId) return null
-    try { await recheckMemberCompletion(agent, at) } catch (error2) { toWarn(`squad-monitor: 告警复查失败：${messageOf(error2)}`) }
+    // #46/#48 agent/error 也是成员 run 结束：统一走 run-end（复查重开 + 未投递回执/ack）。
+    try { await handleMemberRunEnd(agent, at) } catch (error2) { toWarn(`squad-monitor: 告警复查失败：${messageOf(error2)}`) }
     const summary = summarizeQuotaError(error)
     const state = memberStates.get(memberId) || {}
     const signature = summary
@@ -427,7 +428,17 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
     ? ctx.on('agent/error', (payload) => {
       const agent = payload?.agent
       const error = payload?.error ?? payload
-      void handleAgentError(agent, error).catch((err) => toWarn(`squad-monitor: 处理 agent/error 失败：${messageOf(err)}`))
+      void (async () => {
+        // #46 非配额错误不进入暂停流程，但同样是成员 run 结束：也要走 run-end 复查与未投递回执。
+        if (agent && isActive() && !isQuotaError(error)) {
+          let descendant = false
+          try { descendant = isSquadDescendant(ctx, agent) } catch { descendant = false }
+          if (descendant) {
+            try { await handleMemberRunEnd(agent) } catch (err) { toWarn(`squad-monitor: 处理 agent/error 失败：${messageOf(err)}`) }
+          }
+        }
+        await handleAgentError(agent, error)
+      })().catch((err) => toWarn(`squad-monitor: 处理 agent/error 失败：${messageOf(err)}`))
     })
     : null
   const removeAgentStatus = typeof ctx?.on === 'function'

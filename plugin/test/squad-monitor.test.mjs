@@ -1,12 +1,16 @@
 // test/squad-monitor.test.mjs — Monitor：卡死阈值报警（stalled）、配额暂停（paused）、通知队长与任务板留痕、定时器。
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { createSquadMonitor, isQuotaError, summarizeQuotaError } from '../lib/squad-monitor.mjs'
+import { enqueueSteer, listUndelivered } from '../lib/squad-steer-ledger.mjs'
 
 const MIN = 60_000
 const BASE = Date.UTC(2027, 0, 1, 0, 0, 0)
 
-function makeMonitorFixture({ tasks = [], config = {}, presetOf, now } = {}) {
+function makeMonitorFixture({ tasks = [], config = {}, presetOf, now, dataDir } = {}) {
   const listeners = new Map()
   const nudges = []
   const nudgeMessages = []
@@ -76,7 +80,8 @@ function makeMonitorFixture({ tasks = [], config = {}, presetOf, now } = {}) {
     squadMonitorIntervalMinutes: 1,
     ...config,
   }
-  const monitor = createSquadMonitor({ ctx, getLive: () => fullConfig, ...(typeof now === 'function' ? { now } : {}) })
+  const dataDirOf = typeof dataDir === 'function' ? dataDir : typeof dataDir === 'string' ? () => dataDir : undefined
+  const monitor = createSquadMonitor({ ctx, getLive: () => fullConfig, ...(typeof now === 'function' ? { now } : {}), ...(dataDirOf ? { dataDirOf } : {}) })
   const emit = (event, ...args) => { for (const fn of (listeners.get(event) || []).slice()) fn(...args) }
   return { ctx, root, teams, tasks, nudges, nudgeMessages, members, makeMember, monitor, emit, fullConfig }
 }
@@ -247,6 +252,54 @@ describe('Monitor：provider 配额暂停', () => {
     f.emit('session/event', { id: 'm1' }, { type: 'tool/call', time: BASE + 5 * MIN })
     await f.monitor.scan(BASE + 15 * MIN)
     assert.equal(f.monitor.getMemberState('m1')?.paused, undefined)
+  })
+
+  it('#46/#48 agent/error 结束也附未投递回执并 ack 清空账本，同时复查重开本次 run 新完成任务', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kt-squad-monitor-'))
+    try {
+      const tasks = [{ id: 't-done', subject: '本轮完成', description: '', status: 'pending', ownerId: 'm1', ownerName: 'worker-1', revision: 1, updatedAt: BASE }]
+      const f = makeMonitorFixture({ tasks, dataDir: dir })
+      const member = f.makeMember('m1', 'worker-1')
+      member.session.snapshotEvents = () => [{ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '[partial] 差回归' }] } } }]
+      const updates = []
+      f.teams.updateTask = async (_caller, req) => {
+        updates.push(req)
+        return { ...tasks[0], status: 'pending', revision: 3 }
+      }
+      // run 开始基线（此时 t-done 尚未完成）
+      f.emit('agent/status', { agent: member, status: 'running' })
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      // run 期间完成任务 + 有未投递 steer
+      tasks[0].status = 'completed'
+      tasks[0].revision = 2
+      enqueueSteer({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1', text: '未投递的补充指令', source: 'user', now: BASE + 1000 })
+      const r = await f.monitor.handleAgentError(member, Object.assign(new Error('429 Too Many Requests'), { status: 429 }), BASE + 11 * MIN)
+      assert.ok(r)
+      assert.ok(f.nudges.some((text) => text.includes('[not delivered 1') && text.includes('未投递的补充指令')), 'agent/error 结束也应附未投递回执')
+      assert.equal(listUndelivered({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1' }).length, 0, '报告后自动 ack 清空账本')
+      assert.equal(updates.length, 1)
+      assert.equal(updates[0].action, 'reopen')
+      assert.equal(updates[0].id, 't-done')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('#46 非配额 agent/error 事件同样走未投递回执并清空账本', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kt-squad-monitor-'))
+    try {
+      const f = makeMonitorFixture({ dataDir: dir, now: () => BASE })
+      const member = f.makeMember('m1', 'worker-1')
+      member.session.snapshotEvents = () => [{ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '[done] 结束' }] } } }]
+      enqueueSteer({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1', text: '未投递指令', source: 'user', now: BASE })
+      f.emit('agent/error', { agent: member, error: new Error('socket hang up') })
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      assert.ok(f.nudges.some((text) => text.includes('[not delivered 1') && text.includes('未投递指令')))
+      assert.equal(listUndelivered({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1' }).length, 0)
+      assert.equal(f.monitor.getMemberState('m1'), undefined)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 
