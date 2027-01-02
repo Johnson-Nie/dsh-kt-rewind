@@ -95,31 +95,43 @@ function withRequestTail(user, anchor) {
   return parts.join('\n\n')
 }
 
-/** 按字节上限裁剪序列化 transcript：保留最新 〔seq:N〕 块，丢弃最旧块并标注可用 kt_recall 回读。 */
-function trimTranscriptToBytes(transcript, maxBytes) {
+/** 按字节上限裁剪序列化 transcript：保留最新 〔seq:N〕 块，丢弃旧块时必定保留省略与 kt_recall 回读标记。 */
+export function trimTranscriptToBytes(transcript, maxBytes) {
   const raw = String(transcript ?? '')
-  if (Buffer.byteLength(raw, 'utf8') <= maxBytes) return raw
+  const limit = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0
+  if (Buffer.byteLength(raw, 'utf8') <= limit) return raw
   const marker = '〔earlier transcript entries omitted to fit the request byte budget; use kt_recall with seq to read them〕'
   const clipMarker = '\n…[transcript clipped to fit the request byte budget; use kt_recall to read the full text]'
+  const shortMarker = '〔earlier entries omitted; use kt_recall〕'
   const blocks = raw.split(/\n\n(?=〔seq:)/u)
   const kept = []
   let used = 0
   for (let index = blocks.length - 1; index >= 0; index -= 1) {
     const size = Buffer.byteLength(blocks[index], 'utf8') + (kept.length > 0 ? 2 : 0)
-    if (kept.length > 0 && used + size > maxBytes) break
+    if (kept.length > 0 && used + size > limit) break
     kept.unshift(blocks[index])
     used += size
   }
-  let out = kept.join('\n\n')
+  const out = kept.join('\n\n')
+  if (limit <= 0) return ''
   if (kept.length < blocks.length) {
-    const withMarker = `${marker}\n\n${out}`
-    if (Buffer.byteLength(withMarker, 'utf8') <= maxBytes) return withMarker
+    const markerBlock = `${marker}\n\n`
+    const markerBytes = Buffer.byteLength(markerBlock, 'utf8')
+    const clipBytes = Buffer.byteLength(clipMarker, 'utf8')
+    if (markerBytes + Buffer.byteLength(out, 'utf8') <= limit) return `${markerBlock}${out}`
+    const bodyBudget = limit - markerBytes - clipBytes
+    if (bodyBudget >= 0) return `${markerBlock}${truncateUtf8Bytes(out, bodyBudget)}${clipMarker}`
+    // 极端预算：完整 marker+clipMarker 放不下时退回短标记，仍保证含 kt_recall 且 ≤ limit。
+    const shortBytes = Buffer.byteLength(shortMarker, 'utf8')
+    if (shortBytes >= limit) return truncateUtf8Bytes(shortMarker, limit)
+    const tailBudget = limit - shortBytes - 1
+    const tail = tailBudget > 0 ? truncateUtf8Bytes(out, tailBudget) : ''
+    return tail === '' ? shortMarker : `${shortMarker}\n${tail}`
   }
-  if (Buffer.byteLength(out, 'utf8') > maxBytes) {
-    const markerBytes = Buffer.byteLength(`${marker}\n\n`, 'utf8') + Buffer.byteLength(clipMarker, 'utf8')
-    out = `${marker}\n\n${truncateUtf8Bytes(out, Math.max(0, maxBytes - markerBytes))}${clipMarker}`
-  }
-  return out
+  // 单个块自身超限：保留开头并拼接截断标记。
+  const clipBytes = Buffer.byteLength(clipMarker, 'utf8')
+  if (limit <= clipBytes) return truncateUtf8Bytes(`${shortMarker}${clipMarker}`, limit)
+  return `${truncateUtf8Bytes(out, limit - clipBytes)}${clipMarker}`
 }
 
 /**

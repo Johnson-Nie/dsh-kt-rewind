@@ -263,3 +263,21 @@ describe('#43 长度拒绝收紧重试与错误分类', () => {
     }
   })
 })
+
+describe('#6 trimTranscriptToBytes 丢弃旧块时必定保留省略/kt_recall 标记', () => {
+  it('2 块、最新块 250B、maxBytes 260：带 marker + 最新块截断且 ≤260B，旧块内容不在', async () => {
+    const { trimTranscriptToBytes } = await import('../lib/compaction-host.mjs')
+    const oldBlock = `〔seq:1〕\n${'OLD-CONTENT-'.repeat(30)}`
+    const newestBlock = `〔seq:2〕\n${'NEW-CONTENT-'.repeat(20)}`
+    const transcript = `${oldBlock}\n\n${newestBlock}`
+    const newestBytes = Buffer.byteLength(newestBlock, 'utf8')
+    const out = trimTranscriptToBytes(transcript, 260)
+    assert.ok(Buffer.byteLength(out, 'utf8') <= 260, `结果必须 ≤260B，实际 ${Buffer.byteLength(out, 'utf8')}`)
+    assert.match(out, /earlier transcript entries omitted/u, '必须保留省略标记')
+    assert.match(out, /kt_recall/u, '必须提示可用 kt_recall 回读')
+    assert.ok(out.includes('〔seq:2〕'), '保留最新块开头')
+    assert.ok(out.includes('NEW-CONTENT-'), '保留最新块内容（可截断）')
+    assert.ok(!out.includes('OLD-CONTENT-'), '旧块内容不应出现')
+    assert.ok(newestBytes > 200 && newestBytes < 260, `前提：最新块本身能放下（${newestBytes}B）`)
+  })
+})
