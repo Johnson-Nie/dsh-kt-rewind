@@ -152,7 +152,7 @@ function makeSupervisorFixture({ tasks = [], text = '[partial] 还差回归', wa
     updateTask: async (caller, req) => {
       updates.push({ caller: caller.id, req })
       const task = tasks.find((t) => t.id === req.id)
-      return { ...(task || {}), status: 'pending', revision: (req.expectedRevision || 0) + 1 }
+      return { ...task, status: 'pending', revision: (req.expectedRevision || 0) + 1 }
     },
   }
   const ctx = {
