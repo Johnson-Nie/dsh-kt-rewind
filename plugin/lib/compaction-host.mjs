@@ -166,9 +166,27 @@ function transcriptLastSeq(text) {
   return seqs.length > 0 ? `〔seq:${seqs[seqs.length - 1]}〕` : '当前块'
 }
 
+/** 取 text 的 UTF-8 字节数 ≤ maxBytes 的最长后缀（按完整字符，不拆多字节编码）。 */
+function truncateUtf8BytesTail(text, maxBytes) {
+  const chars = Array.from(String(text ?? ''))
+  const kept = []
+  let bytes = 0
+  for (let index = chars.length - 1; index >= 0; index -= 1) {
+    const size = Buffer.byteLength(chars[index], 'utf8')
+    if (bytes + size > maxBytes) break
+    kept.push(chars[index])
+    bytes += size
+  }
+  kept.reverse()
+  return kept.join('')
+}
+
 /**
- * 按字节上限裁剪序列化 transcript：保留最新 〔seq:N〕 块；丢弃旧块与尾部截断使用同一口径的完整省略标记。
- * 正常预算结果 ≤ maxBytes；预算不足以容纳完整标记时优先返回完整标记（不截断标记，可能超出极小 limit）。
+ * #51 按字节上限裁剪序列化 transcript（从最旧开始省略，优先保留最新内容）：
+ * 1) 整块丢弃最旧的 〔seq:N〕 块，直到剩余后缀放得下；标记 N = raw − 保留正文，含被移除的 `\n\n` 分隔符；
+ * 2) 只剩最新块仍超限时，只裁该块头部、保留其尾部（范围写明被裁块「头部」，N = raw − 保留正文）；
+ * 3) 预算连完整标记都放不下时返回覆盖全部省略内容的完整标记（不截断标记，允许超极小 limit）。
+ * 正常预算结果 ≤ maxBytes。
  */
 export function trimTranscriptToBytes(transcript, maxBytes) {
   const raw = String(transcript ?? '')
@@ -176,42 +194,43 @@ export function trimTranscriptToBytes(transcript, maxBytes) {
   const rawBytes = Buffer.byteLength(raw, 'utf8')
   if (rawBytes <= limit) return raw
   const blocks = raw.split(/\n\n(?=〔seq:)/u)
-  const kept = []
-  let used = 0
-  for (let index = blocks.length - 1; index >= 0; index -= 1) {
-    const size = Buffer.byteLength(blocks[index], 'utf8') + (kept.length > 0 ? 2 : 0)
-    if (kept.length > 0 && used + size > limit) break
-    kept.unshift(blocks[index])
-    used += size
+  const count = blocks.length
+  const sizes = blocks.map(block => Buffer.byteLength(block, 'utf8'))
+  const suffixBytes = Array.from({ length: count + 1 }, () => 0)
+  for (let index = count - 1; index >= 0; index -= 1) {
+    suffixBytes[index] = sizes[index] + (index < count - 1 ? 2 + suffixBytes[index + 1] : 0)
   }
-  const out = kept.join('\n\n')
-  const outBytes = Buffer.byteLength(out, 'utf8')
-  const clipMarkerFor = omitted => `\n${transcriptOmissionMarker(omitted, `${transcriptLastSeq(out)}尾部`)}`
-  if (kept.length < blocks.length) {
-    const dropped = blocks.slice(0, blocks.length - kept.length)
-    const droppedBytes = dropped.reduce((sum, block) => sum + Buffer.byteLength(block, 'utf8'), 0)
-    const droppedRange = `较早 ${dropped.length} 条：${transcriptSeqSpan(dropped.join('\n\n'), '无 seq 标记')}`
-    const markerBlock = `${transcriptOmissionMarker(droppedBytes, droppedRange)}\n\n`
-    const markerBytes = Buffer.byteLength(markerBlock, 'utf8')
-    if (limit > 0 && markerBytes + outBytes <= limit) return `${markerBlock}${out}`
-    const bodyBudget = limit - markerBytes - Buffer.byteLength(clipMarkerFor(outBytes), 'utf8')
-    if (limit > 0 && bodyBudget >= 0) {
-      const body = truncateUtf8Bytes(out, bodyBudget)
-      const omitted = outBytes - Buffer.byteLength(body, 'utf8')
-      return `${markerBlock}${body}${clipMarkerFor(omitted)}`
+  const allRange = `全部 ${count} 条：${transcriptSeqSpan(raw, '无 seq 标记')}`
+  // 1) 从最旧开始整块丢弃，保留后续块完整内容（每多丢一块，N 同时计入块间与边界 `\n\n` 分隔符）。
+  for (let dropCount = 1; dropCount < count; dropCount += 1) {
+    const dropped = blocks.slice(0, dropCount)
+    const removedBytes = rawBytes - suffixBytes[dropCount]
+    const droppedRange = `较早 ${dropCount} 条：${transcriptSeqSpan(dropped.join('\n\n'), '无 seq 标记')}`
+    const marker = transcriptOmissionMarker(removedBytes, droppedRange)
+    const markerBytes = Buffer.byteLength(marker, 'utf8')
+    if (limit > 0 && markerBytes + 2 + suffixBytes[dropCount] <= limit) {
+      return `${marker}\n\n${blocks.slice(dropCount).join('\n\n')}`
     }
-    // 极端预算：连完整标记都放不下时返回覆盖全部省略内容的完整标记（不截断，允许超出极小 limit）。
-    return transcriptOmissionMarker(rawBytes, `全部 ${blocks.length} 条：${transcriptSeqSpan(raw, '无 seq 标记')}`)
   }
-  // 单个块自身超限：保留开头并拼接同口径截断标记。
-  const bodyBudget = limit - Buffer.byteLength(clipMarkerFor(outBytes), 'utf8')
-  if (limit > 0 && bodyBudget >= 0) {
-    const body = truncateUtf8Bytes(out, bodyBudget)
-    const omitted = outBytes - Buffer.byteLength(body, 'utf8')
-    if (body === '') return transcriptOmissionMarker(omitted, `${transcriptLastSeq(out)}全文超出预算`)
-    return `${body}${clipMarkerFor(omitted)}`
+  // 2) 只剩最新块仍超限：裁掉最新块头部，保留其可容纳的尾部（不丢整个最新块）。
+  const newestBlock = blocks[count - 1]
+  const newestSeq = transcriptLastSeq(newestBlock)
+  const older = blocks.slice(0, count - 1)
+  const clipRange = older.length > 0
+    ? `较早 ${older.length} 条：${transcriptSeqSpan(older.join('\n\n'), '无 seq 标记')}；${newestSeq}头部`
+    : `${newestSeq}头部`
+  const markerUpperBytes = Buffer.byteLength(transcriptOmissionMarker(rawBytes, clipRange), 'utf8')
+  const tailBudget = limit - markerUpperBytes - 2
+  if (limit > 0 && tailBudget > 0) {
+    const tail = truncateUtf8BytesTail(newestBlock, tailBudget)
+    const tailBytes = Buffer.byteLength(tail, 'utf8')
+    if (tail !== '' && tailBytes < sizes[count - 1]) {
+      const removedBytes = rawBytes - tailBytes
+      return `${transcriptOmissionMarker(removedBytes, clipRange)}\n\n${tail}`
+    }
   }
-  return transcriptOmissionMarker(outBytes, `${transcriptLastSeq(out)}全文超出预算`)
+  // 3) 极端预算：完整标记不被截断（允许超极小 limit）。
+  return transcriptOmissionMarker(rawBytes, allRange)
 }
 
 /**

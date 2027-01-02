@@ -291,21 +291,22 @@ describe('#51 trimTranscriptToBytes 省略标记五项要素与极小预算保�
     assert.ok(!out.includes('OLD-CONTENT-') && !out.includes('NEW-CONTENT-'), '极小预算不保留正文')
   })
 
-  it('单块超限：正常预算保留开头 + 同口径尾部标记且 ≤ maxBytes，N 为真实截断字节数', () => {
+  it('单块超限：正常预算保留尾部 + 头部省略标记且 ≤ maxBytes，N 为真实移除字节数', () => {
     const longBlock = `〔seq:2〕\n${'NEW-CONTENT-'.repeat(60)}`
     const longBytes = bytesOf(longBlock)
     const limit = 500
     const out = trim(longBlock, limit)
     assert.ok(bytesOf(out) <= limit, `结果必须 ≤${limit}B，实际 ${bytesOf(out)}B`)
-    assert.equal(countMarkers(out), 1, '尾部标记口径完整')
-    assert.ok(out.includes('NEW-CONTENT-'), '保留开头内容')
-    const clipAt = out.lastIndexOf('\n〔摘要请求的对话转录已省略')
-    assert.ok(clipAt > 0, '尾部标记前有保留内容')
-    const kept = out.slice(0, clipAt)
-    const omitted = longBytes - bytesOf(kept)
+    assert.equal(countMarkers(out), 1, '头部省略标记口径完整')
+    assert.ok(out.startsWith('〔摘要请求的对话转录已省略：'), '省略标记在保留正文之前')
+    const keptTail = out.slice(out.indexOf('\n\n') + 2)
+    assert.ok(keptTail.length > 0 && keptTail.length < longBlock.length, '保留部分正文')
+    assert.ok(longBlock.endsWith(keptTail), '#51 返工：保留的是最新块尾部（从头部裁）')
+    assert.ok(keptTail.includes('NEW-CONTENT-'), '尾部仍含最新内容')
+    const omitted = longBytes - bytesOf(keptTail)
     assert.ok(omitted > 0)
     assert.ok(out.includes(`省略 ${omitted} 字节`), `N 应为真实截断字节数 ${omitted}`)
-    assert.match(out, /范围：[^）]*〔seq:2〕/u)
+    assert.match(out, /范围：[^）]*〔seq:2〕头部/u)
   })
 
   it('单块超限且极小预算：返回完整尾部标记（不截断标记），N 为实际省略字节数', () => {
@@ -322,30 +323,74 @@ describe('#51 trimTranscriptToBytes 省略标记五项要素与极小预算保�
     const out = trim(transcript, limit)
     assert.ok(bytesOf(out) <= limit, `结果必须 ≤${limit}B，实际 ${bytesOf(out)}B`)
     assert.equal(countMarkers(out), 1, '只丢旧块且最新块完整时一条标记')
-    assert.ok(out.includes(`省略 ${oldBytes} 字节`), `N 应为旧块实际字节数 ${oldBytes}`)
+    assert.ok(out.includes(`省略 ${oldBytes + 2} 字节`), `N 应为 raw − 保留正文 = 旧块 ${oldBytes}B + 分隔符 2B = ${oldBytes + 2}B`)
     assert.match(out, /范围：较早 1 条：[^）]*〔seq:1〕/u)
     assert.ok(out.includes('〔seq:2〕') && out.includes(newestBlock), '最新块完整保留')
     assert.ok(!out.includes('OLD-CONTENT-'), '旧块内容不应出现')
   })
 
-  it('丢弃旧块且最新块需截断：kept 标记与 clip 标记同口径，各自 N 为真实省略字节数，结果 ≤ maxBytes', () => {
+  it('丢弃旧块且最新块需截断头部：单条标记写清旧块与最新块头部，保留最新块尾部，N = raw − 保留正文且 ≤ maxBytes', () => {
     const longNewest = `〔seq:2〕\n${'NEW-CONTENT-'.repeat(60)}`
-    const longNewestBytes = bytesOf(longNewest)
+    const raw = `${oldBlock}\n\n${longNewest}`
+    const rawBytes = bytesOf(raw)
     const limit = 850
-    const out = trim(`${oldBlock}\n\n${longNewest}`, limit)
+    const out = trim(raw, limit)
     assert.ok(bytesOf(out) <= limit, `结果必须 ≤${limit}B，实际 ${bytesOf(out)}B`)
-    assert.equal(countMarkers(out), 2, '旧块省略标记 + 尾部截断标记均为同一口径')
-    assert.ok(out.includes(`省略 ${oldBytes} 字节`), '旧块标记 N = 旧块实际字节数')
-    assert.ok(out.includes('NEW-CONTENT-'), '保留最新块开头')
+    assert.equal(countMarkers(out), 1, '一条完整标记覆盖旧块与最新块被裁头部')
+    assert.ok(out.includes('NEW-CONTENT-'), '保留最新块尾部内容')
     assert.ok(!out.includes('OLD-CONTENT-'))
-    const clipAt = out.lastIndexOf('\n〔摘要请求的对话转录已省略')
-    const bodyStart = out.indexOf('\n\n') + 2
-    assert.ok(bodyStart > 1 && clipAt > bodyStart, '居中含保留的最新块片段')
-    const kept = out.slice(bodyStart, clipAt)
-    const omitted = longNewestBytes - bytesOf(kept)
-    assert.ok(omitted > 0, `前提：最新块被截断（保留 ${bytesOf(kept)}B / 共 ${longNewestBytes}B）`)
-    assert.ok(out.includes(`省略 ${omitted} 字节`), `clip 标记 N 应为真实截断字节数 ${omitted}`)
-    assert.match(out, /范围：[^）]*〔seq:2〕尾部/u)
+    const keptTail = out.slice(out.indexOf('\n\n') + 2)
+    assert.ok(longNewest.endsWith(keptTail), '#51 返工：保留的是最新块的尾部（从头部裁）')
+    assert.ok(keptTail.length < longNewest.length, '最新块头部被裁掉一部分')
+    const omitted = rawBytes - bytesOf(keptTail)
+    assert.ok(omitted > 0, `前提：有内容被移除（保留 ${bytesOf(keptTail)}B / raw ${rawBytes}B）`)
+    assert.ok(out.includes(`省略 ${omitted} 字节`), `N 应为 raw − 保留正文 = ${omitted}`)
+    assert.match(out, /范围：[^）]*较早 1 条：[^）]*〔seq:1〕[^）]*〔seq:2〕头部/u)
+  })
+
+  it('#51 返工：3 块 A/B/C、limit=620（及 530–625 区间）优先保留最新 seq3 正文，整块丢弃最旧 seq1/seq2，单条标记 N 与实际移除一致', () => {
+    const mk = (seq, ch, len) => `〔seq:${seq}〕\n${ch.repeat(len)}`
+    const blockA = mk(1, 'A', 294)
+    const blockB = mk(2, 'B', 294)
+    const blockC = mk(3, 'C', 54)
+    const raw = `${blockA}\n\n${blockB}\n\n${blockC}`
+    const rawBytes = bytesOf(raw)
+    assert.equal(rawBytes, 682, '前提：复现构造 raw=682B')
+    for (const limit of [530, 560, 590, 620, 625]) {
+      const out = trim(raw, limit)
+      assert.ok(bytesOf(out) <= limit, `limit=${limit}：结果必须 ≤${limit}B，实际 ${bytesOf(out)}B`)
+      assert.equal(countMarkers(out), 1, `limit=${limit}：单条完整省略标记`)
+      assert.ok(out.includes('CCC'), `limit=${limit}：保留最新块 seq3 正文`)
+      assert.ok(!out.includes('AAA') && !out.includes('BBB'), `limit=${limit}：被整块丢弃的 seq1/seq2 正文不在输出中`)
+      assert.ok(out.endsWith(blockC), `limit=${limit}：完整保留最新块 seq3`)
+      const kept = out.slice(out.indexOf('\n\n') + 2)
+      const removed = rawBytes - bytesOf(kept)
+      assert.equal(removed, 616, 'N = 682B raw − 66B 保留正文')
+      assert.ok(out.includes(`省略 ${removed} 字节`), `limit=${limit}：N 精确等于实际移除字节数`)
+      assert.match(out, /范围：较早 2 条：[^）]*〔seq:1〕–〔seq:2〕/u, '范围指向实际整块丢弃的 seq1/seq2')
+      assert.ok(!out.includes('尾部'), `limit=${limit}：不出现与事实不符的尾部标记`)
+    }
+  })
+
+  it('#51 返工：多块被整块丢弃时 N 含块间 \\n\\n 分隔符，精确等于 raw − 保留正文', () => {
+    const mk = (seq, ch, len) => `〔seq:${seq}〕\n${ch.repeat(len)}`
+    const block1 = mk(1, 'X', 282)
+    const block2 = mk(2, 'Y', 282)
+    const block3 = mk(3, 'Z', 30)
+    const raw = `${block1}\n\n${block2}\n\n${block3}`
+    const rawBytes = bytesOf(raw)
+    assert.equal(rawBytes, 634, '前提：294B + 2B + 294B + 2B + 42B')
+    const out = trim(raw, 320)
+    assert.ok(bytesOf(out) <= 320, `结果必须 ≤320B，实际 ${bytesOf(out)}B`)
+    assert.equal(countMarkers(out), 1)
+    assert.ok(out.endsWith(block3), '保留最新块 seq3')
+    assert.ok(!out.includes('XXX') && !out.includes('YYY'), '旧块 seq1/seq2 整块被丢弃')
+    const kept = out.slice(out.indexOf('\n\n') + 2)
+    const removed = rawBytes - bytesOf(kept)
+    assert.equal(removed, 592, '两块正文 294+294 + 两处分隔符 2+2 = 592（raw 634 − 保留 42）')
+    assert.ok(out.includes(`省略 ${removed} 字节`), 'N 精确等于 raw − 保留正文（含被移除的分隔符）')
+    assert.ok(!out.includes('省略 588 字节'), '不能漏算块间/边界分隔符')
+    assert.match(out, /范围：较早 2 条：[^）]*〔seq:1〕–〔seq:2〕/u)
   })
 })
 
