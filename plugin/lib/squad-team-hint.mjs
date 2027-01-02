@@ -39,6 +39,7 @@ export function classifyTeamTasks(rawTasks, { runningMemberIds = [] } = {}) {
   const ids = (list) => list.map((t) => t.id)
   return {
     dispatchable: ids(tasks.filter((t) => t.status === 'pending' && t.ready && !t.ownerId)),
+    // 待 accept 是启发式：宿主没有显式验收回执，按 completed 且仍有 ownerId 推断队长尚未验收。
     awaitingAccept: ids(tasks.filter((t) => t.status === 'completed' && t.ownerId)),
     unattended: ids(tasks.filter((t) => t.status === 'in_progress' && !(t.ownerId && running.has(t.ownerId)))),
     allBlocked: board.ready === 0 && board.inProgress === 0 ? ids(tasks.filter((t) => t.status === 'pending' && t.blocked)) : [],
@@ -128,7 +129,9 @@ export function anySquadMemberRunning(ctx, rootAgent) {
       if (!header) return false
       if ((agent?.id ?? header.id) === rootId) return false
       if (!isDescendantOfRoot(ctx, agent, rootId)) return false
+      // 与 board isRunning 读法对齐：显式 agent.running 布尔优先，其次 session.running，再退回 status。
       if (typeof agent.running === 'boolean') return agent.running
+      if (typeof agent.session?.running === 'boolean') return agent.session.running
       if (typeof agent.status === 'string') return agent.status === 'running'
       return false
     })

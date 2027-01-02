@@ -8,7 +8,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { appendTraceToBoard, formatBoardTrace } from './squad-board-trace.mjs'
-import { cancelSteer, enqueueSteer, wrapSteerContent } from './squad-steer-ledger.mjs'
+import { cancelSteer, enqueueSteer, markSteerDelivered, wrapSteerContent } from './squad-steer-ledger.mjs'
 
 export const DIRECT_MESSAGE_ACTION = 'squad.directMessage'
 export const DIRECT_MESSAGE_MAX_CHARS = 4000
@@ -173,6 +173,10 @@ export async function deliverUserDirectMessage({
       try { cancelSteer({ dataDir, rootSessionId, id: steer.id }) } catch { /* 账本清理失败不覆盖投递错误 */ }
     }
     return { ok: false, error: `发送给成员失败：${error instanceof Error ? error.message : String(error)}` }
+  }
+  // #52：仅 subagents.prompt 成功返回后才标记 deliveredAt；步边界 ack 只认已投递条目。
+  if (steer) {
+    try { markSteerDelivered({ dataDir, rootSessionId, id: steer.id, now }) } catch { /* 标记失败保留 unacked，run 结束仍会报 [not delivered] */ }
   }
   let trace = { recorded: false, error: 'agentTeams 服务不可用' }
   try {

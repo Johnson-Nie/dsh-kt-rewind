@@ -10,6 +10,7 @@ import {
   buildMemberReceipt,
   extractMemberAnswer,
   lastAssistantText,
+  rewriteResultText,
   sanitizeReceiptTaskId,
 } from '../lib/squad-receipt.mjs'
 import { memberContractText } from '../lib/squad-mode.mjs'
@@ -42,7 +43,8 @@ test('>4KiB 落盘：回执带路径、回执总长 ≤4KiB、目录 0700 文件
     assert.ok(bytes > RECEIPT_INLINE_LIMIT)
     const receipt = buildMemberReceipt({ taskId: 'task-42', answer, dataDir: dir })
     assert.equal(receipt.truncated, true)
-    assert.equal(receipt.reportPath, path.join(dir, 'task-42-report.md'))
+    assert.equal(path.dirname(receipt.reportPath), dir)
+    assert.match(path.basename(receipt.reportPath), /^task-42-[A-Za-z0-9_-]+-report\.md$/u)
     assert.equal(fs.readFileSync(receipt.reportPath, 'utf8'), answer)
     assert.ok(receipt.text.startsWith(receipt.inline))
     assert.ok(Buffer.byteLength(receipt.inline, 'utf8') <= RECEIPT_INLINE_LIMIT)
@@ -203,7 +205,9 @@ test('hook：队长收到成员长回答时改写派单结果并落盘报告', a
     )
     assert.equal(decision.kind, 'accept')
     const text = decision.content.map((b) => b.text).join('\n')
-    const reportPath = path.join(dataDir, 'task-77-report.md')
+    const reportName = text.match(/task-77-[A-Za-z0-9_-]+-report\.md/u)?.[0]
+    assert.ok(reportName, '回执 note 应带唯一后缀报告文件名')
+    const reportPath = path.join(dataDir, reportName)
     assert.ok(fs.existsSync(reportPath))
     assert.ok(text.includes(reportPath))
     assert.ok(text.startsWith(answer.slice(0, 100)))
@@ -220,5 +224,314 @@ test('hook：队长收到成员长回答时改写派单结果并落盘报告', a
   } finally {
     host.dispose()
     fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('#52 同 taskId 两次 >4KiB：报告文件名唯一后缀不互相覆盖，两份都在且路径一致', () => {
+  const dir = tempDir()
+  try {
+    const answerA = `[done] 第一份\n${'甲'.repeat(3000)}`
+    const answerB = `[done] 第二份\n${'乙'.repeat(3000)}`
+    const first = buildMemberReceipt({ taskId: 'task-same', answer: answerA, dataDir: dir })
+    const second = buildMemberReceipt({ taskId: 'task-same', answer: answerB, dataDir: dir })
+    assert.equal(first.truncated && second.truncated, true)
+    assert.notEqual(first.reportPath, second.reportPath)
+    assert.match(path.basename(first.reportPath), /^task-same-[A-Za-z0-9_-]+-report\.md$/u)
+    assert.match(path.basename(second.reportPath), /^task-same-[A-Za-z0-9_-]+-report\.md$/u)
+    assert.equal(fs.readFileSync(first.reportPath, 'utf8'), answerA)
+    assert.equal(fs.readFileSync(second.reportPath, 'utf8'), answerB)
+    assert.ok(first.text.includes(first.reportPath))
+    assert.ok(second.text.includes(second.reportPath))
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(first.reportPath).mode & 0o777, 0o600)
+      assert.equal(fs.statSync(second.reportPath).mode & 0o777, 0o600)
+      assert.equal(fs.statSync(dir).mode & 0o777, 0o700)
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#52 4KiB 边界：恰好 4096 字节原样内联不落盘，4097 字节落盘', () => {
+  const dir = tempDir()
+  try {
+    const exact = 'a'.repeat(RECEIPT_INLINE_LIMIT)
+    const at = buildMemberReceipt({ taskId: 'task-edge', answer: exact, dataDir: dir })
+    assert.equal(at.truncated, false)
+    assert.equal(at.reportPath, null)
+    assert.equal(at.text, exact)
+    assert.deepEqual(fs.readdirSync(dir), [])
+    const over = buildMemberReceipt({ taskId: 'task-edge', answer: `${exact}b`, dataDir: dir })
+    assert.equal(over.truncated, true)
+    assert.ok(fs.existsSync(over.reportPath))
+    assert.ok(over.text.includes(over.reportPath))
+    assert.ok(Buffer.byteLength(over.text, 'utf8') <= RECEIPT_INLINE_LIMIT)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#52 value-only 决策改写：字符串与对象文本字段都替换为回执，accept 等字段不变', () => {
+  const dir = tempDir()
+  try {
+    const answer = `[done] value-only 长报告\n${'岗'.repeat(3200)}`
+    const receipt = buildMemberReceipt({ taskId: 'task-value', answer, dataDir: dir })
+    assert.equal(receipt.truncated, true)
+    // value 为字符串
+    const strOut = rewriteResultText({ kind: 'accept', value: answer }, { value: { text: answer } }, receipt.text)
+    assert.equal(strOut.kind, 'accept')
+    assert.equal(strOut.value, receipt.text)
+    assert.ok(strOut.value.includes(receipt.reportPath))
+    // value 为对象：递归替换文本字段，accept/meta 等其它字段保持
+    const objOut = rewriteResultText(
+      { kind: 'accept', value: { accept: true, value: answer, meta: { ok: true, n: 2 } } },
+      { value: { text: answer } },
+      receipt.text,
+    )
+    assert.equal(objOut.kind, 'accept')
+    assert.equal(objOut.value.accept, true)
+    assert.equal(objOut.value.value, receipt.text)
+    assert.deepEqual(objOut.value.meta, { ok: true, n: 2 })
+    assert.ok(objOut.value.value.includes(receipt.reportPath))
+    // content 数组形状（text 块）
+    const arrOut = rewriteResultText(
+      { kind: 'accept', value: { accept: true, content: [{ type: 'text', text: answer }, { type: 'text', text: '尾部短说明' }] } },
+      { value: { text: answer } },
+      receipt.text,
+    )
+    assert.equal(arrOut.value.accept, true)
+    assert.equal(arrOut.value.content[0].text, receipt.text)
+    assert.equal(arrOut.value.content[1].text, '尾部短说明')
+    // ≤4KiB：text === 原答案时保持原值不变
+    const shortOut = rewriteResultText({ kind: 'accept', value: { accept: true, value: '短答案' } }, { value: { text: '短答案' } }, '短答案')
+    assert.equal(shortOut.value.value, '短答案')
+    // 非 accept 决策原样透传
+    const deny = { kind: 'deny', reason: 'x' }
+    assert.equal(rewriteResultText(deny, { value: { text: answer } }, receipt.text), deny)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ---- #53 异步 completion 回执：宿主 subagent completion 通知经 agent/pre-step 改写 ----
+function settleMessage(answer, senderId = 'm1', senderName = 'worker') {
+  return {
+    id: 'u-settled',
+    role: 'user',
+    content: [
+      { type: 'text', text: `Background subagent ${senderName} finished (completed).` },
+      { type: 'text', text: 'Its closing message:' },
+      { type: 'text', text: answer },
+    ],
+    source: { kind: 'subagent-settled', form: 'notice', summary: `Background subagent ${senderName} finished`, senderSessionId: senderId },
+  }
+}
+
+function relayMessage(answer, senderId = 'm1', senderName = 'worker') {
+  return {
+    id: 'u-relay',
+    role: 'user',
+    content: [{ type: 'text', text: `Agent ${senderName} sent a message: ` }, { type: 'text', text: answer }],
+    source: { kind: 'agent-message', form: 'relay', senderSessionId: senderId },
+  }
+}
+
+function makeAsyncCompletionFixture({ presetId = 'squad', tasks = [], answer = '', extraMembers = [] } = {}) {
+  const dataDir = tempDir()
+  const handlers = new Map()
+  const followups = []
+  const rootAgent = {
+    id: 'root-r',
+    session: { header: { id: 'root-r', delegationDepth: 0 } },
+    ctx: { get: () => ({ composedPreset: () => presetId }) },
+    followup: async (message) => { followups.push(message) },
+  }
+  const member = {
+    id: 'm1',
+    name: 'worker',
+    ctx: { tag: 'm1' },
+    options: { subagentDepth: 1 },
+    session: {
+      running: false,
+      header: { id: 'm1', parentSession: 'root-r', delegationDepth: 1, agentPreset: 'engineer', name: 'worker' },
+      snapshotEvents: () => [{ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: answer }] } } }],
+    },
+  }
+  const agents = [rootAgent, member, ...extraMembers]
+  const ctx = {
+    on(name, fn) { const list = handlers.get(name) || []; list.push(fn); handlers.set(name, list); return () => {} },
+    inject(_deps, cb) { cb({ tools: { register() { return () => {} } } }) },
+    get(service) {
+      if (service === 'agentPresets') return { composedPreset: () => presetId }
+      if (service === 'agents') return { get: (id) => agents.find((a) => a.id === id || a.session?.header?.id === id), list: () => agents }
+      if (service === 'agentTeams') return { listTasks: async () => tasks }
+      return undefined
+    },
+    effect() {},
+  }
+  const host = installSquadWorktrees({ ctx, dataDirOf: () => dataDir, warn: () => {} })
+  return { dataDir, handlers, followups, rootAgent, member, host }
+}
+
+async function runPreStep(handlers, rootAgent, messages) {
+  const pre = handlers.get('agent/pre-step')[0]
+  assert.equal(typeof pre, 'function', '应注册 agent/pre-step 回执改写监听')
+  return pre({ agent: rootAgent, messages }, async () => ({ kind: 'enter', messages }))
+}
+
+test('#53 异步 completion：长回执在队长侧落盘+≤4KiB 内联+带路径，不重复通知', async () => {
+  const answer = `[done] 异步长回执\n${'长'.repeat(3000)}`
+  const f = makeAsyncCompletionFixture({ answer })
+  try {
+    const msg = settleMessage(answer)
+    const decision = await runPreStep(f.handlers, f.rootAgent, [msg])
+    assert.equal(decision.kind, 'enter')
+    assert.equal(decision.messages.length, 1)
+    const out = decision.messages[0]
+    const text = out.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+    const reportName = text.match(/m1-[A-Za-z0-9_-]+-report\.md/u)?.[0]
+    assert.ok(reportName, '长回执 note 应带唯一后缀报告路径')
+    const reportPath = path.join(f.dataDir, reportName)
+    assert.equal(fs.existsSync(reportPath), true)
+    assert.equal(fs.readFileSync(reportPath, 'utf8'), answer)
+    assert.ok(text.includes(reportPath))
+    assert.ok(Buffer.byteLength(text, 'utf8') <= RECEIPT_INLINE_LIMIT)
+    assert.ok(text.startsWith(answer.slice(0, 40)))
+    assert.equal(text.includes('长'.repeat(3000)), false)
+    assert.equal(out.source?.kind, 'subagent-settled', '保留宿主消息来源，不另起通知')
+    assert.equal(msg.content.length, 3, '不改写原消息对象')
+    assert.equal(f.followups.length, 0, '已就地改写宿主 completion 消息，不再额外 followup')
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(reportPath).mode & 0o777, 0o600)
+      assert.equal(fs.statSync(f.dataDir).mode & 0o777, 0o700)
+    }
+    // 重复经过 pre-step 不重复改写、不重复落盘
+    const again = await runPreStep(f.handlers, f.rootAgent, [out])
+    assert.equal(again.messages[0], out)
+    assert.equal(fs.readdirSync(f.dataDir).filter((n) => n.endsWith('-report.md')).length, 1)
+  } finally {
+    f.host.dispose()
+    fs.rmSync(f.dataDir, { recursive: true, force: true })
+  }
+})
+
+test('#53 异步 completion：无成员在跑且有 pending 可派发时附 team_hint，总长仍 ≤4096', async () => {
+  const answer = `[done] 长回执带 hint\n${'丙'.repeat(3000)}`
+  const tasks = [
+    { id: 'task-owned', status: 'completed', ownerId: 'm1', blockedBy: [] },
+    { id: 'task-ready', status: 'pending', blockedBy: [] },
+  ]
+  const f = makeAsyncCompletionFixture({ answer, tasks })
+  try {
+    const decision = await runPreStep(f.handlers, f.rootAgent, [settleMessage(answer)])
+    const text = decision.messages[0].content.filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+    assert.ok(text.includes('<team-hint>'))
+    assert.ok(text.includes('task-ready'))
+    assert.ok(text.includes('task-owned'))
+    assert.ok(Buffer.byteLength(text, 'utf8') <= RECEIPT_INLINE_LIMIT)
+    const reportName = text.match(/task-owned-m1-[A-Za-z0-9_-]+-report\.md/u)?.[0]
+    assert.ok(reportName, '回执文件名用 owner 的任务 id 与成员 id 唯一后缀')
+    assert.ok(fs.existsSync(path.join(f.dataDir, reportName)))
+    assert.ok(text.includes(path.join(f.dataDir, reportName)))
+  } finally {
+    f.host.dispose()
+    fs.rmSync(f.dataDir, { recursive: true, force: true })
+  }
+})
+
+test('#53 异步 completion：有成员在跑（仅 session.running=true）时不附 team_hint', async () => {
+  const answer = `[done] 有人在跑\n${'丁'.repeat(3000)}`
+  const tasks = [
+    { id: 'task-owned', status: 'completed', ownerId: 'm1', blockedBy: [] },
+    { id: 'task-ready', status: 'pending', blockedBy: [] },
+  ]
+  const m2 = {
+    id: 'm2',
+    name: 'runner',
+    options: { subagentDepth: 1 },
+    session: { running: true, header: { id: 'm2', parentSession: 'root-r', delegationDepth: 1, agentPreset: 'engineer' } },
+  }
+  const f = makeAsyncCompletionFixture({ answer, tasks, extraMembers: [m2] })
+  try {
+    const decision = await runPreStep(f.handlers, f.rootAgent, [settleMessage(answer)])
+    const text = decision.messages[0].content.filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+    assert.equal(text.includes('<team-hint>'), false)
+    assert.ok(Buffer.byteLength(text, 'utf8') <= RECEIPT_INLINE_LIMIT)
+    assert.ok(text.includes('m1-'))
+    assert.ok(/m1-[A-Za-z0-9_-]+-report\.md/u.test(text))
+  } finally {
+    f.host.dispose()
+    fs.rmSync(f.dataDir, { recursive: true, force: true })
+  }
+})
+
+test('#53 异步 completion：短回执无成员在跑时附 team_hint 且不落盘；已改写后不重复附', async () => {
+  const answer = '[done] 短回执'
+  const tasks = [{ id: 'task-ready', status: 'pending', blockedBy: [] }]
+  const f = makeAsyncCompletionFixture({ answer, tasks })
+  try {
+    const msg = settleMessage(answer)
+    const decision = await runPreStep(f.handlers, f.rootAgent, [msg])
+    const out = decision.messages[0]
+    const text = out.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+    assert.ok(text.startsWith(answer), '结论打头')
+    assert.ok(text.includes('<team-hint>'))
+    assert.ok(text.includes('task-ready'))
+    assert.ok(Buffer.byteLength(text, 'utf8') <= RECEIPT_INLINE_LIMIT)
+    assert.equal(text.includes('[squad-receipt]'), false)
+    assert.deepEqual(fs.readdirSync(f.dataDir).filter((n) => n.endsWith('-report.md')), [])
+    const again = await runPreStep(f.handlers, f.rootAgent, [out])
+    assert.equal(again.messages[0], out)
+    // 短回执且无 pending：宿主原通知原样保留
+    f.handlers.clear()
+    const f2 = makeAsyncCompletionFixture({ answer: '[done] 普通短回执', tasks: [] })
+    try {
+      const plain = settleMessage('[done] 普通短回执')
+      const kept = await runPreStep(f2.handlers, f2.rootAgent, [plain])
+      assert.equal(kept.messages[0], plain)
+    } finally {
+      f2.host.dispose()
+      fs.rmSync(f2.dataDir, { recursive: true, force: true })
+    }
+  } finally {
+    f.host.dispose()
+    fs.rmSync(f.dataDir, { recursive: true, force: true })
+  }
+})
+
+test('#53 异步 completion：成员来信 relay（send_message）长消息同样落盘并改写', async () => {
+  const report = `[done] 成员来信长回执\n${'戊'.repeat(3200)}`
+  const f = makeAsyncCompletionFixture({ answer: report, tasks: [{ id: 'task-relay', status: 'in_progress', ownerId: 'm1', blockedBy: [] }], extraMembers: [{ id: 'm-run', name: 'runner', options: { subagentDepth: 1 }, session: { running: true, header: { id: 'm-run', parentSession: 'root-r', delegationDepth: 1, agentPreset: 'engineer' } } }] })
+  try {
+    const msg = relayMessage(report)
+    const decision = await runPreStep(f.handlers, f.rootAgent, [msg])
+    const text = decision.messages[0].content.filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+    assert.equal(text.includes('Agent worker sent a message:'), false)
+    const reportName = text.match(/task-relay-m1-[A-Za-z0-9_-]+-report\.md/u)?.[0]
+    assert.ok(reportName)
+    assert.ok(fs.existsSync(path.join(f.dataDir, reportName)))
+    assert.ok(text.includes(path.join(f.dataDir, reportName)))
+    assert.ok(Buffer.byteLength(text, 'utf8') <= RECEIPT_INLINE_LIMIT)
+    // 普通短来信无 hint：保持宿主原通知
+    const shortMsg = relayMessage('[done] 短信')
+    const kept = await runPreStep(f.handlers, f.rootAgent, [shortMsg])
+    assert.equal(kept.messages[0], shortMsg)
+  } finally {
+    f.host.dispose()
+    fs.rmSync(f.dataDir, { recursive: true, force: true })
+  }
+})
+
+test('#53 作用域：非小队 root 的子代理 completion 不被改写、不落盘', async () => {
+  const answer = `[done] 普通子代理\n${'己'.repeat(3000)}`
+  const f = makeAsyncCompletionFixture({ presetId: 'standard', answer, tasks: [{ id: 'task-ready', status: 'pending', blockedBy: [] }] })
+  try {
+    const msg = settleMessage(answer)
+    const decision = await runPreStep(f.handlers, f.rootAgent, [msg])
+    assert.equal(decision.messages[0], msg)
+    assert.deepEqual(fs.readdirSync(f.dataDir).filter((n) => n.endsWith('-report.md')), [])
+  } finally {
+    f.host.dispose()
+    fs.rmSync(f.dataDir, { recursive: true, force: true })
   }
 })

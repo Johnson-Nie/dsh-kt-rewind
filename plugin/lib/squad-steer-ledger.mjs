@@ -46,6 +46,7 @@ export function enqueueSteer({ dataDir, rootSessionId, targetAgentId, text, sour
     text: body,
     source: normSource(source),
     queuedAt: now,
+    deliveredAt: null,
     ackedAt: null,
   }
   entries.push(entry)
@@ -54,8 +55,26 @@ export function enqueueSteer({ dataDir, rootSessionId, targetAgentId, text, sour
   return { ok: true, entry }
 }
 
-/** 成员步边界确认投递并落盘。 */
-export function ackSteer({ dataDir, rootSessionId, targetAgentId, ids, now = Date.now() } = {}) {
+/** subagents.prompt 成功返回后标记条目已投递（deliveredAt），原子写盘。 */
+export function markSteerDelivered({ dataDir, rootSessionId, ids, id, targetAgentId, now = Date.now() } = {}) {
+  if (typeof dataDir !== 'string' || !dataDir || !rootSessionId) return { ok: true, delivered: 0 }
+  const idSet = new Set([...(Array.isArray(ids) ? ids : []), ...(typeof id === 'string' && id ? [id] : [])])
+  if (idSet.size === 0 && !targetAgentId) return { ok: true, delivered: 0 }
+  const file = steerLedgerPath(dataDir, rootSessionId)
+  const entries = readLedger(file)
+  let delivered = 0
+  for (const entry of entries) {
+    if (entry.ackedAt || entry.deliveredAt) continue
+    if (idSet.size > 0 ? !idSet.has(entry.id) : entry.targetAgentId !== targetAgentId) continue
+    entry.deliveredAt = now
+    delivered += 1
+  }
+  if (delivered > 0) writeLedger(file, entries)
+  return { ok: true, delivered }
+}
+
+/** 成员步边界确认已投递条目并落盘；未投递（无 deliveredAt）保持 unacked，除非 includeUndelivered 清账（monitor 报告 [not delivered] 后）。 */
+export function ackSteer({ dataDir, rootSessionId, targetAgentId, ids, includeUndelivered = false, now = Date.now() } = {}) {
   if (typeof dataDir !== 'string' || !dataDir || !rootSessionId) return { ok: true, acked: 0 }
   const file = steerLedgerPath(dataDir, rootSessionId)
   const entries = readLedger(file)
@@ -65,6 +84,7 @@ export function ackSteer({ dataDir, rootSessionId, targetAgentId, ids, now = Dat
     if (entry.ackedAt) continue
     if (targetAgentId && entry.targetAgentId !== targetAgentId) continue
     if (idSet && !idSet.has(entry.id)) continue
+    if (!includeUndelivered && !entry.deliveredAt) continue
     entry.ackedAt = now
     acked += 1
   }

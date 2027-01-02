@@ -81,7 +81,7 @@ export function memberContractText(stateDir, cliPath) {
     '- 任务描述的「目标 / 验收标准 / write_scopes / blocked_by」是唯一契约；只在 write_scopes 范围内改动，越界先消息队长。',
     '- 板上其他任务与证据都可读；接口/事实问题可直接 `send_message` 给 `list_agents` 里的同伴。发现拆分遗漏可在板上 `team_task_create` 建跟进任务（带 blocked_by）并消息队长，派单权在队长。',
     '- 共享事实、进度、证据写回任务板（`team_task_update` action="edit" 追加到任务描述），不要只留在最终回报里。',
-    '- 回报格式：结论打头（先给结论与证据位置）；队长只看前 4KiB 内联，长报告写报告文件（超过 4KiB 的回答会由回执落盘为 `<task>-report.md` 并附路径）。',
+    '- 回报格式：结论打头（先给结论与证据位置）；队长只看前 4KiB 内联，长报告写报告文件（超过 4KiB 的回答会由回执落盘为 `<task>-<unique>-report.md` 并附路径）。',
     '- 最终回报首行写状态行：`[done] <reason>` / `[partial] <reason>` / `[blocked] <reason>`；partial/blocked 不会关闭任务（恢复为 pending）。',
     '- 若你的派单 cwd 是独立 worktree：只在当前 worktree 内改动与提交，不要切回主工作区写；台账核对以当前 worktree 目录为 --cwd 运行，记录带 worktree 标记，主工作区不会复用这里的绿记录。若队长明示非 git 降级，则按 write_scopes 软约束在共享工作区互不重叠地写。',
     `- 验证复用：跑验证前先查台账 \`${cliPath} check --cmd "<验证命令>" --cwd <工作区> --scope <范围> --ledger ${ledger}\`；reusable=true 才直接引用绿记录、不重跑。真正跑了就 \`${cliPath} record --task <id> --cmd "<命令>" --exit <退出码> --cwd <工作区> --scope <范围> --ledger ${ledger}\` 记账，check 与 record 的 --scope 用同一范围。覆盖规则（验证覆盖范围不得小于原记录）：记录带 --scope 的，只有当前 check 的 --scope 归一后与记录完全一致才可能复用；当前 check 不带 --scope 或 scope 不同一律不复用、必须真跑（scope 外改动后更不能拿窄记录当全仓绿）。记录不带 --scope（全仓）的可被无 scope 或带 scope 的 check 复用（全仓指纹未变才命中）。指纹变了只重跑与改动文件相交的命令；最终交付前跑一次全量（不带 --scope 记账）。`,
