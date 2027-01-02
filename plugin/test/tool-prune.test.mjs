@@ -360,8 +360,9 @@ describe('pruneOldToolResults（日常旧工具输出预算裁剪）', () => {
       assert.deepEqual(replaceEvent.opts.sourceEventSeqs, [seq])
       const content = replaceEvent.data.message.content
       assert.equal(isClearedToolContent(content), true)
-      assert.match(content[0].text, /^\[tool output cleared to save context: 省略 2000 字节（原文 2000 字符），仅在此摘要请求中省略，原输出完整保存在 〔seq:\d+〕，可用 kt_recall 查看；禁止对被省略内容计数\/汇总\/推断\]$/u)
-      assert.ok(content[0].text.includes(`〔seq:${seq}〕`))
+      assert.match(content[0].text, /^\[tool output cleared to save context: 省略 2000 字节（原文 2000 字符），原输出完整保存在会话日志，可用 kt_recall 按 seq:\d+ 回读；禁止对被省略内容计数\/汇总\/推断\]$/u)
+      assert.equal(content[0].text.includes('仅在此摘要请求中'), false, 'live 会话替换不得声称仅本次摘要')
+      assert.ok(content[0].text.includes(`kt_recall 按 seq:${seq} 回读`))
       assert.ok(content[0].text.includes('kt_recall'))
       const originalContent = events.get(seq).data.message.content
       const originalText = typeof originalContent === 'string' ? originalContent : originalContent[0].text
@@ -439,7 +440,7 @@ describe('pruneOldToolResultsWithDigest（旧工具输出清理时 AI 压成一�
     assert.ok(seen.every(x => x.len >= 2900), '整条原文交给 AI，不先裁切')
     const placeholders = a.appended.map(e => e.data?.message?.content?.[0]?.text ?? e.data?.content?.[0]?.text ?? '').filter(Boolean)
     assert.ok(placeholders.some(t => t.includes('AI 压缩为一句结论：读完文件并得到结论')))
-    assert.ok(placeholders.some(t => t.includes('可用 kt_recall 查看')))
+    assert.ok(placeholders.some(t => /可用 kt_recall 按 seq:\d+ 回读/u.test(t)))
     assert.ok(placeholders.every(t => t.length < 300), '占位里只放一句话结论，不放原文')
     assert.equal(isClearedToolContent(placeholders[0]), true, '仍是已清理占位，不会反复触发 AI 压缩')
 
@@ -482,7 +483,7 @@ describe('pruneOldToolResultsWithDigest 取消与等待期变化', () => {
 })
 
 describe('#41 工具清理占位就地写明范围与取回方式', () => {
-  it('普通占位与一句话结论占位都含省略字节数、仅本次摘要、原输出完整、kt_recall 与禁止推断', async () => {
+  it('普通占位与一句话结论占位（live 会话替换）都含省略字节数、会话日志、kt_recall 按 seq 回读与禁止推断，不写仅本次摘要', async () => {
     const entries = ['user', ...Array.from({ length: 24 }, () => ({ chars: 3000 }))]
     const a = makeFakeSession(entries)
     const res = await pruneOldToolResultsWithDigest({
@@ -494,10 +495,9 @@ describe('#41 工具清理占位就地写明范围与取回方式', () => {
     assert.ok(texts.length > 0)
     for (const t of texts) {
       assert.match(t, /省略 \d+ 字节/u)
-      assert.ok(t.includes('仅在此摘要请求中'))
-      assert.ok(t.includes('原输出完整'))
-      assert.ok(t.includes('kt_recall'))
-      assert.match(t, /〔seq:\d+〕/u)
+      assert.equal(t.includes('仅在此摘要请求中'), false, 'live 占位不得声称仅本次摘要')
+      assert.match(t, /原输出完整保存在会话日志/u)
+      assert.match(t, /kt_recall 按 seq:\d+ 回读/u)
       assert.ok(t.includes('禁止对被省略内容计数/汇总/推断'))
     }
     const b = makeFakeSession(entries)
@@ -506,9 +506,9 @@ describe('#41 工具清理占位就地写明范围与取回方式', () => {
     assert.ok(plain.length > 0)
     for (const t of plain) {
       assert.match(t, /省略 \d+ 字节/u)
-      assert.ok(t.includes('仅在此摘要请求中'))
-      assert.ok(t.includes('原输出完整'))
-      assert.ok(t.includes('kt_recall'))
+      assert.equal(t.includes('仅在此摘要请求中'), false, 'live 占位不得声称仅本次摘要')
+      assert.match(t, /原输出完整保存在会话日志/u)
+      assert.match(t, /kt_recall 按 seq:\d+ 回读/u)
       assert.ok(t.includes('禁止对被省略内容计数/汇总/推断'))
     }
   })

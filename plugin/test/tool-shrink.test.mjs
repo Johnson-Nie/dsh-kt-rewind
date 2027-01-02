@@ -137,3 +137,50 @@ describe('#44 旧工具结果优先收缩（统一瘦身函数）', () => {
     assert.equal(contentText(bySeq.get(3)), original, '原事件不被就地修改')
   })
 })
+
+describe('#41 live 会话替换文案与摘要视图分离', () => {
+  function makeLiveSession(events) {
+    const appended = []
+    const bySeq = new Map(events.map(e => [e.seq, e]))
+    return {
+      appended,
+      session: {
+        id: 's-live',
+        surface: { nodes: events.map(e => e.seq) },
+        eventAt: seq => bySeq.get(seq),
+        snapshotEvents: () => [...events],
+        append(type, data, opts) { appended.push({ type, data, opts }) },
+      },
+    }
+  }
+  it('live shrink 两遍（截短与占位）均不写“仅在此摘要请求中”，如实说明会话日志与 kt_recall 按 seq 回读', () => {
+    const events1 = makeEvents()
+    const live1 = makeLiveSession(events1)
+    const truncated = shrinkOldToolResults({ session: live1.session, requiredSavings: 50, keepRecent: 1, keepTokens: 0 })
+    assert.ok(truncated.shrunk >= 1)
+    assert.equal(truncated.cleared, 0)
+    const truncatedText = live1.appended.filter(a => a.type === 'tool/result').map(a => a.data.message.content.filter(b => b?.type === 'text').map(b => b.text).join('')).join('\n')
+    assert.match(truncatedText, /旧工具结果已截短/u)
+    assert.equal(truncatedText.includes('仅在此摘要请求中'), false, 'live 截短文案不得声称仅本次摘要')
+    assert.match(truncatedText, /原输出完整保存在会话日志/u)
+    assert.match(truncatedText, /kt_recall 按 seq/u)
+    assert.match(truncatedText, /禁止对被省略内容计数\/汇总\/推断/u)
+
+    const events2 = makeEvents()
+    const live2 = makeLiveSession(events2)
+    const before = shrinkOldToolResults({ events: events2, keepRecent: 1, keepTokens: 0, planOnly: true }).tokensBefore
+    const cleared = shrinkOldToolResults({ session: live2.session, requiredSavings: before, keepRecent: 1, keepTokens: 0 })
+    assert.ok(cleared.cleared >= 1)
+    const clearedText = live2.appended.filter(a => a.type === 'tool/result').map(a => a.data.message.content.filter(b => b?.type === 'text').map(b => b.text).join('')).join('\n')
+    assert.ok(clearedText.startsWith(CLEARED_PLACEHOLDER_PREFIX))
+    assert.equal(clearedText.includes('仅在此摘要请求中'), false, 'live 占位文案不得声称仅本次摘要')
+    assert.match(clearedText, /原输出完整保存在会话日志/u)
+    assert.match(clearedText, /kt_recall 按 seq/u)
+    assert.match(clearedText, /禁止对被省略内容计数\/汇总\/推断/u)
+
+    // 摘要视图（planOnly 副本）仍保留“仅在此摘要请求中”
+    const view = shrinkOldToolResults({ events: events1, requiredSavings: before, keepRecent: 1, keepTokens: 0, planOnly: true })
+    const viewText = contentText(view.events.find(e => e.seq === 3))
+    assert.ok(viewText.includes('仅在此摘要请求中'))
+  })
+})
