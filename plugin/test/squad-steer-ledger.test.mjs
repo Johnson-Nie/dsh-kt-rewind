@@ -175,6 +175,7 @@ test('prompt 抛错时取消刚入队的 steer：账本无残留，连续 16 次
 
 function makeRunEndFixture(dir, text = '[done] 完成了') {
   const nudges = []
+  const nudgeMessages = []
   const listeners = new Map()
   const root = {
     id: 'root',
@@ -182,7 +183,7 @@ function makeRunEndFixture(dir, text = '[done] 完成了') {
     ctx: { tag: 'root' },
     options: { subagentDepth: 0 },
     session: { header: { id: 'root', agentPreset: 'squad', delegationDepth: 0 } },
-    followup: async (message) => { nudges.push(message.content[0].text) },
+    followup: async (message) => { nudgeMessages.push(message); nudges.push(message.content[0].text) },
   }
   const member = {
     id: 'm1',
@@ -209,19 +210,21 @@ function makeRunEndFixture(dir, text = '[done] 完成了') {
     logger: { warn() {} },
   }
   const monitor = createSquadMonitor({ ctx, getLive: () => ({ squadModeEnabled: true, squadMonitorEnabled: true }), dataDirOf: () => dir })
-  return { nudges, member, monitor }
+  return { nudges, nudgeMessages, member, monitor }
 }
 
 test('run 结束仍未 ack：monitor 把未投递清单附回执尾部 [not delivered ...] 并自动 ack 清出队列，后续 run 不再附', async () => {
   const dir = tempDir()
   try {
-    const { nudges, member, monitor } = makeRunEndFixture(dir)
+    const { nudges, nudgeMessages, member, monitor } = makeRunEndFixture(dir)
     try {
       enqueueSteer({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1', text: '这条还没投递', source: 'user', now: 6000 })
       const summary = await monitor.handleMemberRunEnd(member)
       assert.equal(summary.notDelivered, 1)
       assert.ok(nudges.some((text) => text.includes('[not delivered 1')))
       assert.ok(nudges.some((text) => text.includes('这条还没投递')))
+      assert.notEqual(nudgeMessages[0].source?.kind, 'user', '未投递回执通知不能被当成真实用户消息')
+      assert.equal(nudgeMessages[0].source?.kind, 'plugin:kt-rewind-notice')
       assert.ok(formatNotDelivered([{ targetAgentId: 'm1', text: 'x', source: 'agent' }]).includes('[not delivered 1'))
 
       // 报告一次后自动 ack：账本清空，第二次 run 结束不再出现未投递清单

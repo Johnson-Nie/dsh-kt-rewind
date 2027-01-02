@@ -9,6 +9,7 @@ const BASE = Date.UTC(2027, 0, 1, 0, 0, 0)
 function makeMonitorFixture({ tasks = [], config = {}, presetOf, now } = {}) {
   const listeners = new Map()
   const nudges = []
+  const nudgeMessages = []
   const rootCtx = { tag: 'root' }
   const root = {
     id: 'root',
@@ -16,7 +17,7 @@ function makeMonitorFixture({ tasks = [], config = {}, presetOf, now } = {}) {
     ctx: rootCtx,
     options: { subagentDepth: 0 },
     session: { header: { id: 'root', agentPreset: 'squad', delegationDepth: 0 } },
-    followup: async (message) => { nudges.push(message.content[0].text) },
+    followup: async (message) => { nudgeMessages.push(message); nudges.push(message.content[0].text) },
   }
   const members = []
   const makeMember = (id, name, parent = 'root') => {
@@ -77,7 +78,7 @@ function makeMonitorFixture({ tasks = [], config = {}, presetOf, now } = {}) {
   }
   const monitor = createSquadMonitor({ ctx, getLive: () => fullConfig, ...(typeof now === 'function' ? { now } : {}) })
   const emit = (event, ...args) => { for (const fn of (listeners.get(event) || []).slice()) fn(...args) }
-  return { ctx, root, teams, tasks, nudges, members, makeMember, monitor, emit, fullConfig }
+  return { ctx, root, teams, tasks, nudges, nudgeMessages, members, makeMember, monitor, emit, fullConfig }
 }
 
 describe('配额错误识别', () => {
@@ -116,6 +117,8 @@ describe('Monitor：卡死阈值报警', () => {
     assert.ok(f.nudges[0].includes('worker-1'))
     assert.ok(f.nudges[0].includes('t1'))
     assert.ok(f.nudges[0].includes('stalled'))
+    assert.notEqual(f.nudgeMessages[0].source?.kind, 'user', 'Monitor 通知不能被当成真实用户消息')
+    assert.equal(f.nudgeMessages[0].source?.kind, 'plugin:kt-rewind-notice')
     assert.equal(f.monitor.getMemberState('m1').status, 'stalled')
 
     // 同一停滞期再次扫描：不重复留痕、不重复通知
@@ -183,6 +186,8 @@ describe('Monitor：provider 配额暂停', () => {
     assert.equal(f.nudges.length, 1)
     assert.ok(f.nudges[0].includes('paused'))
     assert.ok(f.nudges[0].includes('换模型重派'))
+    assert.notEqual(f.nudgeMessages[0].source?.kind, 'user', 'Monitor 通知不能被当成真实用户消息')
+    assert.equal(f.nudgeMessages[0].source?.kind, 'plugin:kt-rewind-notice')
     assert.equal(f.monitor.getMemberState('m1').status, 'paused')
 
     // 同一错误重复上报不重复通知

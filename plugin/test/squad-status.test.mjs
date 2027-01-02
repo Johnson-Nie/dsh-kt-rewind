@@ -126,6 +126,7 @@ test('hook 成员分支：partial/blocked 不关闭任务，经 updateTask/revis
 function makeSupervisorFixture({ tasks = [], text = '[partial] 还差回归', warn } = {}) {
   const listeners = new Map()
   const nudges = []
+  const nudgeMessages = []
   const updates = []
   const root = {
     id: 'root',
@@ -133,7 +134,7 @@ function makeSupervisorFixture({ tasks = [], text = '[partial] 还差回归', wa
     ctx: { tag: 'root' },
     options: { subagentDepth: 0 },
     session: { header: { id: 'root', agentPreset: 'squad', delegationDepth: 0 } },
-    followup: async (message) => { nudges.push(message.content[0].text) },
+    followup: async (message) => { nudgeMessages.push(message); nudges.push(message.content[0].text) },
   }
   const member = {
     id: 'member-2',
@@ -179,7 +180,7 @@ function makeSupervisorFixture({ tasks = [], text = '[partial] 还差回归', wa
     assert.ok(statusHandlers.length >= 1, 'monitor must listen agent/status')
     for (const fn of statusHandlers) fn({ agent: member, status })
   }
-  return { root, member, tasks, nudges, updates, monitor, emitStatus, setMemberText, warnings }
+  return { root, member, tasks, nudges, nudgeMessages, updates, monitor, emitStatus, setMemberText, warnings }
 }
 
 test('supervisor 复查：成员 run 结束状态行 partial/blocked 时重开本次 run 新完成的任务并通知队长', async () => {
@@ -200,6 +201,9 @@ test('supervisor 复查：成员 run 结束状态行 partial/blocked 时重开�
     assert.equal(f.updates[0].req.expectedRevision, 3)
     assert.equal(f.updates[0].req.id ?? f.updates[0].req.taskId, 'task-5')
     assert.ok(f.nudges.some((text) => text.includes('partial') && text.includes('task-5')))
+    assert.ok(f.nudgeMessages.length >= 1)
+    assert.notEqual(f.nudgeMessages[0].source?.kind, 'user', 'supervisor 通知不能被当成真实用户消息')
+    assert.equal(f.nudgeMessages[0].source?.kind, 'plugin:kt-rewind-notice')
 
     // 直接调用复查函数：done 不回退
     f.setMemberText('[done] 完成')

@@ -151,7 +151,8 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
       return false
     }
     try {
-      const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+      // 插件通知来源：latestUserTextOf/isRealUserEvent 只认 kind==='user'，不污染语言锚点与 turn 状态。
+      const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'plugin:kt-rewind-notice' } })
       await rootAgent.followup(message)
       return true
     } catch (error) {
