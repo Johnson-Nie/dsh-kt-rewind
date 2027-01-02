@@ -144,7 +144,8 @@ describe('installCompactionOverride（替代原生压缩的摘要提示词）', 
       return { ok: true, markdown: '## Goal\n共享内核进度摘要', provider: 'k-p', model: 'k-m', maxTokens: 8192 }
     }
     let buildCalls = 0
-    const buildDocument = async ({ progressMarkdown }) => { buildCalls += 1; return `${progressMarkdown}\n\n<HARD_RULES>硬规则</HARD_RULES>` }
+    const buildArgs = []
+    const buildDocument = async (args) => { buildCalls += 1; buildArgs.push(args); return `${args.progressMarkdown}\n\n<HARD_RULES>硬规则</HARD_RULES>` }
     const handle = installCompactionOverride({ ctx: env.ctx, getLive: () => live, dataDirOf: () => dataDir, warn: m => env.warnings.push(m), runProgressSummaryImpl, buildDocument })
     assert.equal(handle.count(), 1)
     assert.notEqual(env.engine.summarize, original)
@@ -163,6 +164,7 @@ describe('installCompactionOverride（替代原生压缩的摘要提示词）', 
     assert.equal(result.summary[0].text.includes('共享内核进度摘要'), true)
     assert.equal(result.summary[0].text.includes('<HARD_RULES>硬规则</HARD_RULES>'), true)
     assert.equal(result.summary[0].text.includes('<compacted-summary>'), false, '不重复套宿主会自行包裹的 <compacted-summary> 标签')
+    assert.equal(buildArgs[0].manual, false, '#38：自动压缩 buildDocument 收到 manual=false')
     assert.equal(result.provider, 'k-p')
     assert.equal(result.model, 'k-m')
     assert.equal(env.native.calls, 1)
@@ -1018,6 +1020,7 @@ describe('#42 compaction-engine 熔断挂起跳过自动接管、手动不受影
     let manualResets = 0
     const kernelArgs = []
     const summaryInfos = []
+    const buildArgs = []
     const runProgressSummaryImpl = async (args) => {
       kernelArgs.push(args)
       return { ok: true, markdown: '## Goal\n摘要', provider: 'k-p', model: 'k-m', maxTokens: 8192 }
@@ -1025,7 +1028,7 @@ describe('#42 compaction-engine 熔断挂起跳过自动接管、手动不受影
     const handle = installCompactionOverride({
       ctx: env.ctx, getLive: () => ({ compactReplaceNative: true, compactSummaryBatchTokens: 80000, precompactBackground: false }),
       dataDirOf: () => dataDir, warn: m => env.warnings.push(m),
-      runProgressSummaryImpl, buildDocument: async ({ progressMarkdown }) => progressMarkdown,
+      runProgressSummaryImpl, buildDocument: async (args) => { buildArgs.push(args); return args.progressMarkdown },
       isAutoCompactionSuspended: () => suspended,
       onManualCompaction: () => { manualResets += 1; suspended = false },
       onAutoCompactionSummary: info => summaryInfos.push(info),
@@ -1041,6 +1044,7 @@ describe('#42 compaction-engine 熔断挂起跳过自动接管、手动不受影
     const manualResult = await env.engine.compactNow(env.agent.session)
     assert.equal(kernelArgs.length, 1, '手动压缩不受挂起影响，仍走接管')
     assert.equal(manualResult.summary[0].text.includes('摘要'), true)
+    assert.equal(buildArgs[0].manual, true, '#38：手动 compactNow 的 buildDocument 收到 manual=true')
     assert.equal(manualResets, 1)
     assert.equal(summaryInfos.length, 1)
     assert.equal(summaryInfos[0].manual, true, '手动压缩标记传给宿主复位熔断')

@@ -322,7 +322,7 @@ export function createHostCommands(deps) {
     if (busy !== null) return { kind: 'error', text: `kt-rewind compact: 会话正忙（${busy}），无法压缩；请等待当前生成/工具调用结束后再试` }
     const events = sessionEvents(session)
     const surface = surfaceNodesOf(session)
-    const plan = planCompact(events, surface, { keepTokens: getLive().compactKeepTokens })
+    const plan = planCompact(events, surface, { keepTokens: getLive().compactKeepTokens, manual: true })
     if (!plan.ok) return { kind: 'error', text: `kt-rewind compact: ${plan.error.message}（${plan.error.code}）` }
     if (plan.warning) warn(`kt-rewind: ${plan.warning}`)
     const record = manualCompactions.begin(sessionId)
@@ -341,15 +341,15 @@ export function createHostCommands(deps) {
         return { kind: 'error', text: `kt-rewind compact: ${summary.error}（未修改会话）` }
       }
       if (signal.aborted) return cancelled()
-      const docBody = await buildCompactDocument({ session, progressMarkdown: summary.markdown, focus, agent })
+      const docBody = await buildCompactDocument({ session, progressMarkdown: summary.markdown, focus, agent, manual: true, turnState: plan.turnState })
       if (signal.aborted) return cancelled()
-      const replacementText = composeCompactReplacement(docBody)
+      const replacementText = composeCompactReplacement(docBody, { state: plan.turnState })
       const commitWork = async () => {
         const busyAgain = busyReason(sessionEvents(session))
         if (busyAgain !== null) return { kind: 'error', text: `kt-rewind compact: 会话正忙（${busyAgain}），未执行压缩` }
-        const fresh = planCompact(sessionEvents(session), surfaceNodesOf(session), { keepTokens: getLive().compactKeepTokens })
+        const fresh = planCompact(sessionEvents(session), surfaceNodesOf(session), { keepTokens: getLive().compactKeepTokens, manual: true })
         if (!fresh.ok) return { kind: 'error', text: `kt-rewind compact: ${fresh.error.message}（${fresh.error.code}）` }
-        if (fresh.startSeq !== plan.startSeq || fresh.endSeq !== plan.endSeq || !sameSeqList(fresh.shadowedSeqs, plan.shadowedSeqs)) {
+        if (fresh.startSeq !== plan.startSeq || fresh.endSeq !== plan.endSeq || !sameSeqList(fresh.shadowedSeqs, plan.shadowedSeqs) || fresh.turnState !== plan.turnState) {
           return { kind: 'error', text: 'kt-rewind compact: 生成交接文档期间会话可见区间有变化，未修改会话；请重新执行 /kt-rewind compact' }
         }
         if (signal.aborted) return cancelled()
@@ -374,7 +374,7 @@ export function createHostCommands(deps) {
           warn(`kt-rewind: manual compact tool prune failed: ${messageOf(error)}`)
         }
         const docLength = Array.from(replacementText).length
-        const keptNote = `含最近 ${fresh.keptTurns} 轮用户对话`
+        const keptNote = fresh.keptTurns === 0 ? '未保留尾部原文' : `含最近 ${fresh.keptTurns} 轮用户对话`
         return {
           kind: 'success',
           text: `kt-rewind compact: 已压缩 ${replaced.affected} 个节点（seq ${replaced.startSeq}..${replaced.endSeq}），保留尾部约 ${fresh.keptTokens ?? getLive().compactKeepTokens} token 原文（${keptNote}）；交接文档 ${docLength} 字已写入上下文。可用 /kt-rewind undo 撤销；文档中的〔seq:N〕可用 kt_recall 或 /kt-rewind recall <seq|关键词> 取回原始证据。${fresh.warning ? `${fresh.warning}。` : ''}${replaced.warning}`,

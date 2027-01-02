@@ -607,7 +607,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
                 meta = summaryRes
               }
               const finalText = typeof buildDocument === 'function'
-                ? await buildDocument({ session, progressMarkdown, focus: '', enginePath: true, agent })
+                ? await buildDocument({ session, progressMarkdown, focus: '', enginePath: true, agent, manual: isManual })
                 : progressMarkdown
               try {
                 if (typeof onAutoCompactionSummary === 'function') {
