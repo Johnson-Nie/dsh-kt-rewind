@@ -129,7 +129,7 @@ describe('planCompact token 预算切点（新内核）', () => {
     assert.deepEqual(plan.shadowedSeqs, [10, 11, 12])
   })
 
-  it('存在更早可压缩轮次时强制保住最近一次真实用户消息整轮（不切进本轮中间）', () => {
+  it('最终回复单独超过保留预算时整段不保留（#38：不截断半个，整段纳入摘要并告警）', () => {
     const big = '长'.repeat(3000)
     const events = [
       system(0),
@@ -138,17 +138,19 @@ describe('planCompact token 预算切点（新内核）', () => {
       user(30, '第三轮超长问题' + big), assistant(31, '第三轮回答' + big, [{ id: 'c9', name: 'bash', arguments: '{"cmd":"ls"}' }]), toolResult(32, '结果' + big, 'c9'), assistant(33, '收尾' + big),
     ]
     const surface = [0, 10, 11, 20, 21, 30, 31, 32, 33]
-    const lastUserIdx = surface.indexOf(30)
-    const plan = planCompact(events, surface, { keepTokens: 500 }) // 默认估算：尾部远超 500 token，若自然切会落进 seq30 之后
+    const plan = planCompact(events, surface, { keepTokens: 500 }) // 默认估算：最终回复 seq33 单独约 1001 token > 500
     assert.equal(plan.ok, true)
     assert.deepEqual(Object.keys(plan).filter(k => /[Ss]plit/u.test(k)), [])
-    assert.equal(surface.indexOf(plan.endSeq) + 1, lastUserIdx, '保留区起点必须恰好是最近真实用户消息')
-    assert.deepEqual(plan.shadowedSeqs, surface.slice(surface.indexOf(plan.startSeq), lastUserIdx))
-    assert.ok(!plan.shadowedSeqs.includes(30) && plan.shadowedSeqs.includes(10) && plan.shadowedSeqs.includes(20))
+    assert.equal(plan.endSeq, 33, '最终回复整段进入摘要范围（不保留半截）')
+    assert.equal(plan.endIndex, surface.length - 1)
+    assert.deepEqual(plan.shadowedSeqs, surface.slice(surface.indexOf(plan.startSeq)))
+    assert.ok(plan.shadowedSeqs.includes(10) && plan.shadowedSeqs.includes(20) && plan.shadowedSeqs.includes(30) && plan.shadowedSeqs.includes(33))
     const retained = retainedSurfaceEvents(events, surface, plan)
-    assert.equal(retained[0].seq, 30)
+    assert.deepEqual(retained, [])
     assert.equal(toolPairsIntact(retained), true)
-    assert.equal(plan.keptTurns, 1)
+    assert.equal(plan.keptTurns, 0)
+    assert.equal(plan.keptTokens, 0)
+    assert.ok(plan.warning.includes('最终回复') && plan.warning.includes('/kt-rewind recall'))
   })
 
   it('唯一用户轮超出保留预算时走同一尾部预算 + 7 段摘要路径，并在用户请求被纳入摘要时给出告警', () => {

@@ -6,7 +6,8 @@ import { buildCompactionStats, countSummarizedSteps, measureSummaryTokens, pickT
 import { createPrecompactManager, measureContextTokens, measurePressureSignals, prewriteStartTokens } from './precompact.mjs'
 import { installCompactionOverride, resolveCompactionPolicy, resolveRetainBudgetTokens } from './compaction-engine.mjs'
 import { messageOf } from './errors.mjs'
-import { COMPACT_FRAMING_LINE, planCompact } from './compaction.mjs'
+import { COMPACT_FRAMING_LINE, detectTurnState, planCompact, stripTurnFramingLines, turnFraming } from './compaction.mjs'
+import { stripTeamHint } from './squad-team-hint.mjs'
 import { buildContextPanel } from './context-panel.mjs'
 import { estimateSessionTokens, shrinkOldToolResults } from './tool-prune.mjs'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -114,10 +115,11 @@ export function createHostPrecompact(deps) {
    * 统一拼接最终进度摘要正文 + 用户硬规则原话区 + 机械实时清单 + 元数据注释（不含外层 <compacted-summary> 包装）。
    * 手动压缩再用 composeCompactReplacement 包装；引擎接管直接把返回值交给宿主 frameSummary。
    */
-  async function buildCompactDocument({ session, progressMarkdown, focus = '', agent }) {
+  async function buildCompactDocument({ session, progressMarkdown, focus = '', agent, manual = false, turnState }) {
     const { collectHardRulesBlock, collectMechanicalBlocks, renderMetaComment, parseMetaFromText } = await import('./preserve-blocks.mjs')
     // #44：文档拼装前先按统一瘦身函数在副本上收缩旧工具结果（两遍扫描，只动旧工具结果，不污染原事件）。
-    const allEvents = shrinkOldToolResults({ events: sessionEvents(session), planOnly: true }).events
+    const rawEvents = sessionEvents(session)
+    const allEvents = shrinkOldToolResults({ events: rawEvents, planOnly: true }).events
     const bySeq = new Map(allEvents.map(e => [e.seq, e]))
     const surfaceEvents = (session.surface?.nodes || []).map(seq => bySeq.get(seq)).filter(Boolean)
     const hardRules = collectHardRulesBlock({ allEvents, surfaceEvents, focus })
@@ -145,18 +147,22 @@ export function createHostPrecompact(deps) {
     } catch (error) {
       warn(`kt-rewind: live-state 快照采集降级（已跳过）: ${messageOf(error)}`)
     }
-    // 旧 <live-state> 一律剥除，只保留本次最新采集（覆盖不累积、不残留已结束成员）。
-    const progressClean = stripLiveStateBlocks(String(progressMarkdown || '').trim())
-    const carriedClean = stripLiveStateBlocks(carried)
-    const parts = [progressClean, carriedClean, hardRules.text, liveStateBlock, mech.text].filter(s => typeof s === 'string' && s.trim() !== '')
+    // 旧 <live-state> 一律剥除，只保留本次最新采集（覆盖不累积、不残留已结束成员）；#47 旧 team_hint 不进入摘要素材。
+    const progressClean = stripTeamHint(stripLiveStateBlocks(String(progressMarkdown || '').trim()))
+    const carriedClean = stripTeamHint(stripLiveStateBlocks(carried))
+    const parts = [progressClean, carriedClean, stripTeamHint(hardRules.text), stripTeamHint(liveStateBlock), stripTeamHint(mech.text)]
+      .filter(s => typeof s === 'string' && s.trim() !== '')
     const metaText = renderMetaComment({
       ruleSeqs: Array.isArray(hardRules.ruleSeqs) ? hardRules.ruleSeqs : [],
       readFiles: mech.readFiles || [],
       modifiedFiles: mech.modifiedFiles || [],
     })
     const body = parts.join('\n\n') + metaText
-    // issue #36：自动路径正文同样带记录框定句；已带则不重复叠加。
-    return body.includes(COMPACT_FRAMING_LINE) ? body : `${COMPACT_FRAMING_LINE}\n\n${body}`
+    // issue #36：自动路径正文同样带记录框定句；#38：自动/手动路径都按 turn 三态写入开场白与正文尾巴，旧框定行先剥除避免重复。
+    const state = turnState ?? detectTurnState(rawEvents, { manual: manual === true })
+    const framing = turnFraming(state)
+    const cleanBody = stripTurnFramingLines(body)
+    return `${COMPACT_FRAMING_LINE}\n\n${framing.opening}\n\n${cleanBody}\n\n${framing.tail}`
   }
 
   // 自动压缩后台预写：只在接近自动压缩触发线（阈值 - 60,000 token）时尝试启动，内部再做开关与冷静期判定。
