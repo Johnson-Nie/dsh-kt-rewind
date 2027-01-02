@@ -13,7 +13,7 @@ import {
 
 describe('lib/compat.mjs', () => {
   it('按 semver 区间判断支持版本，覆盖已验证基线与明显越界的远期版本', () => {
-    assert.deepEqual([...SUPPORTED_DSH_VERSIONS], ['0.3.0-rc.4', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.1-alpha.1'])
+    assert.deepEqual([...SUPPORTED_DSH_VERSIONS], ['0.3.0-rc.4', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.1-alpha.1', '0.4.1-alpha.2'])
     assert.equal(HOST_VERSION_PACKAGE, '@deepseek-ai/dsh-session')
     assert.equal(isSupportedDshVersion('0.3.0-rc.4'), true)
     assert.equal(isSupportedDshVersion('0.3.0-rc.1'), true)
@@ -56,7 +56,7 @@ describe('lib/compat.mjs', () => {
     const version = readHostDshVersion()
     assert.equal(typeof version, 'string')
     assert.match(version, /^\d+\.\d+\.\d+/u)
-    assert.equal(version, '0.4.1-alpha.1')
+    assert.equal(version, '0.4.1-alpha.2')
     assert.equal(checkHostCompatibility(version).ok, true)
     assert.equal(readHostDshVersion('data:text/javascript,export const x = 1'), undefined)
   })

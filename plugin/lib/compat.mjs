@@ -9,7 +9,7 @@
 import { createRequire } from 'node:module'
 
 /** 已验证的宿主版本基线（@deepseek-ai/dsh-session 的版本口径）。 */
-export const SUPPORTED_DSH_VERSIONS = Object.freeze(['0.3.0-rc.4', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.1-alpha.1'])
+export const SUPPORTED_DSH_VERSIONS = Object.freeze(['0.3.0-rc.4', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.1-alpha.1', '0.4.1-alpha.2'])
 /** 支持的宿主版本区间（与 package.json engines.dsh 同源；peerDependencies 使用同一大版本段）。 */
 export const SUPPORTED_DSH_RANGE = '>=0.3.0-0 <0.5.0-0'
 /** 用于读取宿主版本的口径包。 */

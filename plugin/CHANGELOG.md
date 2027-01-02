@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2 — 2027-01-02
+
+- **自动适配 DSH 0.4.1-alpha.2**：在隔离 worktree 内升级宿主 devDependencies 并跑通 `npm run verify` 与旧宿主回归（基线 0.4.1-alpha.1）；已验证宿主清单追加 `0.4.1-alpha.2`。无需改源码，只登记新宿主。
+
 ## 0.5.1 — 2027-01-02
 
 - **交接超时降级修复（#28）**：`HANDOFF_SUMMARY_MAX_WAIT_MS` 与 handoff-draft `ensureAndWait` 等待上限 55s → 120s；新增 `lib/conversation-model.mjs` 解析被压缩/被交接对话当前（或最近一次）使用的模型，压缩与交接摘要跟随对话模型；摘要输入瘦身（trajectory 去掉工具输出原文）；降级节选只留用户/助手正文与工具一句话结论、优先完整保留助手结论段，降级首条文档写明失败原因（超时/max_tokens 可区分）；`kt_recall` 新增可选 `session_id` 跨会话检索交接来源会话。回归测试覆盖慢模型等待、输入瘦身与降级原因可见。
