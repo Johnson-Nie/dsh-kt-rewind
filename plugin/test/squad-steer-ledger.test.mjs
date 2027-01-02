@@ -135,7 +135,7 @@ test('run 结束仍未 ack：monitor 把未投递清单附回执尾部 [not deli
       options: { subagentDepth: 1 },
       session: {
         header: { id: 'm1', parentSession: 'root', agentPreset: 'engineer', delegationDepth: 1 },
-        snapshotEvents: () => [{ type: 'assistant/message', data: { content: [{ type: 'text', text: '[done] 完成了' }] } }],
+        snapshotEvents: () => [{ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '[done] 完成了' }] } } }],
       },
     }
     const ctx = {

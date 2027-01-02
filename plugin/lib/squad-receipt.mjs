@@ -70,7 +70,9 @@ export function lastAssistantText(agent) {
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const event = events[i]
     if (event?.type === 'assistant/message') {
-      const text = textOfContent(event?.data?.content)
+      // 真实会话事件文本在 data.message.content；保留旧 data.content 夹具兼容。
+      const data = event?.data
+      const text = textOfContent(data?.message?.content ?? data?.content)
       if (text.trim()) return text
     }
   }

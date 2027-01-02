@@ -9,6 +9,7 @@ import {
   RECEIPT_REPORT_MAX_BYTES,
   buildMemberReceipt,
   extractMemberAnswer,
+  lastAssistantText,
   sanitizeReceiptTaskId,
 } from '../lib/squad-receipt.mjs'
 import { memberContractText } from '../lib/squad-mode.mjs'
@@ -106,8 +107,8 @@ test('成员答案提取：派单结果文本或 activation 后读成员会话�
     name: 'worker-1',
     session: {
       snapshotEvents: () => [
-        { type: 'assistant/message', data: { content: [{ type: 'text', text: '较早' }] } },
-        { type: 'assistant/message', data: { content: [{ type: 'text', text: '[done] 最新结论' }] } },
+        { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '较早' }] } } },
+        { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '[done] 最新结论' }] } } },
       ],
     },
   }
@@ -115,6 +116,30 @@ test('成员答案提取：派单结果文本或 activation 后读成员会话�
   const activation = { isError: false, value: { kind: 'activation', name: 'worker-1' }, content: [{ type: 'text', text: '{"kind":"activation"}' }] }
   assert.equal(extractMemberAnswer(activation, { ctx }), '[done] 最新结论')
   assert.equal(extractMemberAnswer({ isError: true, content: [{ type: 'text', text: '失败' }] }), '')
+})
+
+test('回归 #45/#46：真实 assistant/message 形状（data.message.content）可读，旧 data.content 夹具仍兼容', () => {
+  const real = {
+    session: {
+      snapshotEvents: () => [
+        { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '[partial] 真实形状差回归' }] } } },
+      ],
+    },
+  }
+  assert.equal(lastAssistantText(real), '[partial] 真实形状差回归')
+  const legacy = {
+    session: { snapshotEvents: () => [{ type: 'assistant/message', data: { content: [{ type: 'text', text: '[done] 旧夹具' }] } }] },
+  }
+  assert.equal(lastAssistantText(legacy), '[done] 旧夹具')
+  const mixed = {
+    session: {
+      snapshotEvents: () => [
+        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '前一条' }] } } },
+        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '[blocked] 真实形状被阻塞' }] } } },
+      ],
+    },
+  }
+  assert.equal(lastAssistantText(mixed), '[blocked] 真实形状被阻塞')
 })
 
 test('hook：队长收到成员长回答时改写派单结果并落盘报告', async () => {

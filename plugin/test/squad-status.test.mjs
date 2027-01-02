@@ -7,7 +7,7 @@ import { createSquadMonitor } from '../lib/squad-monitor.mjs'
 import { memberContractText } from '../lib/squad-mode.mjs'
 
 function memberEvents(text) {
-  return { snapshotEvents: () => [{ type: 'assistant/message', data: { content: [{ type: 'text', text }] } }] }
+  return { snapshotEvents: () => [{ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } }] }
 }
 
 test('三态解析：done / partial / blocked 及 reason；无状态行返回 null', () => {
