@@ -11,6 +11,7 @@ import {
   renderParentView,
   sanitizeUntrustedText,
   redactSecrets,
+  truncateSingleToolOutput,
 } from '../lib/trajectory.mjs'
 import { serializeEventsForSummary, transcriptForCompaction } from '../lib/compaction.mjs'
 
@@ -345,5 +346,78 @@ describe('#28：摘要输入瘦身与降级节选过滤', () => {
     assert.match(excerpt, /〔seq:2〕 助手：审查结论/u, '结论带原会话 seq 指针')
     assert.equal(excerpt.includes('RAW_JSON_SECRET_MARKER'), false, '不得出现工具结果原文')
     assert.equal(excerpt.includes('j'.repeat(200)), false, '不得出现大 JSON 正文')
+  })
+})
+
+describe('#41 省略标记就地写明范围与取回方式', () => {
+  it('truncateSingleToolOutput：无 digest 与有 digest 两种标记都含字节数、仅本次摘要、原文完整、禁止推断、kt_recall', () => {
+    const big = '数'.repeat(300)
+    const noDigest = truncateSingleToolOutput(big, 100, 42)
+    assert.ok(noDigest.includes('工具输出未纳入本批摘要素材'))
+    assert.match(noDigest, /省略 900 字节/u)
+    assert.ok(noDigest.includes('仅在此摘要请求中'))
+    assert.ok(noDigest.includes('原输出完整'))
+    assert.ok(noDigest.includes('kt_recall'))
+    assert.ok(noDigest.includes('seq=42'))
+    assert.ok(noDigest.includes('禁止对被省略内容计数/汇总/推断'))
+    const withDigest = truncateSingleToolOutput(big, 100, 42, '一句结论')
+    assert.ok(withDigest.includes('已由 AI 压缩为一句结论：一句结论'))
+    assert.match(withDigest, /省略 900 字节/u)
+    assert.ok(withDigest.includes('仅在此摘要请求中'))
+    assert.ok(withDigest.includes('原输出完整'))
+    assert.ok(withDigest.includes('seq=42') && withDigest.includes('kt_recall'))
+    assert.ok(withDigest.includes('禁止对被省略内容计数/汇总/推断'))
+  })
+
+  it('renderEvidenceView 超限工具结果：标记位于省略位置（untrusted_tool_result 内）且声明只看到一部分', () => {
+    const big = '内容'.repeat(400)
+    const events = [user(1, '问题'), assistant(2, '', [{ id: 'c1', name: 'bash', arguments: '{}' }]), toolResult(3, big, 'c1'), assistant(4, '答')]
+    const out = renderEvidenceView(projectTrajectory(events, { surfaceSeqs: [1, 2, 3, 4] }), { singleToolMaxChars: 50 })
+    const block = out.split('〔seq:3〕 [Tool result]\n<untrusted_tool_result>\n')[1].split('\n</untrusted_tool_result>')[0]
+    assert.ok(block.includes('仅在此摘要请求中'))
+    assert.ok(block.includes('原输出完整'))
+    assert.ok(block.includes('kt_recall') && block.includes('seq=3'))
+    assert.ok(block.includes('禁止对被省略内容计数/汇总/推断'))
+    assert.match(block, /省略 \d+ 字节/u)
+    assert.equal(out.includes(big), false)
+    const adapter = serializeEventsForSummary(events, [1, 2, 3, 4], { singleToolMaxChars: 50 })
+    assert.ok(adapter.includes('仅在此摘要请求中'))
+    assert.ok(adapter.includes('禁止对被省略内容计数/汇总/推断'))
+  })
+
+  it('slim 工具结果与截短参数：省略标记就地跟在省略处并写明字节/范围/取回/禁止推断', () => {
+    const events = [
+      user(1, '审查'),
+      assistant(2, '结论', [{ id: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'cat huge.log ' + 'z'.repeat(600) }) }]),
+      toolResult(3, 'HEAD_LINE\n' + 'x'.repeat(3000), 'c1'),
+      assistant(4, '完成'),
+    ]
+    const traj = projectTrajectory(events, { surfaceSeqs: [1, 2, 3, 4] })
+    const slim = renderDialogueView(traj, { slimTools: true, maxTotalChars: 60_000 })
+    const toolLine = slim.split('\n').find(line => line.startsWith('〔seq:3〕 [Tool result]'))
+    assert.ok(toolLine.includes('仅在此摘要请求中'))
+    assert.ok(toolLine.includes('原输出完整'))
+    assert.ok(toolLine.includes('kt_recall'))
+    assert.ok(toolLine.includes('禁止对被省略内容计数/汇总/推断'))
+    assert.match(toolLine, /省略 \d+ 字节/u)
+    const callLine = slim.split('\n').find(line => line.includes('[Tool call] bash'))
+    assert.ok(callLine.includes('省略'))
+    assert.ok(callLine.includes('仅在此摘要请求中'))
+    assert.ok(callLine.includes('kt_recall') && callLine.includes('seq=2'))
+    assert.ok(callLine.includes('禁止对被省略内容计数/汇总/推断'))
+  })
+
+  it('预算省略标记（对话视图/降级节选）就地写明范围、原文完整与禁止推断', () => {
+    const events = Array.from({ length: 60 }, (_, i) => user(100 + i, `第 ${i} 条消息 ` + '话'.repeat(200)))
+    const traj = projectTrajectory(events, { surfaceSeqs: events.map(e => e.seq) })
+    for (const out of [renderDialogueView(traj, { maxTotalChars: 1000 }), renderFallbackExcerpt(traj, 1500)]) {
+      const markerLine = out.split('\n')[0]
+      assert.ok(markerLine.includes('（更早的对话已省略'))
+      assert.match(markerLine, /省略 \d+ 字节/u)
+      assert.ok(markerLine.includes('仅在此摘要请求中'))
+      assert.ok(markerLine.includes('原会话完整'))
+      assert.ok(markerLine.includes('kt_recall'))
+      assert.ok(markerLine.includes('禁止计数/汇总/推断'))
+    }
   })
 })

@@ -1,5 +1,5 @@
 // lib/tool-prune.mjs — 日常旧工具输出预算裁剪（最新一步 + token 保护窗 + 批量阈值）。
-import { cleanPromptText } from './trajectory.mjs'
+import { cleanPromptText, utf8Bytes } from './trajectory.mjs'
 //
 //   - 不依赖真实用户轮次边界：根会话、子代理会话（只有 agent-message）与超长单回合同样清理；
 //   - 最近一个 assistant/message 之后的工具结果（最新一步）一律保留，其余按 token 保护窗与条数上限保护；
@@ -28,7 +28,7 @@ export const PRUNE_EXEMPT_TOOL_NAMES = Object.freeze([
 /** 默认豁免自动清理的工具名前缀（前缀匹配，覆盖 team_task_* 与 skill* 工具）。 */
 export const PRUNE_EXEMPT_TOOL_PREFIXES = Object.freeze(['team_task', 'skill'])
 const CHARS_PER_TOKEN = 3
-const CLEARED_PLACEHOLDER_PREFIX = '[tool output cleared to save context:'
+export const CLEARED_PLACEHOLDER_PREFIX = '[tool output cleared to save context:'
 
 /**
  * 计算消息里所有 text 块的 Unicode 码点总长度（images 等非文本块不计）。
@@ -243,9 +243,11 @@ export function pruneOldToolResults({
   // 按 surface 先后顺序执行替换。
   for (const item of [...pruneCandidates].reverse()) {
     const digest = digestForSeq instanceof Map ? digestForSeq.get(item.seq) : undefined
+    const bytes = utf8Bytes(toolMessageText(item.message))
+    const omission = `省略 ${bytes} 字节（原文 ${item.chars} 字符），仅在此摘要请求中省略，原输出完整保存在 〔seq:${item.seq}〕，可用 kt_recall 查看；禁止对被省略内容计数/汇总/推断`
     const placeholder = typeof digest === 'string' && digest.trim() !== ''
-      ? `[tool output cleared to save context: AI 压缩为一句结论：${digest.trim()}（原输出 ${item.chars} 字符；原文在 〔seq:${item.seq}〕，可用 kt_recall 查看）]`
-      : `[tool output cleared to save context: ${item.chars} chars; original at 〔seq:${item.seq}〕; use kt_recall to inspect]`
+      ? `${CLEARED_PLACEHOLDER_PREFIX} ${omission}；AI 压缩为一句结论：${digest.trim()}]`
+      : `${CLEARED_PLACEHOLDER_PREFIX} ${omission}]`
     if (item.chars <= Array.from(placeholder).length) continue
     const cleared = clearedToolContent(item.message, placeholder)
     if (cleared === null) continue

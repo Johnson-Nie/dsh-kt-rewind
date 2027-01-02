@@ -12,6 +12,13 @@ const SLIM_TOOL_CONCLUSION_CHARS = 140
 const CONCLUSION_PATTERN = /结论|总结|根因|综上|最终|验收|审查|评审|核查|verdict|conclusion|summary|root cause|findings/iu
 const ERROR_FIX_PATTERN = /(?:error|fail|exception|崩溃|失败|错误|报错|修复|fixed|passed|通过|resolved|succeeded)/iu
 
+/** UTF-8 字节数（省略标记按字节报范围，与 B 级预算口径一致）。 */
+export function utf8Bytes(text) {
+  return new TextEncoder().encode(String(text ?? '')).length
+}
+
+const OMIT_PROHIBIT = '禁止对被省略内容计数/汇总/推断'
+
 /** 唯一 7 段进度摘要标题（交接与压缩共用）。 */
 export const SUMMARY_SECTION_HEADINGS = Object.freeze([
   '## Task Overview',
@@ -187,10 +194,11 @@ function pointerOf(seq, sessionScope) {
 export function truncateSingleToolOutput(text, limitChars, seq, digest) {
   const chars = Array.from(text)
   if (chars.length <= limitChars) return text
+  const bytes = utf8Bytes(text)
   if (typeof digest === 'string' && digest.trim() !== '') {
-    return `[工具输出超过单条上限 ${limitChars} 字符，已由 AI 压缩为一句结论：${digest.trim()}\n（原文共 ${chars.length} 字符，未提供任何截取片段；完整原文可用 kt_recall 按 seq=${seq} 回读。）]`
+    return `[工具输出超过单条上限 ${limitChars} 字符：已省略 ${bytes} 字节（原文共 ${chars.length} 字符），仅在此摘要请求中省略，原输出完整保存在会话日志，可用 kt_recall 按 seq=${seq} 回读；已由 AI 压缩为一句结论：${digest.trim()}，你只看到这一句结论、未看到原文，${OMIT_PROHIBIT}。]`
   }
-  return `[工具输出未纳入本批摘要素材：原文共 ${chars.length} 字符，超过单条上限 ${limitChars} 字符；未提供任何截取片段，请勿声称已读取该输出。完整原文可用 kt_recall 按 seq=${seq} 回读。]`
+  return `[工具输出未纳入本批摘要素材：原文共 ${chars.length} 字符（${bytes} 字节），超过单条上限 ${limitChars} 字符；已省略 ${bytes} 字节，仅在此摘要请求中省略，原输出完整保存在会话日志，可用 kt_recall 按 seq=${seq} 回读；未提供任何截取片段，请勿声称已读取该输出，${OMIT_PROHIBIT}。]`
 }
 
 function isCompactOrMarkerSource(event, includeCompactReplacements) {
@@ -452,11 +460,11 @@ export function renderEvidenceView(trajectory, options = {}) {
   return blocks.join('\n\n')
 }
 
-function oneLineClipped(text, limit) {
+function oneLineClipped(text, limit, clippedTail = '…') {
   const flat = String(text ?? '').replace(/\s+/gu, ' ').trim()
   if (flat === '') return ''
   const chars = Array.from(flat)
-  return chars.length <= limit ? flat : `${chars.slice(0, Math.max(1, limit - 1)).join('')}…`
+  return chars.length <= limit ? flat : `${chars.slice(0, Math.max(1, limit - 1)).join('')}${clippedTail}`
 }
 
 /** 工具结果只取一句话结论：优先错误/修复行，否则首行，压成单行并限长。 */
@@ -472,14 +480,21 @@ function renderSlimDialogueEntry(entry, options = {}) {
   if (entry.kind === 'assistant') return `${prefix} 助手：${entry.text}`
   if (entry.kind === 'tool-call') {
     const name = entry.tool?.name ?? 'tool'
-    const args = oneLineClipped(entry.tool?.argsSummary ?? entry.tool?.args ?? '', SLIM_TOOL_ARGS_CHARS)
+    const rawArgs = String(entry.tool?.argsSummary ?? entry.tool?.args ?? '')
+    const flatArgs = rawArgs.replace(/\s+/gu, ' ').trim()
+    const omitted = Array.from(flatArgs).length > SLIM_TOOL_ARGS_CHARS
+      ? `…（省略 ${utf8Bytes(flatArgs) - utf8Bytes(Array.from(flatArgs).slice(0, SLIM_TOOL_ARGS_CHARS - 1).join(''))} 字节，仅在此摘要请求中省略，原参数完整保存在会话日志，可用 kt_recall 按 seq=${entry.seq} 回读；${OMIT_PROHIBIT}）`
+      : '…'
+    const args = oneLineClipped(rawArgs, SLIM_TOOL_ARGS_CHARS, omitted)
     return `${prefix} [Tool call] ${name}${args === '' ? '' : `(${args})`}`
   }
   if (entry.kind === 'tool-result') {
-    const total = Array.from(String(entry.text ?? '')).length
-    const conclusion = briefToolConclusion(entry.text)
-    const recallHint = options.recallHint === false ? '' : '；原文可按 seq 用 kt_recall 回读'
-    return `${prefix} [Tool result]${conclusion === '' ? '' : ` ${conclusion}`}（原文 ${total} 字符已省略${recallHint}）`
+    const raw = String(entry.text ?? '')
+    const total = Array.from(raw).length
+    const bytes = utf8Bytes(raw)
+    const conclusion = briefToolConclusion(raw)
+    const recallHint = options.recallHint === false ? '' : '，可用 kt_recall 按 seq 回读'
+    return `${prefix} [Tool result]${conclusion === '' ? '' : ` ${conclusion}`}（原文 ${total} 字符已省略 ${bytes} 字节，仅在此摘要请求中省略，原输出完整保存在会话日志${recallHint}；你只看到这一句结论、未看到原文，${OMIT_PROHIBIT}）`
   }
   return ''
 }
@@ -515,13 +530,15 @@ export function renderDialogueView(trajectory, options = {}) {
     }
     return picked
   }
-  const recallSuffix = options.recallHint === false ? '，仅作原会话追溯标识' : '，可用 kt_recall 按 seq 回读'
-  const markerFor = (count) => `（更早的对话已省略：${count} 条消息超出预算未纳入${recallSuffix}）\n`
+  const recallText = options.recallHint === false ? '原会话完整' : '原会话完整，kt_recall 回读'
+  const markerFor = (count, bytes) => `（更早的对话已省略：${count} 条未纳入，省略 ${bytes} 字节；仅在此摘要请求中，${recallText}；禁止计数/汇总/推断）\n`
+  const totalBytes = parts.reduce((sum, part) => sum + utf8Bytes(part), 0)
   const all = selectWithin(maxTotalChars)
   if (all.length === parts.length) return all.join('\n\n')
   // 预算裁剪只发生在 Entry 选择阶段：整条取舍，禁止对消息内容做截断。
-  let selected = selectWithin(Math.max(0, maxTotalChars - Array.from(markerFor(parts.length)).length))
-  let marker = markerFor(parts.length - selected.length)
+  let selected = selectWithin(Math.max(0, maxTotalChars - Array.from(markerFor(parts.length, totalBytes)).length))
+  const selectedBytes = selected.reduce((sum, part) => sum + utf8Bytes(part), 0)
+  let marker = markerFor(parts.length - selected.length, Math.max(0, totalBytes - selectedBytes))
   if (Array.from(marker).length > maxTotalChars) {
     // 预算连省略说明都放不下时，仍只给出完整说明而不截断。
     return marker.trimEnd()
@@ -535,15 +552,16 @@ export function renderFallbackExcerpt(trajectory, maxChars = 6000, options = {})
   const budget = Math.max(400, Math.floor(Number(maxChars) || 6000))
   const entries = trajectory && Array.isArray(trajectory.entries) ? trajectory.entries : []
   if (entries.length === 0) return ''
-  const recallSuffix = options.recallHint === false ? '，仅作原会话追溯标识' : '，可用 kt_recall 按 seq 回读'
-  const markerFor = (count) => (count > 0 ? `（更早的对话已省略：${count} 条消息超出预算未纳入${recallSuffix}）` : '')
-  const markerCost = Array.from(markerFor(entries.length)).length + 1
+  const recallText = options.recallHint === false ? '原会话完整' : '原会话完整，kt_recall 回读'
+  const markerFor = (count, bytes) => (count > 0 ? `（更早的对话已省略：${count} 条未纳入，省略 ${bytes} 字节；仅在此摘要请求中，${recallText}；禁止计数/汇总/推断）` : '')
   const renderOptions = { slimTools: true, recallHint: options.recallHint !== false }
   const rendered = new Map()
   const renderedOf = (entry) => {
     if (!rendered.has(entry.order)) rendered.set(entry.order, renderDialogueEntry(entry, renderOptions))
     return rendered.get(entry.order)
   }
+  const totalBytes = entries.reduce((sum, entry) => sum + utf8Bytes(renderedOf(entry)), 0)
+  const markerCost = Array.from(markerFor(entries.length, totalBytes)).length + 1
   const costOf = (entry) => Array.from(renderedOf(entry)).length + 2
   const substantive = entries.filter(entry => entry.confidence === 'substantive' && renderedOf(entry) !== '')
   const selected = new Map()
@@ -581,10 +599,12 @@ export function renderFallbackExcerpt(trajectory, maxChars = 6000, options = {})
     if (pick(entry)) toolPicked += 1
   }
   const omitted = entries.length - selected.size
-  if (selected.size === 0) return markerFor(omitted)
+  let omittedBytes = 0
+  for (const entry of entries) if (!selected.has(entry.order)) omittedBytes += utf8Bytes(renderedOf(entry))
+  if (selected.size === 0) return markerFor(omitted, omittedBytes)
   const ordered = [...selected.values()].sort((a, b) => a.order - b.order)
   const lines = ordered.map(entry => renderedOf(entry))
-  const prefix = ordered[0].order > 0 || omitted > 0 ? `${markerFor(omitted)}\n` : ''
+  const prefix = ordered[0].order > 0 || omitted > 0 ? `${markerFor(omitted, omittedBytes)}\n` : ''
   const text = `${prefix}${lines.join('\n\n')}`
   return text
 }
