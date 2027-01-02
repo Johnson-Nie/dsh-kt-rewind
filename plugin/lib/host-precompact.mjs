@@ -3,17 +3,18 @@ import { readContextWindowTokens, sessionEvents, surfaceNodesOf } from './host-c
 import { MARKER_SOURCE_KIND, COMPACT_STATS_RECORD_TYPE } from './constants.mjs'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import { buildCompactionStats, countSummarizedSteps, measureSummaryTokens, pickTokensBefore, pickTokensAfter } from './compaction-stats.mjs'
-import { createPrecompactManager, measureContextTokens, measurePressureSignals } from './precompact.mjs'
+import { createPrecompactManager, measureContextTokens, measurePressureSignals, prewriteStartTokens } from './precompact.mjs'
 import { installCompactionOverride, resolveCompactionPolicy, resolveRetainBudgetTokens } from './compaction-engine.mjs'
 import { messageOf } from './errors.mjs'
 import { COMPACT_FRAMING_LINE, planCompact } from './compaction.mjs'
 import { buildContextPanel } from './context-panel.mjs'
+import { shrinkOldToolResults } from './tool-prune.mjs'
 
 export function createHostPrecompact(deps) {
   const { ctx, dataDirOf, getLive, handoffHost, warn } = deps
   const activity = { mostRecentSessionId: '' }
   // 后台预写草稿管理器（纯内存；不写会话事件/归档，回退与压缩时自动作废）
-  const precompact = createPrecompactManager({
+  const precompact = deps.precompact ?? createPrecompactManager({
     getLive,
     warn,
     generate: async ({ sessionId, signal, shadowedSeqs, batchTokens, modelContextWindow }) => {
@@ -97,7 +98,8 @@ export function createHostPrecompact(deps) {
    */
   async function buildCompactDocument({ session, progressMarkdown, focus = '', agent }) {
     const { collectHardRulesBlock, collectMechanicalBlocks, renderMetaComment, parseMetaFromText } = await import('./preserve-blocks.mjs')
-    const allEvents = sessionEvents(session)
+    // #44：文档拼装前先按统一瘦身函数在副本上收缩旧工具结果（两遍扫描，只动旧工具结果，不污染原事件）。
+    const allEvents = shrinkOldToolResults({ events: sessionEvents(session), planOnly: true }).events
     const bySeq = new Map(allEvents.map(e => [e.seq, e]))
     const surfaceEvents = (session.surface?.nodes || []).map(seq => bySeq.get(seq)).filter(Boolean)
     const hardRules = collectHardRulesBlock({ allEvents, surfaceEvents, focus })
@@ -193,8 +195,6 @@ export function createHostPrecompact(deps) {
     } catch (error) {
       warn(`kt-rewind: pressure metering failed: ${messageOf(error)}`)
     }
-    if (live.precompactBackground === false || live.compactReplaceNative !== true) return
-    if (precompact.status(String(session.id)).cooldown) return
     let contextTokens
     let contextWindow
     try {
@@ -237,6 +237,31 @@ export function createHostPrecompact(deps) {
     // 预写触发线必须等于宿主真实触发线（含 headroom 截断与输出预留）；不得再用未截断的 raw 阈值。
     const triggerTokens = policy.effectiveThresholdTokens
     if (!Number.isFinite(triggerTokens) || triggerTokens <= 0) return
+    // #44：自动压缩触发前先按优先级收缩旧工具结果（两遍扫描）；估算回到预算内则本轮不触发摘要。
+    const prewriteLine = prewriteStartTokens(triggerTokens)
+    if (contextTokens >= prewriteLine) {
+      try {
+        const shrink = shrinkOldToolResults({
+          session,
+          tokenMeter: ctx.get('tokenMeter'),
+          requiredSavings: Math.max(1, Math.ceil(contextTokens - prewriteLine)),
+          modelContextWindow: contextWindow,
+          keepRecent: live.toolPruneKeepRecent,
+          keepTokens: live.toolPruneKeepTokens,
+          warn,
+        })
+        if (shrink.changed > 0) {
+          const saved = Math.max(0, shrink.tokensBefore - shrink.tokensAfter)
+          contextTokens = Math.max(0, contextTokens - saved)
+          warn(`kt-rewind: shrunk ${shrink.changed} old tool outputs before auto compaction (${saved} tokens saved)`)
+          if (contextTokens < prewriteLine) return
+        }
+      } catch (error) {
+        warn(`kt-rewind: pre-compaction tool shrink failed: ${messageOf(error)}`)
+      }
+    }
+    if (live.precompactBackground === false || live.compactReplaceNative !== true) return
+    if (precompact.status(String(session.id)).cooldown) return
     const shadowedSeqs = (() => {
       try {
         const plan = planCompact(sessionEvents(session), surfaceNodesOf(session), {

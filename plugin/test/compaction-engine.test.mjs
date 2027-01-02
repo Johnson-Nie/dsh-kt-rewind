@@ -962,3 +962,48 @@ describe('工具输出自动裁剪与 compactReplaceNative 解耦（token 保护
   })
 
 })
+
+describe('#44 pre-step 自动压缩前先按优先级瘦身旧工具结果', () => {
+  const makeMeter = (tokens) => ({
+    measure: () => ({ tokens, contextWindow: 200000 }),
+    estimateMessage: (m) => Math.ceil(JSON.stringify(m?.content ?? '').length / 3),
+  })
+  const run = async (entries, tokens) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-pre-step-shrink-'))
+    const env = makeEnv()
+    const meter = makeMeter(tokens)
+    const ctx = {
+      ...env.ctx,
+      get(name) { return name === 'tokenMeter' ? meter : env.ctx.get(name) },
+    }
+    let ticks = 0
+    const live = { compactReplaceNative: false, autoPruneToolResults: false, compactThresholdPercent: 50, compactThresholdTokens: 0, toolPruneKeepRecent: 1, toolPruneKeepTokens: 0 }
+    const handle = installCompactionOverride({
+      ctx, getLive: () => live, dataDirOf: () => dataDir, warn: m => env.warnings.push(m),
+      precompactTick: () => { ticks += 1 },
+    })
+    try {
+      const s = makePruneSession(entries)
+      const preStep = env.listeners.find(e => e.name === 'agent/pre-step')
+      await preStep.listener({ agent: { session: s.session } }, () => {})
+      return { s, ticks, warnings: env.warnings }
+    } finally {
+      handle.dispose()
+      await fs.rm(dataDir, { recursive: true, force: true })
+    }
+  }
+
+  it('瘦身后估算回到预算内：截短最旧工具结果，跳过本轮 precompactTick', async () => {
+    const { s, ticks } = await run(['user', 90000, 10, 'user'], 100000)
+    const replaced = s.appended.filter(e => e.type === 'tool/result')
+    assert.equal(replaced.length, 1, '只动最旧的那条旧工具结果')
+    assert.ok(s.appended.some(e => e.type === 'compaction/prune' && e.data.shadowedSeqs.includes(3)))
+    assert.equal(ticks, 0, '回到预算内本轮不触发摘要')
+  })
+
+  it('瘦身后仍超预算：继续调用 precompactTick 触发摘要', async () => {
+    const { s, ticks } = await run(['user', 9000, 10, 'user'], 120000)
+    assert.ok(s.appended.some(e => e.type === 'tool/result'))
+    assert.equal(ticks, 1, '不够时仍要触发摘要')
+  })
+})
