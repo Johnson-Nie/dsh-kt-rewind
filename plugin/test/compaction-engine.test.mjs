@@ -200,7 +200,7 @@ describe('installCompactionOverride（替代原生压缩的摘要提示词）', 
     handle.dispose()
   })
 
-  it('区间映射失败、内核普通错误回退原生；max-tokens 截断与外部取消直接抛出不回退', async (t) => {
+  it('区间映射失败回退原生；内核失败（普通/auth/限流/服务端/max-tokens/抛错）带分类不回退原生；外部取消直接抛出', async (t) => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-compact-fail-'))
     t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
     // 映射不到 surface 区间 -> 原生
@@ -212,29 +212,49 @@ describe('installCompactionOverride（替代原生压缩的摘要提示词）', 
     assert.equal(envUnmatched.native.calls, 1)
     h0.dispose()
 
-    // 内核普通失败 -> 原生 + warn
-    const envErr = makeEnv()
-    const h1 = installCompactionOverride({
-      ctx: envErr.ctx, getLive: () => ({ compactReplaceNative: true }), dataDirOf: () => dataDir,
-      warn: m => envErr.warnings.push(m),
-      runProgressSummaryImpl: async () => ({ ok: false, error: 'model boom' }),
+    // 内核失败 -> 全部带分类+原因抛出，不回落原生
+    const failures = [
+      [{ ok: false, error: 'model boom' }, 'model_failed', /model boom/u],
+      [{ ok: false, error: 'Authentication failed: 401 invalid api key' }, 'auth_config', /auth_config/u],
+      [{ ok: false, error: '429 too many requests: length 4096' }, 'rate_limit', /rate_limit/u],
+      [{ ok: false, error: '503 service unavailable' }, 'server_error', /server_error/u],
+      [{ ok: false, error: '摘要输出 max-tokens 截断' }, 'max_tokens', /max-tokens/u],
+    ]
+    for (const [implResult, category, pattern] of failures) {
+      const envErr = makeEnv()
+      const h1 = installCompactionOverride({
+        ctx: envErr.ctx, getLive: () => ({ compactReplaceNative: true }), dataDirOf: () => dataDir,
+        warn: () => {}, runProgressSummaryImpl: async () => implResult,
+      })
+      await assert.rejects(
+        () => envErr.engine.summarize(envErr.input, envErr.agent),
+        (err) => {
+          assert.equal(err.noFallback, true)
+          assert.equal(err.category, category)
+          assert.match(err.message, pattern)
+          return true
+        },
+      )
+      assert.equal(envErr.native.calls, 0, '不得回落原生自动摘要')
+      h1.dispose()
+    }
+    // 内核直接抛错 -> 同样带分类不回退
+    const envThrow = makeEnv()
+    const hThrow = installCompactionOverride({
+      ctx: envThrow.ctx, getLive: () => ({ compactReplaceNative: true }), dataDirOf: () => dataDir,
+      warn: () => {}, runProgressSummaryImpl: async () => { throw new Error('rate limit exceeded: length 4096') },
     })
-    const r1 = await envErr.engine.summarize(envErr.input, envErr.agent)
-    assert.equal(r1.summary[0].text, 'NATIVE-SUMMARY')
-    assert.equal(envErr.native.calls, 1)
-    assert.ok(envErr.warnings.some(m => /model boom/u.test(m)))
-    h1.dispose()
-
-    // max-tokens 截断 -> 抛错，不调用原生二次付费
-    const envMax = makeEnv()
-    const h2 = installCompactionOverride({
-      ctx: envMax.ctx, getLive: () => ({ compactReplaceNative: true }), dataDirOf: () => dataDir,
-      warn: () => {},
-      runProgressSummaryImpl: async () => ({ ok: false, error: '摘要输出 max-tokens 截断' }),
-    })
-    await assert.rejects(() => envMax.engine.summarize(envMax.input, envMax.agent), /max-tokens/u)
-    assert.equal(envMax.native.calls, 0)
-    h2.dispose()
+    await assert.rejects(
+      () => envThrow.engine.summarize(envThrow.input, envThrow.agent),
+      (err) => {
+        assert.equal(err.noFallback, true)
+        assert.equal(err.category, 'rate_limit')
+        assert.match(err.message, /rate limit exceeded/u)
+        return true
+      },
+    )
+    assert.equal(envThrow.native.calls, 0)
+    hThrow.dispose()
 
     // signal 已取消且内核抛错 -> 抛出，不回退原生
     const envAbort = makeEnv()

@@ -9,6 +9,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { pruneOldToolResults, pruneOldToolResultsWithDigest } from './tool-prune.mjs'
 import { measureContextTokens } from './precompact.mjs'
 import { readShrinkRoute, shrinkBeforeSummary } from './shrink-before-summary.mjs'
+import { classifySummaryFailure } from './summary-language.mjs'
 
 const PATCH_MARK = Symbol.for('dsh-kt-rewind.compaction-engine-patch')
 
@@ -584,29 +585,39 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runPr
                 }
               }
               if (!progressMarkdown) {
-                const summaryRes = await runKernel({
-                  ctx,
-                  dataDir: dataDirOf(),
-                  sessionId,
-                  session: agent?.session,
-                  agent,
-                  events: session.snapshotEvents(),
-                  plan: { shadowedSeqs },
-                  focus: '',
-                  timeoutMs: 180_000,
-                  batchTokens: live.compactSummaryBatchTokens,
-                  modelContextWindow: readContextWindow(session),
-                  signal,
-                  warn,
-                })
+                let summaryRes
+                try {
+                  summaryRes = await runKernel({
+                    ctx,
+                    dataDir: dataDirOf(),
+                    sessionId,
+                    session: agent?.session,
+                    agent,
+                    events: session.snapshotEvents(),
+                    plan: { shadowedSeqs },
+                    focus: '',
+                    timeoutMs: 180_000,
+                    batchTokens: live.compactSummaryBatchTokens,
+                    modelContextWindow: readContextWindow(session),
+                    signal,
+                    warn,
+                  })
+                } catch (kernelError) {
+                  if (signal?.aborted === true || kernelError?.name === 'AbortError') throw kernelError
+                  const reason = kernelError && typeof kernelError.message === 'string' ? kernelError.message : String(kernelError)
+                  const category = classifySummaryFailure(reason, signal)
+                  const err = new Error(`guide 压缩摘要失败（${category}）：${reason}`)
+                  err.category = category
+                  err.noFallback = true
+                  throw err
+                }
                 if (summaryRes?.ok !== true || typeof summaryRes.markdown !== 'string' || summaryRes.markdown.trim() === '') {
                   const errText = String(summaryRes?.error ?? '进度摘要为空')
-                  if (/max-tokens|截断/u.test(errText)) {
-                    const err = new Error(`guide 压缩摘要未完整生成：${errText}`)
-                    err.noFallback = true
-                    throw err
-                  }
-                  throw new Error(errText)
+                  const category = summaryRes?.category ?? classifySummaryFailure(errText, signal)
+                  const err = new Error(`guide 压缩摘要未完整生成（${category}）：${errText}`)
+                  err.category = category
+                  err.noFallback = true
+                  throw err
                 }
                 progressMarkdown = summaryRes.markdown
                 meta = summaryRes

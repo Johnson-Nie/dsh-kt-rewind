@@ -70,3 +70,24 @@ export function buildSummaryTranslationPrompt(summary, script = 'cjk') {
   ].join('\n')
   return { system, user: `Translate this summary only:\n\n${String(summary ?? '')}` }
 }
+
+
+const SUMMARY_AUTH_CONFIG_PATTERN = /Authentication|Unauthorized|401|403|forbidden|invalid api key|api[_ -]?key|config|配置|未配置|MODEL_UNAVAILABLE|权限|quota|billing|余额/iu
+// 长度类：要求 max_tokens 或 finish_reason/finish 上下文出现 length，不再用宽泛的 \blength\b。
+const SUMMARY_LENGTH_PATTERN = /max[-_ ]?tokens?|finish_reason\s*[=:]\s*["']?length|finish[^\n]{0,40}\blength\b|too long|context length|token limit|输出上限|长度超限/iu
+
+/** 唯一错误分级：先判 auth/rate_limit/server_error，再判长度；把两条摘要路径的错误归并到同一组可判定类别。 */
+export function classifySummaryFailure(reason, signal) {
+  if (signal?.aborted === true) return 'aborted'
+  const raw = String(reason ?? '')
+  if (/AbortError|aborted|已中止|中止/u.test(raw)) return 'aborted'
+  if (/rate.?limit|too many requests|\b429\b|限流|请求过于频繁/iu.test(raw)) return 'rate_limit'
+  if (/service unavailable|internal server error|bad gateway|server error|\b5\d\d\b|overloaded|服务端|服务不可用/iu.test(raw)) return 'server_error'
+  if (SUMMARY_AUTH_CONFIG_PATTERN.test(raw)) return 'auth_config'
+  if (/超时|timeout|timed out/iu.test(raw)) return 'timeout'
+  if (SUMMARY_LENGTH_PATTERN.test(raw)) return 'max_tokens'
+  if (/tool-call|工具调用/iu.test(raw)) return 'tool_call'
+  if (/空摘要|empty summary|返回空/iu.test(raw)) return 'empty_summary'
+  if (/骨架校验|skeleton/iu.test(raw)) return 'skeleton_failed'
+  return 'model_failed'
+}

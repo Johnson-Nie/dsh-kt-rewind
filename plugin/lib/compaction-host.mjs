@@ -19,7 +19,8 @@ import { messageOf } from './errors.mjs'
 import { currentSurfaceSeqs } from './handoff.mjs'
 import { stripSummaryPreservedExtras } from './preservation.mjs'
 import { filterCommitments } from './summary-commitments.mjs'
-import { buildSummaryTranslationPrompt, detectPrimaryScript, isSummaryLanguageMismatch } from './summary-language.mjs'
+import { buildSummaryTranslationPrompt, classifySummaryFailure, detectPrimaryScript, isSummaryLanguageMismatch } from './summary-language.mjs'
+export { classifySummaryFailure }
 import { cleanPromptText, messageContentOf, projectTrajectory, renderParentView, visibleTextFromContent } from './trajectory.mjs'
 
 const SUMMARY_TIMEOUT_MS = 180_000
@@ -226,25 +227,6 @@ export function validateSummarySkeleton(markdown) {
   }).join('\n').trim()
   if (body === '') return { ok: false, error: '摘要各节均为空' }
   return { ok: true }
-}
-
-const SUMMARY_AUTH_CONFIG_PATTERN = /Authentication|Unauthorized|401|403|forbidden|invalid api key|api[_ -]?key|config|配置|未配置|MODEL_UNAVAILABLE|权限|quota|billing|余额/iu
-
-/** 唯一错误分级：把两条摘要路径的模型/骨架错误归并到同一组可判定类别。 */
-export function classifySummaryFailure(reason, signal) {
-  if (signal?.aborted === true) return 'aborted'
-  const raw = String(reason ?? '')
-  if (/AbortError|aborted|已中止|中止/u.test(raw)) return 'aborted'
-  if (/超时|timeout|timed out/iu.test(raw)) return 'timeout'
-  // 长度类：max-tokens / max_tokens / finish_reason=length / too long / context length 等统一归 max_tokens（保持既有类别名兼容）。
-  if (/max[-_ ]?tokens?|finish_reason\s*[=:]\s*length|finish[^\n]*length|\blength\b|too long|context length|token limit|输出上限|长度/iu.test(raw)) return 'max_tokens'
-  if (/tool-call|工具调用/iu.test(raw)) return 'tool_call'
-  if (/空摘要|empty summary|返回空/iu.test(raw)) return 'empty_summary'
-  if (/骨架校验|skeleton/iu.test(raw)) return 'skeleton_failed'
-  if (/rate.?limit|too many requests|\b429\b|限流|请求过于频繁/iu.test(raw)) return 'rate_limit'
-  if (/service unavailable|internal server error|bad gateway|server error|\b5\d\d\b|overloaded|服务端|服务不可用/iu.test(raw)) return 'server_error'
-  if (SUMMARY_AUTH_CONFIG_PATTERN.test(raw)) return 'auth_config'
-  return 'model_failed'
 }
 
 /**
@@ -876,7 +858,7 @@ export async function runProgressSummary({
       parentContext: buildParentContextExcerpt({ ctx, session, tokenMeter: ctx?.get?.('tokenMeter') }),
       warn,
     })
-    if (!core.ok) return { ok: false, error: core.error }
+    if (!core.ok) return { ok: false, error: core.error, category: core.category ?? classifySummaryFailure(core.error, signal) }
     return {
       ok: true,
       markdown: core.markdown,
@@ -944,8 +926,10 @@ export async function summarizeEngineWithGuide({ ctx, engine, input, agent, sign
       abortError.name = 'AbortError'
       throw abortError
     }
-    const error = new Error(core.error)
-    if (/max-tokens/u.test(core.error)) error.noFallback = true
+    const category = core.category ?? classifySummaryFailure(core.error, signal)
+    const error = new Error(`${category}: ${core.error}`)
+    error.category = category
+    error.noFallback = true
     throw error
   }
   return {

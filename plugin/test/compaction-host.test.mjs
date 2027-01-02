@@ -897,3 +897,58 @@ describe('kt_recall 跨会话回查原交接会话', () => {
     assert.equal(current.text.includes('ORIGINAL_VERDICT_B'), false, '默认仍只查当前会话')
   })
 })
+
+describe('#43 非 max_tokens 失败分类与不回退', () => {
+  function makeFailingLlm(message) {
+    const calls = []
+    return {
+      calls,
+      stream(options) {
+        calls.push(options)
+        return (async function* () { throw new Error(message) })()
+      },
+    }
+  }
+  function makeArgsFor(llm) {
+    const session = {
+      id: 'session-engine-test',
+      requestHeader: () => ({ config: { provider: 'magpie', model: 'deepseek-test-model' } }),
+      toolHistory: () => [],
+    }
+    const agent = { session, options: { provider: 'magpie', model: 'deepseek-test-model' } }
+    const engine = { config: { maxTokens: 65536 }, ctx: { get: (name) => (name === 'llm' ? llm : undefined) } }
+    const ctx = { get: (name) => (name === 'llm' ? llm : undefined) }
+    const input = { messages: [{ role: 'user', content: [{ type: 'text', text: '请实现 X。' }], source: { kind: 'user' } }] }
+    return { ctx, engine, input, agent, signal: undefined, dataDir: '/tmp/kt-test-nonexistent-dir' }
+  }
+  for (const [message, category] of [
+    ['Authentication failed: 401 invalid api key', 'auth_config'],
+    ['429 too many requests: length 4096', 'rate_limit'],
+    ['503 service unavailable', 'server_error'],
+  ]) {
+    it(`${category}: 抛错带分类与原因且 noFallback=true`, async () => {
+      await assert.rejects(
+        () => summarizeEngineWithGuide(makeArgsFor(makeFailingLlm(message))),
+        (err) => {
+          assert.equal(err.noFallback, true)
+          assert.equal(err.category, category)
+          assert.match(err.message, new RegExp(category, 'u'))
+          assert.ok(err.message.includes(message))
+          return true
+        },
+      )
+    })
+  }
+})
+
+describe('#43 classifySummaryFailure 分类顺序与长度正则收紧', () => {
+  it('先判 auth/rate_limit/server_error 再判长度；去掉宽泛 \\blength\\b', async () => {
+    const { classifySummaryFailure } = await import('../lib/summary-language.mjs')
+    assert.equal(classifySummaryFailure('rate limit: length 4096 exceeded'), 'rate_limit')
+    assert.equal(classifySummaryFailure('Authentication failed: 401 invalid api key'), 'auth_config')
+    assert.equal(classifySummaryFailure('503 service unavailable'), 'server_error')
+    assert.equal(classifySummaryFailure('finish_reason=length'), 'max_tokens')
+    assert.equal(classifySummaryFailure('max_tokens exceeded'), 'max_tokens')
+    assert.equal(classifySummaryFailure('response length was odd'), 'model_failed')
+  })
+})
