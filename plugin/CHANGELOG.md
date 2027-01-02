@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布 — 2027-01-02
+
+- **压缩内核与指南（#33–#44）**：压缩指南补齐证据分级、承诺引文、请求范围诚实与截断声明规则（#33 #34 #37 #41）；摘要内核新增语言锚点与短尾提醒并预留字节预算（#39）、Commitments 段机械过滤只保留说话人原文可逐字支撑的引文（#35）、摘要语言机械检测与低 effort 翻译兜底（#40）、长度拒绝收紧输入预算重试一次并细分错误分类（#43）；压缩正文加记录框定句与三态框定、手动/自动路径幂等（#36 #38）；省略标记就地写明字节范围、仅本次摘要、原文完整、禁止推断与 `kt_recall` 取回（#41）；新增自动压缩前统一瘦身入口 `lib/shrink-before-summary.mjs`，优先收缩最旧工具结果、回预算内不触发摘要（#44）；新增压缩熔断状态机 `lib/compaction-breaker.mjs`（verify → 挂起 → 再武装 / 手动复位 / 估算兜底 / 按会话持久化）并接线宿主通知（#42）。
+- **小队回执与 steer（#45–#48）**：新增成员回执组装与长报告落盘 `lib/squad-receipt.mjs`（结论打头、总长 ≤4 KiB，超出落盘并附路径，#45）、状态行解析与完成门禁 `lib/squad-status.mjs`（`[done]`/`[partial]`/`[blocked]`，partial/blocked 不关闭任务，#46）、`team_hint` 确定性下一步清单与 `stripTeamHint`（上限 8 个 id / 1 KiB，#47）、steer 投递账本 `lib/squad-steer-ledger.mjs`（16 条 / 256 KiB、来源标记、ack、未投递清单，#48）；压缩 / 摘要素材剥离旧 `team_hint`（#47）。
+- **两轮审查修复**：小队侧——读取真实 `assistant/message` 事件形状（兼容旧夹具）、supervisor 复查只重开本次 run 新完成的任务、Monitor 通知来源改为 `plugin:kt-rewind-notice`、steer 账本在 prompt 失败时取消入队并在 run 结束（含 `agent/error` 路径）报告未投递后自动 ack 清槽、回执内联预算扣除 note 与 `team_hint` 预留、`team_hint` 按整行 / 整 id 截断且 `anySquadMemberRunning` 只统计本 root 小队后代（#45–#48）。压缩侧——抽取 `shrinkBeforeSummary` 统一 `agent/pre-step` 与 `precompactTick` 两处收缩策略并按开关与真实触发线门控、挂起会话真正停止自动压缩（`config.auto=false`、自动入口返回 null、不回落原生，手动仍可复位）、摘要内核失败统一分类并禁止回落原生（先判鉴权 / 限流 / 服务端，收紧长度正则）、翻译移到全部批次合并后只做一次并以低 `reasoningEffort` 调用、`Commitments` 的 `NONE_LINE` 收紧为整行匹配、`trimTranscriptToBytes` 丢弃旧块时保留省略与 `kt_recall` 标记、breaker 状态目录为空时不落盘、语言锚点跳过短回复并向前回看、熔断通知改用 `plugin:kt-rewind-notice` 来源。
+- **验证**：`npm run verify` 整链退出 0；unit 889 / integration 7 / client 99 全部 pass，typecheck 通过，oxlint 0 warnings / 0 errors，`check:pack` 通过（99 文件、解包 1,754,497 B、打包 471,586 B，预算 1,800,000 / 485,000）。
+
 ## 0.5.2 — 2027-01-02
 
 - **自动适配 DSH 0.4.1-alpha.2**：在隔离 worktree 内升级宿主 devDependencies 并跑通 `npm run verify` 与旧宿主回归（基线 0.4.1-alpha.1）；已验证宿主清单追加 `0.4.1-alpha.2`。无需改源码，只登记新宿主。
