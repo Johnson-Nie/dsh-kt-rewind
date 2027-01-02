@@ -1,6 +1,7 @@
 // lib/squad-receipt.mjs — 小队成员回执组装与长报告落盘（#45）。
-// 成员答案 ≤4KiB 原样内联；超过 4KiB 时全文（上限 1MiB）落盘到插件数据目录 `<task>-report.md`，
-// 回执只内联前 4KiB 并附报告路径。目录/文件权限 0700/0600。
+// 最终回执（内联答案 + 落盘路径 note + 预留后缀如 team_hint）总字节 ≤4KiB：
+// 内联预算 = 4096 − note 字节 − 预留字节；超限时全文（上限 1MiB）落盘到插件数据目录 `<task>-report.md`。
+// 目录/文件权限 0700/0600。
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -32,13 +33,14 @@ export function sliceUtf8(text, maxBytes) {
  * 组装成员回执。
  * @returns {{text: string, inline: string, reportPath: string|null, truncated: boolean, reportTruncated: boolean, totalBytes: number}}
  */
-export function buildMemberReceipt({ taskId, answer, dataDir } = {}) {
+export function buildMemberReceipt({ taskId, answer, dataDir, reserveBytes = 0 } = {}) {
   const raw = typeof answer === 'string' ? answer : String(answer ?? '')
   const totalBytes = Buffer.byteLength(raw, 'utf8')
-  if (totalBytes <= RECEIPT_INLINE_LIMIT) {
+  const reserve = Number.isFinite(reserveBytes) && reserveBytes > 0 ? Math.ceil(reserveBytes) : 0
+  const inlineBudget = Math.max(0, RECEIPT_INLINE_LIMIT - reserve)
+  if (totalBytes <= inlineBudget) {
     return { text: raw, inline: raw, reportPath: null, truncated: false, reportTruncated: false, totalBytes }
   }
-  const inline = sliceUtf8(raw, RECEIPT_INLINE_LIMIT)
   const reportTruncated = totalBytes > RECEIPT_REPORT_MAX_BYTES
   let reportPath = null
   if (typeof dataDir === 'string' && dataDir) {
@@ -49,7 +51,10 @@ export function buildMemberReceipt({ taskId, answer, dataDir } = {}) {
     fs.writeFileSync(reportPath, body, { encoding: 'utf8', mode: 0o600 })
     try { fs.chmodSync(reportPath, 0o600) } catch { /* Windows 忽略 */ }
   }
-  const note = `\n\n[squad-receipt] 成员回答超过 4KiB 内联上限（共 ${totalBytes} 字节），仅内联前 4KiB；全文已落盘：${reportPath ?? '（未提供数据目录）'}${reportTruncated ? '（报告超过 1MiB 上限，已截断为前 1MiB）' : ''}`
+  const note = `\n\n[squad-receipt] 回执超过 4KiB 总长上限（成员回答共 ${totalBytes} 字节），正文仅内联前段；全文已落盘：${reportPath ?? '（未提供数据目录）'}${reportTruncated ? '（报告超过 1MiB 上限，已截断为前 1MiB）' : ''}`
+  // 内联预算 = 4096 − note 字节 − 预留字节（如 team_hint 及其分隔符）；note 保持完整，不切坏 UTF-8。
+  const noteBytes = Buffer.byteLength(note, 'utf8')
+  const inline = sliceUtf8(raw, Math.max(0, RECEIPT_INLINE_LIMIT - noteBytes - reserve))
   return { text: inline + note, inline, reportPath, truncated: true, reportTruncated, totalBytes }
 }
 
