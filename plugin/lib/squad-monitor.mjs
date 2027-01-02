@@ -14,7 +14,7 @@ import { SQUAD_PRESET_ID } from './squad-preset.mjs'
 import { isSquadDescendant } from './squad-mode.mjs'
 import { lastAssistantText } from './squad-receipt.mjs'
 import { parseMemberStatusLine } from './squad-status.mjs'
-import { formatNotDelivered, listUndelivered } from './squad-steer-ledger.mjs'
+import { ackSteer, formatNotDelivered, listUndelivered } from './squad-steer-ledger.mjs'
 
 const QUOTA_ERROR_PATTERN = /(?:\b429\b|\b402\b|insufficient[_\s-]?quota|quota(?:[_\s-]?(?:exceeded|exhausted|limit))?|exceeded your current quota|rate[_\s-]?limit(?:ed|error)?|too many requests|resource[_\s-]?exhausted|billing|credit balance|payment required|insufficient[_\s-]?balance|usage limit|配额|限流|额度(?:用尽|不足|超限)|余额不足)/i
 
@@ -342,7 +342,15 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
       if (entries.length > 0) {
         notDelivered = entries.length
         const base = lastAssistantText(agent) || `[小队 Monitor] 成员 ${memberDisplayName(agent)} 运行结束`
-        await notifyLead(root, `${base}\n\n${formatNotDelivered(entries)}`)
+        const notified = await notifyLead(root, `${base}\n\n${formatNotDelivered(entries)}`)
+        // 已报告的未投递条目立即 ack：每条最多报告一次并清出队列（纯文本回复无工具调用也能释放 16 条上限）。
+        if (notified) {
+          try {
+            ackSteer({ dataDir: dir, rootSessionId: rootId, ids: entries.map((e) => e.id), now: at })
+          } catch (error) {
+            toWarn(`squad-monitor: 未投递清单 ack 失败：${messageOf(error)}`)
+          }
+        }
       }
     } catch (error) {
       toWarn(`squad-monitor: 未投递清单处理失败：${messageOf(error)}`)

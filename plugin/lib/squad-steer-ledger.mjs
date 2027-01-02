@@ -72,6 +72,18 @@ export function ackSteer({ dataDir, rootSessionId, targetAgentId, ids, now = Dat
   return { ok: true, acked }
 }
 
+/** 取消（删除）一条未确认 steer（如 prompt 投递失败）；仅删未 ack 的指定条目并原子写盘。 */
+export function cancelSteer({ dataDir, rootSessionId, id } = {}) {
+  if (typeof dataDir !== 'string' || !dataDir || !rootSessionId) return { ok: true, cancelled: 0 }
+  if (typeof id !== 'string' || !id) return { ok: true, cancelled: 0 }
+  const file = steerLedgerPath(dataDir, rootSessionId)
+  const entries = readLedger(file)
+  const kept = entries.filter((e) => !(e.id === id && !e.ackedAt))
+  const cancelled = entries.length - kept.length
+  if (cancelled > 0) writeLedger(file, kept)
+  return { ok: true, cancelled }
+}
+
 export function listUndelivered({ dataDir, rootSessionId, targetAgentId } = {}) {
   if (typeof dataDir !== 'string' || !dataDir || !rootSessionId) return []
   return readLedger(steerLedgerPath(dataDir, rootSessionId))

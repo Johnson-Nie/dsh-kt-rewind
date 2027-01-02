@@ -9,6 +9,7 @@ import {
   STEER_MAX_BYTES,
   STEER_MAX_ENTRIES,
   ackSteer,
+  cancelSteer,
   enqueueSteer,
   formatNotDelivered,
   listUndelivered,
@@ -111,48 +112,110 @@ test('成员消息按数据处理：agent 来源包装为数据、不算用户�
     assert.equal(all.length, 2)
     assert.deepEqual(all.map((e) => e.source), ['agent', 'user'])
   } finally {
+  fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('cancelSteer：只删除指定未确认条目并原子写盘；已确认条目不受影响', () => {
+  const dir = tempDir()
+  try {
+    const a = enqueueSteer({ dataDir: dir, rootSessionId: 'root-c', targetAgentId: 'm1', text: 'A', requestId: 'id-a', now: 1 })
+    const b = enqueueSteer({ dataDir: dir, rootSessionId: 'root-c', targetAgentId: 'm1', text: 'B', requestId: 'id-b', now: 2 })
+    assert.equal(a.ok && b.ok, true)
+    const res = cancelSteer({ dataDir: dir, rootSessionId: 'root-c', id: 'id-a' })
+    assert.equal(res.ok, true)
+    assert.equal(res.cancelled, 1)
+    const pending = listUndelivered({ dataDir: dir, rootSessionId: 'root-c' })
+    assert.deepEqual(pending.map((e) => e.id), ['id-b'])
+    // 已确认条目不能被 cancel 删除
+    ackSteer({ dataDir: dir, rootSessionId: 'root-c', ids: ['id-b'], now: 10 })
+    assert.equal(cancelSteer({ dataDir: dir, rootSessionId: 'root-c', id: 'id-b' }).cancelled, 0)
+    const file = steerLedgerPath(dir, 'root-c')
+    const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.equal(onDisk.entries.length, 1)
+    assert.equal(onDisk.entries[0].ackedAt, 10)
+    assert.equal(fs.existsSync(`${file}.tmp`), false)
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('run 结束仍未 ack：monitor 把未投递清单附回执尾部 [not delivered ...]；ack 后不再附', async () => {
+test('prompt 抛错时取消刚入队的 steer：账本无残留，连续 16 次失败后仍可发送', async () => {
   const dir = tempDir()
   try {
-    const nudges = []
-    const listeners = new Map()
-    const root = {
-      id: 'root',
-      name: 'lead',
-      ctx: { tag: 'root' },
-      options: { subagentDepth: 0 },
-      session: { header: { id: 'root', agentPreset: 'squad', delegationDepth: 0 } },
-      followup: async (message) => { nudges.push(message.content[0].text) },
-    }
-    const member = {
-      id: 'm1',
-      name: 'worker',
-      ctx: { tag: 'm1' },
-      options: { subagentDepth: 1 },
-      session: {
-        header: { id: 'm1', parentSession: 'root', agentPreset: 'engineer', delegationDepth: 1 },
-        snapshotEvents: () => [{ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '[done] 完成了' }] } } }],
-      },
-    }
+    let fail = true
     const ctx = {
       get(service) {
-        if (service === 'agentTeams') return { isEnabled: () => true, listTasks: async () => [], updateTask: async () => ({}) }
-        if (service === 'agentPresets') return { composedPreset: (a) => ({ id: a === root.ctx ? 'squad' : 'engineer' }) }
-        if (service === 'agents') return { list: () => [root, member] }
+        if (service === 'subagents') {
+          return {
+            prompt: async () => {
+              if (fail) throw new Error('成员会话已关闭')
+              return { messageId: 'msg-ok' }
+            },
+          }
+        }
         return undefined
       },
-      on(event, fn) {
-        if (!listeners.has(event)) listeners.set(event, [])
-        listeners.get(event).push(fn)
-        return () => {}
-      },
-      logger: { warn() {} },
     }
-    const monitor = createSquadMonitor({ ctx, getLive: () => ({ squadModeEnabled: true, squadMonitorEnabled: true }), dataDirOf: () => dir })
+    const rootAgent = { id: 'root', session: { header: { id: 'root' } } }
+    for (let i = 0; i < STEER_MAX_ENTRIES + 1; i += 1) {
+      const res = await deliverUserDirectMessage({ ctx, rootAgent, targetAgentId: 'm1', text: `失败消息 ${i}`, dataDir: dir, now: 8000 + i })
+      assert.equal(res.ok, false)
+      assert.match(res.error, /发送给成员失败/u)
+      assert.equal(listUndelivered({ dataDir: dir, rootSessionId: 'root' }).length, 0, `第 ${i + 1} 次失败后不应残留未确认条目`)
+    }
+    fail = false
+    const ok = await deliverUserDirectMessage({ ctx, rootAgent, targetAgentId: 'm1', text: '恢复后发送', dataDir: dir, now: 9000 })
+    assert.equal(ok.ok, true)
+    assert.equal(listUndelivered({ dataDir: dir, rootSessionId: 'root' }).length, 1)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function makeRunEndFixture(dir, text = '[done] 完成了') {
+  const nudges = []
+  const listeners = new Map()
+  const root = {
+    id: 'root',
+    name: 'lead',
+    ctx: { tag: 'root' },
+    options: { subagentDepth: 0 },
+    session: { header: { id: 'root', agentPreset: 'squad', delegationDepth: 0 } },
+    followup: async (message) => { nudges.push(message.content[0].text) },
+  }
+  const member = {
+    id: 'm1',
+    name: 'worker',
+    ctx: { tag: 'm1' },
+    options: { subagentDepth: 1 },
+    session: {
+      header: { id: 'm1', parentSession: 'root', agentPreset: 'engineer', delegationDepth: 1 },
+      snapshotEvents: () => [{ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } }],
+    },
+  }
+  const ctx = {
+    get(service) {
+      if (service === 'agentTeams') return { isEnabled: () => true, listTasks: async () => [], updateTask: async () => ({}) }
+      if (service === 'agentPresets') return { composedPreset: (a) => ({ id: a === root.ctx ? 'squad' : 'engineer' }) }
+      if (service === 'agents') return { list: () => [root, member] }
+      return undefined
+    },
+    on(event, fn) {
+      if (!listeners.has(event)) listeners.set(event, [])
+      listeners.get(event).push(fn)
+      return () => {}
+    },
+    logger: { warn() {} },
+  }
+  const monitor = createSquadMonitor({ ctx, getLive: () => ({ squadModeEnabled: true, squadMonitorEnabled: true }), dataDirOf: () => dir })
+  return { nudges, member, monitor }
+}
+
+test('run 结束仍未 ack：monitor 把未投递清单附回执尾部 [not delivered ...] 并自动 ack 清出队列，后续 run 不再附', async () => {
+  const dir = tempDir()
+  try {
+    const { nudges, member, monitor } = makeRunEndFixture(dir)
     try {
       enqueueSteer({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1', text: '这条还没投递', source: 'user', now: 6000 })
       const summary = await monitor.handleMemberRunEnd(member)
@@ -161,12 +224,36 @@ test('run 结束仍未 ack：monitor 把未投递清单附回执尾部 [not deli
       assert.ok(nudges.some((text) => text.includes('这条还没投递')))
       assert.ok(formatNotDelivered([{ targetAgentId: 'm1', text: 'x', source: 'agent' }]).includes('[not delivered 1'))
 
-      // ack 之后 run 结束不再出现未投递清单
-      ackSteer({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1', now: 6100 })
+      // 报告一次后自动 ack：账本清空，第二次 run 结束不再出现未投递清单
+      assert.equal(listUndelivered({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1' }).length, 0)
       nudges.length = 0
       const after = await monitor.handleMemberRunEnd(member)
       assert.equal(after.notDelivered, 0)
       assert.equal(nudges.some((text) => text.includes('[not delivered')), false)
+    } finally {
+      await monitor.dispose()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('纯文本回复无工具调用：连续 16 轮每轮只报告一次 [not delivered] 并清空账本，第 17 次发送不锁死', async () => {
+  const dir = tempDir()
+  try {
+    const { nudges, member, monitor } = makeRunEndFixture(dir, '这是纯文本回复，没有工具调用也没有状态行')
+    try {
+      for (let i = 0; i < STEER_MAX_ENTRIES; i += 1) {
+        const queued = enqueueSteer({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1', text: `纯文本未投递 ${i}`, now: 6100 + i })
+        assert.equal(queued.ok, true, `第 ${i + 1} 轮入队应成功`)
+        nudges.length = 0
+        const summary = await monitor.handleMemberRunEnd(member)
+        assert.equal(summary.notDelivered, 1)
+        assert.equal(nudges.filter((text) => text.includes('[not delivered 1')).length, 1, `第 ${i + 1} 轮只报告一次`)
+        assert.equal(listUndelivered({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1' }).length, 0)
+      }
+      const again = enqueueSteer({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1', text: '第 17 条', now: 7000 })
+      assert.equal(again.ok, true)
     } finally {
       await monitor.dispose()
     }
