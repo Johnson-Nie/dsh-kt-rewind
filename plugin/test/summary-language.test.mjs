@@ -121,6 +121,18 @@ describe('#40 语言机械检测纯函数', () => {
     assert.equal(isSummaryLanguageMismatch('12345', ZH_SEVEN), false, '用户语言不可判定时不做翻译')
   })
 
+  it('翻译提示词按用户主语言决定目标语言：cjk→中文，latin→English，默认参数向后兼容 cjk', () => {
+    const zhDefault = buildSummaryTranslationPrompt(EN_SEVEN)
+    assert.match(zhDefault.system, /Chinese/u)
+    assert.equal(/into English/u.test(zhDefault.system), false)
+    const zhExplicit = buildSummaryTranslationPrompt(EN_SEVEN, 'cjk')
+    assert.match(zhExplicit.system, /Chinese/u)
+    const en = buildSummaryTranslationPrompt(ZH_SEVEN, 'latin')
+    assert.match(en.system, /English/u)
+    assert.equal(/Chinese/u.test(en.system), false, '英文目标不得仍要求译成中文')
+    assert.ok(en.user.includes(ZH_SEVEN))
+  })
+
   it('翻译提示词要求标题/数字/引文/路径原样并只输出译文', () => {
     const prompt = buildSummaryTranslationPrompt(EN_SEVEN)
     assert.ok(prompt.system.includes('translation'))
@@ -214,5 +226,26 @@ describe('#40 内核语言不匹配翻译兜底（fake llm）', () => {
     assert.equal(res.ok, true, res.error)
     assert.equal(res.markdown, EN_SEVEN)
     assert.equal(llm.streamCalls.length, 1)
+  })
+
+  it('英文用户 + 中文摘要 → 触发一次翻译、提示词要求译成 English、译文被采用', async (t) => {
+    const dataDir = await makeDataDir(t, 'kt-kernel-lang-en-reverse-')
+    const llm = makeKernelLlm(async (_options, callIndex) => ({ text: callIndex === 0 ? ZH_SEVEN : EN_SEVEN }))
+    const ctx = makeKernelCtx(llm)
+    const events = [
+      kUser(2, 'Implement the login page. Keep the summary concise please'),
+      kAssistant(3, 'Sure, starting now'),
+      kUser(4, 'Continue'),
+    ]
+    const res = await runProgressSummary({ ctx, dataDir, sessionId: 'sess-lang-en-reverse', events, plan: { shadowedSeqs: [2, 3] } })
+    assert.equal(res.ok, true, res.error)
+    assert.equal(res.markdown, EN_SEVEN, '英文用户的中文摘要应译成英文并被采用')
+    assert.equal(res.passes, 1, '翻译不增加摘要 passes')
+    assert.equal(llm.streamCalls.length, 2, '只追加一次翻译调用')
+    const tr = llm.streamCalls[1]
+    assert.equal(tr.maxTokens, 2048)
+    assert.match(tr.system, /English/u)
+    assert.equal(/Chinese/u.test(tr.system), false, '英文方向不得仍要求译成中文')
+    assert.ok(userTextOf(tr).includes(ZH_SEVEN), '翻译输入只含原摘要')
   })
 })

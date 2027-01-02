@@ -19,7 +19,7 @@ import { messageOf } from './errors.mjs'
 import { currentSurfaceSeqs } from './handoff.mjs'
 import { stripSummaryPreservedExtras } from './preservation.mjs'
 import { filterCommitments } from './summary-commitments.mjs'
-import { buildSummaryTranslationPrompt, isSummaryLanguageMismatch } from './summary-language.mjs'
+import { buildSummaryTranslationPrompt, detectPrimaryScript, isSummaryLanguageMismatch } from './summary-language.mjs'
 import { cleanPromptText, messageContentOf, projectTrajectory, renderParentView, visibleTextFromContent } from './trajectory.mjs'
 
 const SUMMARY_TIMEOUT_MS = 180_000
@@ -588,8 +588,8 @@ function stripOuterSummaryFence(text) {
 }
 
 /** #40 语言不匹配兜底：低 effort 只译摘要，标题/数字/引文/路径原样；失败或复检不过保留原文（fail-open）。 */
-async function translateSummaryMarkdown({ llm, selection, markdown, timeoutMs, sessionId, signal }) {
-  const prompt = buildSummaryTranslationPrompt(markdown)
+async function translateSummaryMarkdown({ llm, selection, markdown, targetScript = 'cjk', timeoutMs, sessionId, signal }) {
+  const prompt = buildSummaryTranslationPrompt(markdown, targetScript)
   const limitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : SUMMARY_TIMEOUT_MS
   const tr = await callSummaryModelOnce({
     llm, selection, system: prompt.system, user: prompt.user,
@@ -652,7 +652,9 @@ async function executeSummaryKernel({
     }
     let markdown = res.text
     if (isSummaryLanguageMismatch(userLanguageText, markdown)) {
-      const translated = await translateSummaryMarkdown({ llm, selection, markdown, timeoutMs, sessionId, signal })
+      const translated = await translateSummaryMarkdown({
+        llm, selection, markdown, targetScript: detectPrimaryScript(userLanguageText) ?? 'cjk', timeoutMs, sessionId, signal,
+      })
       if (translated.aborted) return { ok: false, error: ABORT_TEXT }
       if (translated.usage && typeof translated.usage === 'object') {
         if (Number.isFinite(translated.usage.inputTokens)) usage.inputTokens += translated.usage.inputTokens

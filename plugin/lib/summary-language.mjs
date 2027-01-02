@@ -59,11 +59,12 @@ export function isSummaryLanguageMismatch(userText, summaryText) {
   return scriptShare(summaryText, script) < SUMMARY_LANGUAGE_MIN_SHARE
 }
 
-/** 只译摘要的翻译提示词：标题/数字/引文/路径原样。 */
-export function buildSummaryTranslationPrompt(summary) {
+/** 只译摘要的翻译提示词：目标语言随用户主语言（'latin' → English，其余/默认 → Chinese/中文）；标题/数字/引文/路径原样。 */
+export function buildSummaryTranslationPrompt(summary, script = 'cjk') {
+  const target = script === 'latin' ? 'English' : 'Chinese (中文)'
   const system = [
     'You are a translation-only assistant.',
-    'Translate the progress summary below into Chinese (中文), matching the language of the user conversation.',
+    `Translate the progress summary below into ${target}, matching the language of the user conversation.`,
     'Keep all 7 Markdown section headings exactly as they are, and keep all numbers, verbatim quotes (including text inside double quotes), file paths, code identifiers, commands, and 〔seq:N〕 citations unchanged.',
     'Do not add, remove, summarize, or reorder information. Output ONLY the translated Markdown summary, with no code fences and no commentary.',
   ].join('\n')
