@@ -31,6 +31,7 @@ import {
   squadStateDir,
 } from './squad-state.mjs'
 import { pruneSquadWorktrees } from './squad-worktree.mjs'
+import { ackSteer } from './squad-steer-ledger.mjs'
 import { currentPresetOfSession } from './session-preset.mjs'
 
 const LEAF_TOOLS = new Set(['subagent', 'subagent_fork'])
@@ -205,6 +206,13 @@ export function createSquadMode({ ctx, getLive, warn, registerOverride, verifyDe
   // ---- Host 层全局叶子约束与去队长化人设兜底 ----
   const removePreExecute = ctx.on('tools/pre-execute', (exec, next) => {
     try {
+      // #48 成员步边界：成员开始下一步工具调用即确认已投递的 steer 账本条目。
+      if (exec?.agent && isSquadDescendant(ctx, exec.agent)) {
+        try {
+          const rootId = rootSessionIdOf(exec.agent)
+          if (rootId) ackSteer({ dataDir: resolveDataDir(), rootSessionId: rootId, targetAgentId: exec.agent.id })
+        } catch { /* ack 失败不挡工具执行 */ }
+      }
       if (!leafGuardAllowedCall(exec)) {
         return {
           kind: 'deny',

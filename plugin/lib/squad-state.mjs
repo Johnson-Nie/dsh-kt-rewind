@@ -69,7 +69,11 @@ export function pruneSquadStateDirs(dataDir, { keep = DEFAULT_KEEP, maxAgeMs = D
   const dirs = rows.filter((r) => r.isDirectory()).map((r) => {
     const full = path.join(root, r.name)
     let mtimeMs = 0
-    try { mtimeMs = fs.statSync(path.join(full, 'ledger.jsonl')).mtimeMs } catch {
+    // 状态目录里可能有 ledger.jsonl 与 steer-ledger.json（#48），mtime 取较新者。
+    for (const name of ['ledger.jsonl', 'steer-ledger.json']) {
+      try { mtimeMs = Math.max(mtimeMs, fs.statSync(path.join(full, name)).mtimeMs) } catch { /* 文件不存在 */ }
+    }
+    if (mtimeMs === 0) {
       try { mtimeMs = fs.statSync(full).mtimeMs } catch { mtimeMs = 0 }
     }
     return { name: r.name, full, mtimeMs }

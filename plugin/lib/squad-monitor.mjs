@@ -14,6 +14,7 @@ import { SQUAD_PRESET_ID } from './squad-preset.mjs'
 import { isSquadDescendant } from './squad-mode.mjs'
 import { lastAssistantText } from './squad-receipt.mjs'
 import { parseMemberStatusLine } from './squad-status.mjs'
+import { formatNotDelivered, listUndelivered } from './squad-steer-ledger.mjs'
 
 const QUOTA_ERROR_PATTERN = /(?:\b429\b|\b402\b|insufficient[_\s-]?quota|quota(?:[_\s-]?(?:exceeded|exhausted|limit))?|exceeded your current quota|rate[_\s-]?limit(?:ed|error)?|too many requests|resource[_\s-]?exhausted|billing|credit balance|payment required|insufficient[_\s-]?balance|usage limit|配额|限流|额度(?:用尽|不足|超限)|余额不足)/i
 
@@ -73,7 +74,7 @@ function memberDisplayName(agent, task) {
  * @param {(fn: () => void, ms: number) => any} [deps.setIntervalFn]
  * @param {(timer: any) => void} [deps.clearIntervalFn]
  */
-export function createSquadMonitor({ ctx, getLive, warn, now = () => Date.now(), setIntervalFn, clearIntervalFn } = {}) {
+export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => Date.now(), setIntervalFn, clearIntervalFn } = {}) {
   const logWarn = typeof warn === 'function' ? warn : () => {}
   const toWarn = (message) => {
     try { logWarn(message) } catch { /* ignore */ }
@@ -279,14 +280,29 @@ export function createSquadMonitor({ ctx, getLive, warn, now = () => Date.now(),
     return { memberId, status: parsed.status, reason: parsed.reason, reverted, at }
   }
 
-  /** 成员 run 结束/告警统一入口：supervisor 复查（#46），后续在此追加未投递清单处理（#48）。 */
+  /** 成员 run 结束/告警统一入口：supervisor 复查（#46）+ 未投递 steer 清单附回执尾部（#48）。 */
   async function handleMemberRunEnd(agent, at = now()) {
+    let result = null
     try {
-      return await recheckMemberCompletion(agent, at)
+      result = await recheckMemberCompletion(agent, at)
     } catch (error) {
       toWarn(`squad-monitor: 成员结束复查失败：${messageOf(error)}`)
-      return null
     }
+    let notDelivered = 0
+    try {
+      const dir = typeof dataDirOf === 'function' ? dataDirOf() : undefined
+      const root = resolveRootAgent(agent, liveAgents())
+      const rootId = root?.id ?? agent?.session?.header?.parentSession
+      const entries = dir && rootId ? listUndelivered({ dataDir: dir, rootSessionId: rootId, targetAgentId: agent?.id }) : []
+      if (entries.length > 0) {
+        notDelivered = entries.length
+        const base = lastAssistantText(agent) || `[小队 Monitor] 成员 ${memberDisplayName(agent)} 运行结束`
+        await notifyLead(root, `${base}\n\n${formatNotDelivered(entries)}`)
+      }
+    } catch (error) {
+      toWarn(`squad-monitor: 未投递清单处理失败：${messageOf(error)}`)
+    }
+    return { ...result, notDelivered }
   }
 
   /** 处理 provider 配额/限流错误：把小队成员标记 paused、任务板留痕并通知队长。 */

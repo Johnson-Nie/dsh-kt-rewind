@@ -63,7 +63,7 @@ export function createHostServices(deps) {
   // 小队 Monitor：周期扫描任务板与会话活动，标记 stalled / 配额 paused 并通知队长。
   // 失败隔离：初始化异常仅告警，不影响回退、交接与整理主功能。
   try {
-    squadMonitor = createSquadMonitor({ ctx, getLive, warn })
+    squadMonitor = createSquadMonitor({ ctx, getLive, warn, dataDirOf })
     squadMonitor.start()
     ctx.effect(() => () => squadMonitor.dispose(), 'kt-rewind.squad-monitor.dispose')
   } catch (error) {
@@ -165,6 +165,8 @@ export function createHostServices(deps) {
         rootAgent,
         targetAgentId,
         text: op?.text,
+        ...(typeof op?.source === 'string' && op.source ? { source: op.source } : {}),
+        ...(typeof dataDirOf === 'function' ? { dataDir: dataDirOf() } : {}),
         ...(typeof op?.requestId === 'string' && op.requestId !== '' ? { requestId: op.requestId } : {}),
         ...(typeof op?.now === 'number' && Number.isFinite(op.now) ? { now: op.now } : {}),
       })

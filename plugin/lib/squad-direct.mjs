@@ -8,6 +8,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { appendTraceToBoard, formatBoardTrace } from './squad-board-trace.mjs'
+import { enqueueSteer, wrapSteerContent } from './squad-steer-ledger.mjs'
 
 export const DIRECT_MESSAGE_ACTION = 'squad.directMessage'
 export const DIRECT_MESSAGE_MAX_CHARS = 4000
@@ -125,10 +126,14 @@ export async function deliverUserDirectMessage({
   delivery = 'queue',
   clientTimeZone,
   signal,
+  source = 'user',
+  dataDir,
   now = Date.now(),
 } = {}) {
   const validated = normalizeDirectMessageText(text)
   if (!validated.ok) return { ok: false, error: validated.error }
+  const steerSource = source === 'agent' ? 'agent' : 'user'
+  const userAuthorized = steerSource === 'user'
   let subagents
   try { subagents = ctx?.get?.('subagents') } catch (error) {
     return { ok: false, error: `subagents 服务不可用：${error instanceof Error ? error.message : String(error)}` }
@@ -145,13 +150,21 @@ export async function deliverUserDirectMessage({
   if (!targetId) return { ok: false, error: '缺少成员目标' }
   if (rootAgent?.id && targetId === rootAgent.id) return { ok: false, error: '不能向队长自身发送直连消息' }
   const id = typeof requestId === 'string' && requestId ? requestId : randomUUID()
+  // #48 steer 账本：入队记 unacked（来源标记 user/agent）；缺 dataDir 时仅内存投递，保持旧调用兼容。
+  let steer = null
+  const rootSessionId = rootAgent?.session?.header?.id ?? rootAgent?.id
+  if (typeof dataDir === 'string' && dataDir && rootSessionId) {
+    const queued = enqueueSteer({ dataDir, rootSessionId, targetAgentId: targetId, text: validated.text, source: steerSource, requestId: id, now })
+    if (!queued.ok) return { ok: false, error: queued.error }
+    steer = queued.entry
+  }
   let receipt
   try {
     receipt = await subagents.prompt({
       requestId: id,
       childSessionId: targetId,
       delivery,
-      content: [{ type: 'text', text: validated.text }],
+      content: [{ type: 'text', text: wrapSteerContent(validated.text, steerSource) }],
       ...(typeof clientTimeZone === 'string' && clientTimeZone ? { clientTimeZone } : {}),
     }, signal)
   } catch (error) {
@@ -165,7 +178,7 @@ export async function deliverUserDirectMessage({
         agentTeams: teams,
         rootAgent,
         memberId: targetId,
-        entry: formatBoardTrace('用户直连', validated.text, now),
+        entry: formatBoardTrace(userAuthorized ? '用户直连' : '成员消息', validated.text, now),
         now,
       })
     }
@@ -178,5 +191,8 @@ export async function deliverUserDirectMessage({
     messageId: receipt?.messageId,
     targetAgentId: targetId,
     trace,
+    source: steerSource,
+    userAuthorized,
+    ...(steer ? { steerId: steer.id } : {}),
   }
 }

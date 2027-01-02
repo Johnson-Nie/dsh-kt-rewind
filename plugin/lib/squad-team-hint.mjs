@@ -1,6 +1,4 @@
-// lib/squad-team-hint.mjs — #47 回执 team_hint：回执投递且无成员在跑时，按任务板生成确定性下一步清单。
-// 五类：可派发 / 待 accept / 无人跑 / 全堵（仅无 ready 且无 in_progress 时报）/ 永不可达。
-// 上限 8 个 id、总字节 1KiB；压缩时用 stripTeamHint 剥离旧 hint（Wave 2 接线）。
+// lib/squad-team-hint.mjs — #47 回执 team_hint：无成员在跑时生成确定性下一步清单（五类，上限 8 id / 1KiB）。
 import { projectSquadBoard } from './squad-board.mjs'
 import { sliceUtf8 } from './squad-receipt.mjs'
 
@@ -17,7 +15,7 @@ const CATEGORIES = [
   ['unreachable', '永不可达'],
 ]
 
-/** 五类判定（纯函数）。runningMemberIds 用于判断 in_progress 任务是否真有人跑。 */
+/** 五类判定（纯函数）；全堵仅无 ready 且无 in_progress 时报。 */
 export function classifyTeamTasks(rawTasks, { runningMemberIds = [] } = {}) {
   const board = projectSquadBoard(Array.isArray(rawTasks) ? rawTasks : [])
   const tasks = board.tasks
@@ -49,7 +47,7 @@ export function classifyTeamTasks(rawTasks, { runningMemberIds = [] } = {}) {
   }
 }
 
-/** 生成 team_hint 文本；有成员在跑或清单为空时返回 ''。 */
+/** 生成 team_hint；有成员在跑或清单为空返回 ''。 */
 export function buildTeamHint(rawTasks, { membersRunning = false, runningMemberIds = [], maxIds = TEAM_HINT_MAX_IDS, maxBytes = TEAM_HINT_MAX_BYTES } = {}) {
   if (membersRunning || (Array.isArray(runningMemberIds) && runningMemberIds.length > 0)) return ''
   const cats = classifyTeamTasks(rawTasks, { runningMemberIds })
@@ -75,7 +73,7 @@ export function buildTeamHint(rawTasks, { membersRunning = false, runningMemberI
   return `${head}${clipped}${tail}`
 }
 
-/** 剥离回执里的旧 team_hint（含历史 [team_hint] 格式）。 */
+/** 剥离回执里的旧 team_hint（含历史 [team_hint] 格式）；Wave 2 压缩接线用。 */
 export function stripTeamHint(text) {
   return String(text ?? '')
     .replace(/\n?<team-hint>[\s\S]*?<\/team-hint>/gu, '')
@@ -83,7 +81,7 @@ export function stripTeamHint(text) {
     .replace(/\s+$/u, '')
 }
 
-/** 是否有小队成员（非根子代理）正在跑。 */
+/** 是否有小队成员正在跑。 */
 export function anySquadMemberRunning(ctx) {
   try {
     const agents = ctx?.get?.('agents')
@@ -100,7 +98,7 @@ export function anySquadMemberRunning(ctx) {
   } catch { return false }
 }
 
-/** 读取根会话任务板（供回执拼 hint）。 */
+/** 读取根会话任务板。 */
 export async function listRootTasks(ctx, rootAgent) {
   try {
     const teams = ctx?.get?.('agentTeams')

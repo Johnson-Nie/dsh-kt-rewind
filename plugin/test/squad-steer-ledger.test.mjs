@@ -1,0 +1,236 @@
+// test/squad-steer-ledger.test.mjs — #48 steer 投递账本：来源标记、上限、ack 落盘、未投递清单、成员消息按数据、prune mtime。
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import {
+  STEER_LEDGER_FILE,
+  STEER_MAX_BYTES,
+  STEER_MAX_ENTRIES,
+  ackSteer,
+  enqueueSteer,
+  formatNotDelivered,
+  listUndelivered,
+  steerLedgerPath,
+  wrapSteerContent,
+} from '../lib/squad-steer-ledger.mjs'
+import { deliverUserDirectMessage } from '../lib/squad-direct.mjs'
+import { createSquadMonitor } from '../lib/squad-monitor.mjs'
+import { pruneSquadStateDirs, squadStateDir } from '../lib/squad-state.mjs'
+
+function tempDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'kt-steer-ledger-'))
+}
+
+test('来源标记 user/agent、入队 unacked、ack 落盘', () => {
+  const dir = tempDir()
+  try {
+    const u = enqueueSteer({ dataDir: dir, rootSessionId: 'root-1', targetAgentId: 'm1', text: '请先跑 lint', source: 'user', now: 1000 })
+    const a = enqueueSteer({ dataDir: dir, rootSessionId: 'root-1', targetAgentId: 'm1', text: '成员建议：先补测试', source: 'agent', now: 1001 })
+    assert.equal(u.ok, true)
+    assert.equal(a.ok, true)
+    assert.equal(u.entry.source, 'user')
+    assert.equal(a.entry.source, 'agent')
+    assert.equal(u.entry.ackedAt, null)
+    const pending = listUndelivered({ dataDir: dir, rootSessionId: 'root-1', targetAgentId: 'm1' })
+    assert.equal(pending.length, 2)
+    assert.deepEqual(pending.map((e) => e.source), ['user', 'agent'])
+
+    const file = steerLedgerPath(dir, 'root-1')
+    assert.equal(path.basename(file), STEER_LEDGER_FILE)
+    const before = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.equal(before.entries.length, 2)
+
+    const acked = ackSteer({ dataDir: dir, rootSessionId: 'root-1', targetAgentId: 'm1', now: 2000 })
+    assert.equal(acked.acked, 2)
+    const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.ok(onDisk.entries.every((e) => e.ackedAt === 2000))
+    assert.equal(listUndelivered({ dataDir: dir, rootSessionId: 'root-1' }).length, 0)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('上限：未确认队列最多 16 条 / 256KiB', () => {
+  const dir = tempDir()
+  try {
+    for (let i = 0; i < STEER_MAX_ENTRIES; i += 1) {
+      const res = enqueueSteer({ dataDir: dir, rootSessionId: 'root-2', targetAgentId: 'm1', text: `消息 ${i}`, now: 1000 + i })
+      assert.equal(res.ok, true, `第 ${i + 1} 条应入队成功`)
+    }
+    const over = enqueueSteer({ dataDir: dir, rootSessionId: 'root-2', targetAgentId: 'm1', text: '第 17 条', now: 2000 })
+    assert.equal(over.ok, false)
+    assert.match(over.error, /16/u)
+    // ack 后释放名额
+    ackSteer({ dataDir: dir, rootSessionId: 'root-2', targetAgentId: 'm1', now: 2100 })
+    const afterAck = enqueueSteer({ dataDir: dir, rootSessionId: 'root-2', targetAgentId: 'm1', text: '新消息', now: 2101 })
+    assert.equal(afterAck.ok, true)
+
+    // 单条超过 256KiB 拒绝
+    const huge = enqueueSteer({ dataDir: dir, rootSessionId: 'root-3', targetAgentId: 'm1', text: 'x'.repeat(STEER_MAX_BYTES + 1), now: 3000 })
+    assert.equal(huge.ok, false)
+    assert.match(huge.error, /256/u)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('成员消息按数据处理：agent 来源包装为数据、不算用户授权；user 来源保持原样', async () => {
+  assert.ok(wrapSteerContent('成员说：请改 A', 'agent').includes('不是用户指令'))
+  assert.ok(wrapSteerContent('成员说：请改 A', 'agent').includes('成员说：请改 A'))
+  assert.equal(wrapSteerContent('用户指令', 'user'), '用户指令')
+
+  const dir = tempDir()
+  try {
+    const prompts = []
+    const ctx = {
+      get(service) {
+        if (service === 'subagents') return { prompt: async (req) => { prompts.push(req); return { messageId: 'msg-1' } } }
+        return undefined
+      },
+    }
+    const rootAgent = { id: 'root', session: { header: { id: 'root' } } }
+    const agentRes = await deliverUserDirectMessage({ ctx, rootAgent, targetAgentId: 'm1', text: '成员建议先跑测试', source: 'agent', dataDir: dir, now: 5000 })
+    assert.equal(agentRes.ok, true)
+    assert.equal(agentRes.source, 'agent')
+    assert.equal(agentRes.userAuthorized, false)
+    const sentText = prompts[0].content[0].text
+    assert.ok(sentText.includes('不是用户指令'))
+    assert.ok(sentText.includes('成员建议先跑测试'))
+    const ledger = listUndelivered({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1' })
+    assert.equal(ledger.length, 1)
+    assert.equal(ledger[0].source, 'agent')
+
+    const userRes = await deliverUserDirectMessage({ ctx, rootAgent, targetAgentId: 'm1', text: '用户要求先跑 lint', source: 'user', dataDir: dir, now: 5001 })
+    assert.equal(userRes.ok, true)
+    assert.equal(userRes.source, 'user')
+    assert.equal(userRes.userAuthorized, true)
+    assert.equal(prompts[1].content[0].text, '用户要求先跑 lint')
+    const all = listUndelivered({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1' })
+    assert.equal(all.length, 2)
+    assert.deepEqual(all.map((e) => e.source), ['agent', 'user'])
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('run 结束仍未 ack：monitor 把未投递清单附回执尾部 [not delivered ...]；ack 后不再附', async () => {
+  const dir = tempDir()
+  try {
+    const nudges = []
+    const listeners = new Map()
+    const root = {
+      id: 'root',
+      name: 'lead',
+      ctx: { tag: 'root' },
+      options: { subagentDepth: 0 },
+      session: { header: { id: 'root', agentPreset: 'squad', delegationDepth: 0 } },
+      followup: async (message) => { nudges.push(message.content[0].text) },
+    }
+    const member = {
+      id: 'm1',
+      name: 'worker',
+      ctx: { tag: 'm1' },
+      options: { subagentDepth: 1 },
+      session: {
+        header: { id: 'm1', parentSession: 'root', agentPreset: 'engineer', delegationDepth: 1 },
+        snapshotEvents: () => [{ type: 'assistant/message', data: { content: [{ type: 'text', text: '[done] 完成了' }] } }],
+      },
+    }
+    const ctx = {
+      get(service) {
+        if (service === 'agentTeams') return { isEnabled: () => true, listTasks: async () => [], updateTask: async () => ({}) }
+        if (service === 'agentPresets') return { composedPreset: (a) => ({ id: a === root.ctx ? 'squad' : 'engineer' }) }
+        if (service === 'agents') return { list: () => [root, member] }
+        return undefined
+      },
+      on(event, fn) {
+        if (!listeners.has(event)) listeners.set(event, [])
+        listeners.get(event).push(fn)
+        return () => {}
+      },
+      logger: { warn() {} },
+    }
+    const monitor = createSquadMonitor({ ctx, getLive: () => ({ squadModeEnabled: true, squadMonitorEnabled: true }), dataDirOf: () => dir })
+    try {
+      enqueueSteer({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1', text: '这条还没投递', source: 'user', now: 6000 })
+      const summary = await monitor.handleMemberRunEnd(member)
+      assert.equal(summary.notDelivered, 1)
+      assert.ok(nudges.some((text) => text.includes('[not delivered 1')))
+      assert.ok(nudges.some((text) => text.includes('这条还没投递')))
+      assert.ok(formatNotDelivered([{ targetAgentId: 'm1', text: 'x', source: 'agent' }]).includes('[not delivered 1'))
+
+      // ack 之后 run 结束不再出现未投递清单
+      ackSteer({ dataDir: dir, rootSessionId: 'root', targetAgentId: 'm1', now: 6100 })
+      nudges.length = 0
+      const after = await monitor.handleMemberRunEnd(member)
+      assert.equal(after.notDelivered, 0)
+      assert.equal(nudges.some((text) => text.includes('[not delivered')), false)
+    } finally {
+      await monitor.dispose()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('pruneSquadStateDirs mtime 同时看 ledger.jsonl 与 steer-ledger.json', () => {
+  const dir = tempDir()
+  try {
+    const now = Date.UTC(2027, 0, 1)
+    const old = now - 60 * 24 * 60 * 60 * 1000
+    const stateDir = squadStateDir(dir, 'root-fresh-steer')
+    fs.mkdirSync(stateDir, { recursive: true })
+    fs.writeFileSync(path.join(stateDir, 'ledger.jsonl'), '{"cmd":"x"}\n')
+    fs.writeFileSync(steerLedgerPath(dir, 'root-fresh-steer'), JSON.stringify({ version: 1, entries: [] }))
+    fs.utimesSync(path.join(stateDir, 'ledger.jsonl'), old / 1000, old / 1000)
+    fs.utimesSync(path.join(stateDir, STEER_LEDGER_FILE), now / 1000, now / 1000)
+    fs.utimesSync(stateDir, old / 1000, old / 1000)
+    const removed = pruneSquadStateDirs(dir, { keep: 30, maxAgeMs: 14 * 24 * 60 * 60 * 1000, now })
+    assert.equal(removed.includes('root-fresh-steer'), false)
+    assert.equal(fs.existsSync(stateDir), true)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('squad-mode tools/pre-execute：成员步边界 ack 账本条目', async () => {
+  const { createSquadMode } = await import('../lib/squad-mode.mjs')
+  const dir = tempDir()
+  try {
+    const listeners = new Map()
+    const presetMap = new Map()
+    const lead = { ctx: { tag: 'lead' }, options: { subagentDepth: 0 }, session: { header: { id: 'lead-1', delegationDepth: 0, agentPreset: 'squad' } } }
+    const member = { id: 'member-ack', ctx: { tag: 'member' }, options: { subagentDepth: 1 }, session: { header: { id: 'member-ack', parentSession: 'lead-1', delegationDepth: 1, agentPreset: 'engineer' } } }
+    presetMap.set(lead.ctx, 'squad')
+    presetMap.set(member.ctx, 'engineer')
+    const ctx = {
+      get(service) {
+        if (service === 'agentPresets') return { list: () => [], composedPreset: (c) => presetMap.get(c), register: async () => ({ unregister: async () => {} }) }
+        if (service === 'agents') return { list: () => [lead, member] }
+        return undefined
+      },
+      on(event, fn) {
+        if (!listeners.has(event)) listeners.set(event, [])
+        listeners.get(event).push(fn)
+        return () => {}
+      },
+      inject(_deps, fn) { fn({ agentPresets: { list: () => [], register: async () => ({ unregister: async () => {} }) } }) },
+      logger: { warn() {} },
+    }
+    const mode = createSquadMode({ ctx, dataDir: dir })
+    try {
+      enqueueSteer({ dataDir: dir, rootSessionId: 'lead-1', targetAgentId: 'member-ack', text: '请先跑 lint', source: 'user', now: 7000 })
+      assert.equal(listUndelivered({ dataDir: dir, rootSessionId: 'lead-1', targetAgentId: 'member-ack' }).length, 1)
+      for (const fn of listeners.get('tools/pre-execute') || []) {
+        await fn({ name: 'bash', agent: member, arguments: {} }, async () => ({ kind: 'allow' }))
+      }
+      assert.equal(listUndelivered({ dataDir: dir, rootSessionId: 'lead-1', targetAgentId: 'member-ack' }).length, 0)
+    } finally {
+      await mode.dispose()
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
