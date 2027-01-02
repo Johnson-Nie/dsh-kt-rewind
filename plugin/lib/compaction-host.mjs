@@ -182,10 +182,13 @@ export function classifySummaryFailure(reason, signal) {
   const raw = String(reason ?? '')
   if (/AbortError|aborted|已中止|中止/u.test(raw)) return 'aborted'
   if (/超时|timeout|timed out/iu.test(raw)) return 'timeout'
-  if (/max-tokens/iu.test(raw)) return 'max_tokens'
+  // 长度类：max-tokens / max_tokens / finish_reason=length / too long / context length 等统一归 max_tokens（保持既有类别名兼容）。
+  if (/max[-_ ]?tokens?|finish_reason\s*[=:]\s*length|finish[^\n]*length|\blength\b|too long|context length|token limit|输出上限|长度/iu.test(raw)) return 'max_tokens'
   if (/tool-call|工具调用/iu.test(raw)) return 'tool_call'
   if (/空摘要|empty summary|返回空/iu.test(raw)) return 'empty_summary'
   if (/骨架校验|skeleton/iu.test(raw)) return 'skeleton_failed'
+  if (/rate.?limit|too many requests|\b429\b|限流|请求过于频繁/iu.test(raw)) return 'rate_limit'
+  if (/service unavailable|internal server error|bad gateway|server error|\b5\d\d\b|overloaded|服务端|服务不可用/iu.test(raw)) return 'server_error'
   if (SUMMARY_AUTH_CONFIG_PATTERN.test(raw)) return 'auth_config'
   return 'model_failed'
 }
@@ -403,7 +406,10 @@ export async function callSummaryModelOnce({
   llm, selection, system, user, timeoutMs, sessionId, signal,
   label = '压缩摘要模型调用', validateSkeleton = true, maxOutputTokens,
 }) {
-  const fail = (error) => ({ ok: false, error, category: classifySummaryFailure(error, signal) })
+  const fail = (error, finish) => ({
+    ok: false, error, category: classifySummaryFailure(error, signal), reason: error,
+    finish: typeof finish?.kind === 'string' ? finish.kind : null,
+  })
   if (signal?.aborted) return fail(ABORT_TEXT)
   const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : SUMMARY_TIMEOUT_MS
   const maxTokens = Math.min(selection.maxTokens || DEFAULT_SUMMARY_MAX_TOKENS, SAFE_SUMMARY_MAX_TOKENS, Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? Math.trunc(maxOutputTokens) : Infinity)
@@ -451,19 +457,19 @@ export async function callSummaryModelOnce({
         return fail('压缩摘要模型流未正常结束（缺少 finish 事件），未采用半截文本')
       }
       const failureText = finishFailureText(finish, label)
-      if (failureText !== undefined) return fail(failureText)
+      if (failureText !== undefined) return fail(failureText, finish)
       const blocks = assembler.blocks()
       if (blocks.some(block => block?.type === 'tool-call')) {
-        return fail(`${label}返回了工具调用（tool-calls）而非纯文本摘要`)
+        return fail(`${label}返回了工具调用（tool-calls）而非纯文本摘要`, finish)
       }
       const text = blocks.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('')
-      if (text.trim() === '') return fail(emptySummaryErrorText(finish.kind))
+      if (text.trim() === '') return fail(emptySummaryErrorText(finish.kind), finish)
       if (validateSkeleton === true) {
         // 7 段摘要骨架校验统一收拢在调用器内（交接与压缩同一条控制流）；一句工具结论不走骨架校验。
         const skeleton = validateSummarySkeleton(text)
-        if (!skeleton.ok) return fail(`摘要骨架校验失败：${skeleton.error}`)
+        if (!skeleton.ok) return fail(`摘要骨架校验失败：${skeleton.error}`, finish)
       }
-      return { ok: true, text, usage: assembler.usage, category: 'ok' }
+      return { ok: true, text, usage: assembler.usage, category: 'ok', finish: finish.kind, reason: 'ok' }
     } catch (error) {
       if (signal?.aborted) return fail(ABORT_TEXT)
       if (timedOut) return fail(timeoutErrorText(effectiveTimeout))
@@ -610,8 +616,7 @@ async function executeSummaryKernel({
   const toolResultDigests = new Map()
   const condenseDeadline = Date.now() + Math.min(90_000, Math.max(10_000, Math.floor((Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 180_000) * 0.5)))
 
-  const callOnce = async ({ mode, transcript, prev = '', byteBudget = 0 }) => {
-    if (signal?.aborted) return { ok: false, error: ABORT_TEXT }
+  const buildRequest = ({ mode, transcript, prev = '', ratio = SUMMARY_TARGET_RATIO }) => {
     const buildPrompt = (transcriptText) => {
       const { system, user } = buildCompactionPrompt({
         guide, transcript: transcriptText, focus, mode, previousSummary: prev,
@@ -622,6 +627,7 @@ async function executeSummaryKernel({
     }
     let fittedTranscript = String(transcript ?? '').trim()
     let prompt = buildPrompt(fittedTranscript)
+    const byteBudget = Math.floor(requestByteBudget * ratio)
     if (byteBudget > 0) {
       const totalBytes = Buffer.byteLength(prompt.user, 'utf8')
       if (totalBytes > byteBudget) {
@@ -631,8 +637,14 @@ async function executeSummaryKernel({
         prompt = buildPrompt(fittedTranscript)
       }
     }
-    const res = await callSummaryModelOnce({ llm, selection, system: prompt.system, user: prompt.user, timeoutMs, sessionId, signal })
-    if (!res.ok) return res
+    return { system: prompt.system, user: prompt.user, requestBytes: Buffer.byteLength(prompt.user, 'utf8') }
+  }
+
+  const callOnce = async ({ mode, transcript, prev = '', ratio = SUMMARY_TARGET_RATIO }) => {
+    if (signal?.aborted) return { ok: false, error: ABORT_TEXT, category: 'aborted' }
+    const request = buildRequest({ mode, transcript, prev, ratio })
+    const res = await callSummaryModelOnce({ llm, selection, system: request.system, user: request.user, timeoutMs, sessionId, signal })
+    if (!res.ok) return { ...res, requestBytes: request.requestBytes }
     if (res.usage && typeof res.usage === 'object') {
       if (Number.isFinite(res.usage.inputTokens)) usage.inputTokens += res.usage.inputTokens
       if (Number.isFinite(res.usage.outputTokens)) usage.outputTokens += res.usage.outputTokens
@@ -650,7 +662,7 @@ async function executeSummaryKernel({
     }
     passes += 1
     // 骨架已在 callSummaryModelOnce 内统一校验（不做反馈重试循环，零额外模型调用）。
-    return { ok: true, markdown }
+    return { ok: true, markdown, requestBytes: request.requestBytes }
   }
 
   const baseOk = () => ({ passes, provider: selection.provider, model: selection.model, usage, maxTokens: selection.maxTokens })
@@ -663,7 +675,6 @@ async function executeSummaryKernel({
   const anchor = languageAnchorOf(events)
   const userLanguageText = latestUserTextOf(events)
   const requestByteBudget = Math.floor(effectiveBatchTokens * SUMMARY_BYTES_PER_TOKEN)
-  const targetByteBudget = Math.floor(requestByteBudget * SUMMARY_TARGET_RATIO)
 
   const shadowedSeqs = Array.isArray(plan?.shadowedSeqs) ? plan.shadowedSeqs : []
 
@@ -753,7 +764,19 @@ async function executeSummaryKernel({
       } catch { /* 统计失败不影响摘要 */ }
       if (serialized.trim() === '') continue
       const mode = rolling !== '' ? 'update' : 'initial'
-      const res = await callOnce({ mode, transcript: serialized, prev: rolling, byteBudget: targetByteBudget })
+      let res = await callOnce({ mode, transcript: serialized, prev: rolling, ratio: SUMMARY_TARGET_RATIO })
+      if (!res.ok && res.category === 'max_tokens') {
+        // #43 首次长度拒绝：输入瘦身目标收紧一档（90% → 67.5% 硬上限）重试一次；auth/限流/服务端错误不进入此分支。
+        const tightened = buildRequest({ mode, transcript: serialized, prev: rolling, ratio: SUMMARY_TIGHTENED_TARGET_RATIO })
+        if (tightened.requestBytes >= res.requestBytes) {
+          return { ok: false, error: `${res.error}（收紧输入后估算未变小：${tightened.requestBytes}B ≥ ${res.requestBytes}B，未重发，直接降级不生成摘要）` }
+        }
+        res = await callOnce({ mode, transcript: serialized, prev: rolling, ratio: SUMMARY_TIGHTENED_TARGET_RATIO })
+        if (!res.ok) {
+          if (res.category !== 'max_tokens') return { ok: false, error: res.error }
+          return { ok: false, error: `${res.error}（已收紧输入到 ${SUMMARY_TIGHTENED_TARGET_RATIO * 100}% 预算并重试一次仍被长度拒绝，降级不生成摘要）` }
+        }
+      }
       if (!res.ok) return { ok: false, error: res.error }
       rolling = res.markdown
     }

@@ -241,7 +241,7 @@ describe('/kt-rewind compact（共享内核端到端稳定契约）', () => {
     assert.equal(joined.includes('<compacted-summary>'), false)
   })
 
-  it('模型流以 max-tokens 结束即使已有部分文字也拒绝，不修改会话', async (t) => {
+  it('模型流以 max-tokens 结束即使已有部分文字也拒绝（收紧输入重试一次仍失败），不修改会话', async (t) => {
     const { app, llm } = await makeApp(t, { text: '半篇进度摘要', finishReason: { kind: 'max-tokens' } })
     runFourTurns(app)
     const before = visibleText(app.session)
@@ -249,7 +249,7 @@ describe('/kt-rewind compact（共享内核端到端稳定契约）', () => {
     assert.equal(result.kind, 'error')
     assert.match(result.text, /max-tokens/u)
     assert.match(result.text, /未修改会话/u)
-    assert.equal(llm.calls.filter(call => call.kind === 'stream').length, 1)
+    assert.equal(llm.calls.filter(call => call.kind === 'stream').length, 2, '首次长度拒绝后按收紧预算重试一次，仍拒绝则失败')
     assert.equal(visibleText(app.session), before)
   })
 

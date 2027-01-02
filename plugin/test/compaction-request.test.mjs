@@ -144,3 +144,122 @@ describe('#39 语言锚点与请求尾提醒', () => {
     assert.ok(withAnchor.endsWith(host.SUMMARY_TAIL_REMINDER))
   })
 })
+
+const SEVEN_OK = SEVEN_MD.replace('- 用户偏好简洁', '- 用户偏好简洁 (user: "请保持简洁")')
+
+/** 4 块 CJK transcript，batchTokens=2000 时首轮请求 ~16KB、收紧后 ~12KB，用于验证长度拒绝后确实变小。 */
+function bigEvents() {
+  return [
+    kUser(2, '问题一 ' + '甲'.repeat(1400)),
+    kAssistant(3, '回答一 ' + '乙'.repeat(1400)),
+    kUser(4, '问题二 ' + '丙'.repeat(1400)),
+    kAssistant(5, '回答二 ' + '丁'.repeat(1400)),
+    kUser(6, '请保持简洁'),
+  ]
+}
+
+describe('#43 长度拒绝收紧重试与错误分类', () => {
+  it('classifySummaryFailure 归并长度/auth/限流/服务端错误分类', () => {
+    assert.equal(host.classifySummaryFailure('压缩摘要模型调用失败（max-tokens）'), 'max_tokens')
+    assert.equal(host.classifySummaryFailure('finish_reason=length'), 'max_tokens')
+    assert.equal(host.classifySummaryFailure('模型输出过长：too long'), 'max_tokens')
+    assert.equal(host.classifySummaryFailure('context length exceeded'), 'max_tokens')
+    assert.equal(host.classifySummaryFailure('max_tokens exceeded'), 'max_tokens')
+    assert.equal(host.classifySummaryFailure('429 Too Many Requests'), 'rate_limit')
+    assert.equal(host.classifySummaryFailure('rate limit exceeded'), 'rate_limit')
+    assert.equal(host.classifySummaryFailure('503 Service Unavailable'), 'server_error')
+    assert.equal(host.classifySummaryFailure('500 Internal Server Error'), 'server_error')
+    assert.equal(host.classifySummaryFailure('401 Unauthorized: invalid api key'), 'auth_config')
+    assert.equal(host.classifySummaryFailure('Authentication failed'), 'auth_config')
+  })
+
+  it('callSummaryModelOnce 保留 finish 与错误原因', async () => {
+    const selection = { provider: 'p-kernel', model: 'm-kernel', maxTokens: 4096 }
+    const maxTokLlm = makeKernelLlm(async () => ({ text: '半截内容', finish: { kind: 'max-tokens' } }))
+    const r1 = await host.callSummaryModelOnce({ llm: maxTokLlm, selection, system: 's', user: 'u', timeoutMs: 5000, validateSkeleton: false })
+    assert.equal(r1.ok, false)
+    assert.equal(r1.category, 'max_tokens')
+    assert.equal(r1.finish, 'max-tokens')
+    assert.match(r1.reason, /max-tokens/u)
+
+    const rateLlm = makeKernelLlm(async () => ({ text: '半截', finish: { kind: 'error', failure: { message: '429 Too Many Requests' } } }))
+    const r2 = await host.callSummaryModelOnce({ llm: rateLlm, selection, system: 's', user: 'u', timeoutMs: 5000, validateSkeleton: false })
+    assert.equal(r2.ok, false)
+    assert.equal(r2.category, 'rate_limit')
+    assert.equal(r2.finish, 'error')
+    assert.match(r2.reason, /429/u)
+
+    const okLlm = makeKernelLlm(async () => ({ text: 'ok' }))
+    const r3 = await host.callSummaryModelOnce({ llm: okLlm, selection, system: 's', user: 'u', timeoutMs: 5000, validateSkeleton: false })
+    assert.equal(r3.ok, true)
+    assert.equal(r3.finish, 'stop')
+    assert.equal(r3.category, 'ok')
+  })
+
+  it('首次长度拒绝 → 收紧输入预算后第二次请求更小且成功', async (t) => {
+    const dataDir = await makeDataDir(t, 'kt-kernel-len-retry-')
+    const llm = makeKernelLlm(async (_options, callIndex) => (callIndex === 0
+      ? { text: '半截内容', finish: { kind: 'max-tokens' } }
+      : { text: SEVEN_OK }))
+    const ctx = makeKernelCtx(llm)
+    const res = await runProgressSummary({ ctx, dataDir, sessionId: 'sess-len-retry', events: bigEvents(), plan: { shadowedSeqs: [2, 3, 4, 5] }, batchTokens: 2000 })
+    assert.equal(res.ok, true, res.error)
+    assert.equal(res.markdown, SEVEN_OK)
+    assert.equal(res.passes, 1, '重试成功只记一次 pass')
+    assert.equal(llm.streamCalls.length, 2, '长度拒绝只重试一次')
+    const first = userTextOf(llm.streamCalls[0])
+    const second = userTextOf(llm.streamCalls[1])
+    const firstBytes = Buffer.byteLength(first, 'utf8')
+    const secondBytes = Buffer.byteLength(second, 'utf8')
+    assert.ok(secondBytes < firstBytes, `收紧后第二次请求 ${secondBytes}B 应小于第一次 ${firstBytes}B`)
+    assert.ok(secondBytes <= Math.floor(2000 * host.SUMMARY_BYTES_PER_TOKEN * host.SUMMARY_TIGHTENED_TARGET_RATIO), '第二次请求应不超过 67.5% 硬上限')
+    assert.ok(second.endsWith(host.SUMMARY_TAIL_REMINDER), '重试请求仍以尾提醒结尾')
+    assert.ok(second.includes('回答二'), '重试请求仍保留最新 transcript')
+  })
+
+  it('第二次仍长度拒绝 → 明确降级原因，只重试一次', async (t) => {
+    const dataDir = await makeDataDir(t, 'kt-kernel-len-degrade-')
+    const llm = makeKernelLlm(async () => ({ text: '半截内容', finish: { kind: 'max-tokens' } }))
+    const ctx = makeKernelCtx(llm)
+    const res = await runProgressSummary({ ctx, dataDir, sessionId: 'sess-len-degrade', events: bigEvents(), plan: { shadowedSeqs: [2, 3, 4, 5] }, batchTokens: 2000 })
+    assert.equal(res.ok, false)
+    assert.equal(llm.streamCalls.length, 2, '只重试一次')
+    assert.ok(Buffer.byteLength(userTextOf(llm.streamCalls[1]), 'utf8') < Buffer.byteLength(userTextOf(llm.streamCalls[0]), 'utf8'))
+    assert.match(res.error, /max-tokens/u)
+    assert.match(res.error, /收紧/u)
+    assert.match(res.error, /重试一次/u)
+    assert.match(res.error, /降级/u)
+  })
+
+  it('收紧后估算没变小 → 不重发，直接走降级', async (t) => {
+    const dataDir = await makeDataDir(t, 'kt-kernel-len-same-')
+    const llm = makeKernelLlm(async () => ({ text: '半截内容', finish: { kind: 'max-tokens' } }))
+    const ctx = makeKernelCtx(llm)
+    const events = [kUser(2, '请保持简洁'), kAssistant(3, '好的')]
+    const res = await runProgressSummary({ ctx, dataDir, sessionId: 'sess-len-same', events, plan: { shadowedSeqs: [2, 3] } })
+    assert.equal(res.ok, false)
+    assert.equal(llm.streamCalls.length, 1, '估算没变小不得重发')
+    assert.match(res.error, /max-tokens/u)
+    assert.match(res.error, /未变小/u)
+    assert.match(res.error, /未重发/u)
+    assert.match(res.error, /降级/u)
+  })
+
+  it('auth / 限流 / 服务端错误不重试不降级，直接失败并显示原因', async (t) => {
+    const cases = [
+      ['auth', async () => { throw new Error('401 Unauthorized: invalid api key') }, /401|Unauthorized|invalid api key/u],
+      ['rate-limit', async () => ({ text: '半截', finish: { kind: 'error', failure: { message: '429 Too Many Requests: rate limit exceeded' } } }), /429|rate limit|Too Many/u],
+      ['server', async () => ({ text: '半截', finish: { kind: 'error', failure: { message: '503 Service Unavailable: upstream server error' } } }), /503|Service Unavailable|server error/u],
+    ]
+    for (const [name, onCall, pattern] of cases) {
+      const dataDir = await makeDataDir(t, `kt-kernel-len-${name}-`)
+      const llm = makeKernelLlm(onCall)
+      const ctx = makeKernelCtx(llm)
+      const res = await runProgressSummary({ ctx, dataDir, sessionId: `sess-len-${name}`, events: bigEvents(), plan: { shadowedSeqs: [2, 3, 4, 5] }, batchTokens: 2000 })
+      assert.equal(res.ok, false, name)
+      assert.equal(llm.streamCalls.length, 1, `${name}: 不重试`)
+      assert.match(res.error, pattern, name)
+      assert.equal(/收紧|降级/u.test(res.error), false, `${name}: 不降级`)
+    }
+  })
+})
