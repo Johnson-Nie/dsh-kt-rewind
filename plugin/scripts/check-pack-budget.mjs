@@ -16,12 +16,12 @@ const PACKAGE_ROOT = path.resolve(HERE, '..')
 
 /** 当前发布预算（单位：字节）。解包体积受运行时源码下限约束，理由见 docs/npm-package-hygiene.md。 */
 export const PACK_BUDGET = Object.freeze({
-  // 上次集成交付实测（89 文件）：解包 1,623,853 B / 打包 432,452 B，上限 1,690,000 / 450,000。
-  // 本次 #33–#48 与两轮审查修复合入后实测（99 文件）：解包 1,754,497 B / 打包 471,586 B；unit 889 /
-  // integration 7 / client 99；16 个 issue 新增运行时模块（summary-language、summary-commitments、
-  // compaction-breaker、squad-receipt、squad-status、squad-team-hint、squad-steer-ledger）与审查修复
-  // 新增的 shrink-before-summary 使体积增长，上限按 #33–#48 初合实测 ×1.04 向上取整到 5,000 的倍数
-  // 校准为 1,800,000 / 485,000（相对最终实测余量 2.6% / 2.8%，即解包 45,503 B、打包 13,414 B），并继续阻断膨胀。
+  // 上限沿用 #33–#48 与两轮审查修复合入后的校准值 1,800,000 / 485,000（按 #33–#48 初合实测 ×1.04
+  // 向上取整到 5,000 的倍数）。
+  // #49–#54 修复合入后（v2-compact 201931e、v2-squad 3ff9edb、v2-board 8d3ec49）最终实测（100 文件）：
+  // 解包 1,782,041 B / 打包 479,906 B；unit 915 / integration 7 / client 104。新增运行时模块
+  // squad-completion.mjs（#53 异步 completion 回执改写）并扩充 squad-receipt / squad-board-host /
+  // compaction-host 等；实测仍在上限内（余量 17,959 B / 5,094 B，约 1.0% / 1.1%），预算值不变。
   // 调高预算必须同步 docs/npm-package-hygiene.md 的记录与理由。
   maxUnpackedBytes: 1_800_000,
   maxPackedBytes: 485_000,
