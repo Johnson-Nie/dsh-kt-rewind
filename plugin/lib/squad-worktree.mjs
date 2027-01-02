@@ -19,6 +19,7 @@ import { ensureSquadStateDir, pruneSquadStateDirs, squadRootDir, squadStateDir }
 import { SQUAD_PRESET_ID } from './squad-preset.mjs'
 import { buildMemberReceipt, extractMemberAnswer, inferReceiptTaskId, rewriteResultText } from './squad-receipt.mjs'
 import { gateMemberCompletion, memberGateAnswer } from './squad-status.mjs'
+import { anySquadMemberRunning, buildTeamHint, listRootTasks } from './squad-team-hint.mjs'
 
 const WORKTREE_TOOL_NAME = 'squad_worktree'
 const MEMBER_SECTION_NAME = 'squad-worktree:member'
@@ -913,8 +914,14 @@ export function installSquadWorktrees({ ctx, getLive, warn, dataDirOf, dataDir }
         const answer = extractMemberAnswer(result, { ctx })
         if (!answer) return decision
         const receipt = buildMemberReceipt({ taskId: inferReceiptTaskId(exec, result), answer, dataDir: resolveDataDir() })
-        if (!receipt.truncated) return decision
-        return rewriteResultText(decision, result, receipt.text)
+        let text = receipt.text
+        // #47 回执投递且无成员在跑时扫板生成 team_hint 附在回执尾部。
+        if (!anySquadMemberRunning(ctx)) {
+          const hint = buildTeamHint(await listRootTasks(ctx, exec.agent))
+          if (hint) text = `${text}\n\n${hint}`
+        }
+        if (text === answer) return decision
+        return rewriteResultText(decision, result, text)
       } catch (error) {
         logWarn(`squad-receipt: 回执组装失败：${messageOf(error)}`)
         return decision
