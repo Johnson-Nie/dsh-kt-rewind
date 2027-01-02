@@ -528,3 +528,239 @@ test('#24 面板卸载后清除轮询 interval 与列表订阅，不再继续请
     timers.restore()
   }
 })
+
+// ===== #54 小队 board 选区 / 默认活跃会话 / 会话切换入口 / 只读态 =====
+
+function boardReply(snapshot, roots) {
+  return { ok: true, value: { ok: true, json: JSON.stringify({ snapshot, roots }) } }
+}
+
+function rootInfo(overrides = {}) {
+  return {
+    sessionId: 'root-run', title: '活跃小队', isRoot: true, running: true, runningMembers: 1, hasRunningMembers: true,
+    taskCount: 1, boardEmpty: false, readOnly: false, operable: true, lastActivityAt: NOW - 500, ...overrides,
+  }
+}
+
+const ROOT_RUN = rootInfo()
+const ROOT_OLD = rootInfo({
+  sessionId: 'root-old', title: '旧交接', running: false, runningMembers: 0, hasRunningMembers: false,
+  taskCount: 0, boardEmpty: true, readOnly: true, operable: false, lastActivityAt: NOW - 100,
+})
+
+function runningRootSnapshot() {
+  const base = sampleSnapshot()
+  return sampleSnapshot({
+    rootSessionId: 'root-run',
+    rootTitle: '活跃小队',
+    members: base.members.map(member => member.role === 'lead' ? { ...member, id: 'root-run' } : member),
+  })
+}
+
+function oldRootSnapshot() {
+  const base = sampleSnapshot()
+  return sampleSnapshot({
+    rootSessionId: 'root-old',
+    rootTitle: '旧交接',
+    members: [
+      { ...base.members[0], id: 'root-old', status: 'done', recentAt: NOW - 100 },
+      { ...base.members[1], id: 'm-old', name: '旧成员', status: 'done', recentAt: NOW - 200 },
+    ],
+    board: { total: 0, pending: 0, inProgress: 0, completed: 0, ready: 0, blocked: 0, tasks: [] },
+    ledger: [],
+  })
+}
+
+function boardRequests(harness) {
+  return harness.tidyCalls.map(call => JSON.parse(call.args[0])).filter(payload => payload.op === 'squadBoardGet')
+}
+
+function findSwitcher(tree) {
+  return findAll(tree, node => node.type === 'select' && node.props && node.props['data-squad-switcher'] === 'true')
+}
+
+test('#54 默认选择：active 非小队且存在 running root → 自动切到有成员在跑的小队根，并直达成员直连输入框', async () => {
+  const timers = installFakeIntervals()
+  const roots = [ROOT_OLD, ROOT_RUN] // 旧只读根时间更新且排在前面，不得被当作活跃优先。
+  const harness = await createPanelHarness({
+    activeSessionId: 'it-session',
+    tidy(op) {
+      if (op.op !== 'squadBoardGet') return { ok: true, value: { ok: true, json: '{"ok":true}' } }
+      if (op.sessionId === 'root-run') return boardReply(runningRootSnapshot(), roots)
+      return boardReply(oldRootSnapshot(), roots) // 旧回退给的是旧根快照。
+    },
+  })
+  try {
+    harness.mount()
+    await settle()
+    await settle()
+    assert.deepEqual(boardRequests(harness).map(payload => payload.sessionId), ['it-session', 'root-run'])
+    const tree = harness.runtime.getTree()
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-session'] === 'root-run').length, 1)
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-session'] === 'root-old').length, 0)
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-readonly'] === 'false').length, 1)
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-access'] === 'operable').length, 1)
+    assert.match(textOf(tree), /活跃小队/u)
+
+    const switcher = findSwitcher(tree)
+    assert.equal(switcher.length, 1)
+    assert.equal(switcher[0].props.value, 'root-run')
+    assert.equal(switcher[0].props['aria-label'], '切换小队会话')
+    assert.deepEqual(switcher[0].children.map(option => option.props.value), ['root-run', 'root-old'])
+    assert.match(textOf(switcher[0]), /活跃小队 · 1 人运行中 · 1 任务 · 可操作/u)
+    assert.match(textOf(switcher[0]), /旧交接 · 无成员运行 · 0 任务 · 只读/u)
+
+    // 成员直连输入框可达：点击「发消息」展开输入框。
+    const open = findAll(tree, node => node.type === 'button' && node.props && typeof node.props.className === 'string' && node.props.className.includes('kt-r-squad-msg-open'))
+    assert.equal(open.length, 1)
+    assert.equal(open[0].props['aria-label'], '给成员 验证员 发消息')
+    open[0].props.onClick()
+    await settle()
+    const tree2 = harness.runtime.getTree()
+    assert.equal(findAll(tree2, node => node.type === 'textarea' || node.type === 'input').length >= 1, true)
+    assert.equal(findAll(tree2, node => node.props && node.props['data-squad-readonly-hint'] !== undefined).length, 0)
+  } finally {
+    harness.dispose()
+    timers.restore()
+  }
+})
+
+test('#54 默认选择：active 是旧只读 squad 根且另有 running root → 不在旧只读空会话停留', async () => {
+  const timers = installFakeIntervals()
+  const roots = [ROOT_OLD, ROOT_RUN]
+  const harness = await createPanelHarness({
+    activeSessionId: 'root-old',
+    tidy(op) {
+      if (op.op !== 'squadBoardGet') return { ok: true, value: { ok: true, json: '{"ok":true}' } }
+      if (op.sessionId === 'root-run') return boardReply(runningRootSnapshot(), roots)
+      return boardReply(oldRootSnapshot(), roots)
+    },
+  })
+  try {
+    harness.mount()
+    await settle()
+    await settle()
+    assert.deepEqual(boardRequests(harness).map(payload => payload.sessionId), ['root-old', 'root-run'])
+    const tree = harness.runtime.getTree()
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-session'] === 'root-run').length, 1)
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-access'] === 'operable').length, 1)
+    assert.match(textOf(tree), /活跃小队/u)
+    const titleNode = findAll(tree, node => node.props && node.props.className === 'kt-r-squad-title')
+    assert.equal(titleNode.length, 1)
+    assert.equal(textOf(titleNode[0]), '活跃小队')
+    assert.equal(findAll(tree, node => node.type === 'button' && node.props && typeof node.props.className === 'string' && node.props.className.includes('kt-r-squad-msg-open')).length, 1)
+  } finally {
+    harness.dispose()
+    timers.restore()
+  }
+})
+
+test('#54 只有旧只读根：仍展示该会话、标只读、禁用直连并给说明', async () => {
+  const timers = installFakeIntervals()
+  const roots = [ROOT_OLD]
+  const harness = await createPanelHarness({
+    activeSessionId: 'root-old',
+    tidy(op) {
+      if (op.op !== 'squadBoardGet') return { ok: true, value: { ok: true, json: '{"ok":true}' } }
+      return boardReply(oldRootSnapshot(), roots)
+    },
+  })
+  try {
+    harness.mount()
+    await settle()
+    const tree = harness.runtime.getTree()
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-session'] === 'root-old').length, 1)
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-readonly'] === 'true').length, 1)
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-access'] === 'readonly').length, 1)
+    assert.match(textOf(tree), /旧交接/u)
+    assert.match(textOf(tree), /只读/u)
+    const switcher = findSwitcher(tree)
+    assert.equal(switcher.length, 1)
+    assert.equal(switcher[0].props.value, 'root-old')
+    assert.deepEqual(switcher[0].children.map(option => option.props.value), ['root-old'])
+    assert.match(textOf(switcher[0]), /旧交接 · 无成员运行 · 0 任务 · 只读/u)
+    // 只读：成员行仍在，但没有任何「发消息」入口；成员栏给出切换说明。
+    assert.match(textOf(tree), /旧成员/u)
+    assert.equal(findAll(tree, node => node.type === 'button' && node.props && typeof node.props.className === 'string' && node.props.className.includes('kt-r-squad-msg-open')).length, 0)
+    const hint = findAll(tree, node => node.props && node.props['data-squad-readonly-hint'] === 'true')
+    assert.equal(hint.length, 1)
+    assert.match(textOf(hint[0]), /只读会话：切换到可操作的小队后可给成员发消息/u)
+    assert.equal(findAll(tree, node => node.type === 'textarea' || node.type === 'input').length, 0)
+  } finally {
+    harness.dispose()
+    timers.restore()
+  }
+})
+
+test('#54 手动切换会话：轮询带所选 sessionId、显示对应成员/输入框，选择在刷新后保持，所选根消失回退默认', async () => {
+  const timers = installFakeIntervals()
+  let roots = [ROOT_RUN, ROOT_OLD]
+  const harness = await createPanelHarness({
+    activeSessionId: 'root-run',
+    tidy(op) {
+      if (op.op !== 'squadBoardGet') return { ok: true, value: { ok: true, json: '{"ok":true}' } }
+      if (op.sessionId === 'root-old') return boardReply(oldRootSnapshot(), roots)
+      return boardReply(runningRootSnapshot(), roots)
+    },
+  })
+  try {
+    harness.mount()
+    await settle()
+    let tree = harness.runtime.getTree()
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-session'] === 'root-run').length, 1)
+    assert.equal(findSwitcher(tree)[0].props.value, 'root-run')
+
+    // 用户手动选旧只读根 → 轮询带 root-old，展示旧会话成员、标只读、禁发直连。
+    findSwitcher(tree)[0].props.onChange({ target: { value: 'root-old' } })
+    await settle()
+    await settle()
+    assert.equal(boardRequests(harness).at(-1).sessionId, 'root-old')
+    tree = harness.runtime.getTree()
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-session'] === 'root-old').length, 1)
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-readonly'] === 'true').length, 1)
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-access'] === 'readonly').length, 1)
+    assert.equal(findSwitcher(tree)[0].props.value, 'root-old')
+    assert.match(textOf(tree), /旧交接/u)
+    assert.match(textOf(tree), /旧成员/u)
+    assert.equal(findAll(tree, node => node.type === 'button' && node.props && typeof node.props.className === 'string' && node.props.className.includes('kt-r-squad-msg-open')).length, 0)
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-readonly-hint'] === 'true').length, 1)
+
+    // 轮询刷新后手动选择保持，仍是 root-old。
+    const tick = Array.from(timers.intervals.values())[0].fn
+    tick()
+    await settle()
+    await settle()
+    assert.equal(boardRequests(harness).at(-1).sessionId, 'root-old')
+    tree = harness.runtime.getTree()
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-session'] === 'root-old').length, 1)
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-readonly'] === 'true').length, 1)
+
+    // 用户切回活跃根 → 恢复可操作，直连入口可用。
+    findSwitcher(tree)[0].props.onChange({ target: { value: 'root-run' } })
+    await settle()
+    await settle()
+    assert.equal(boardRequests(harness).at(-1).sessionId, 'root-run')
+    tree = harness.runtime.getTree()
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-session'] === 'root-run').length, 1)
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-access'] === 'operable').length, 1)
+    assert.equal(findAll(tree, node => node.type === 'button' && node.props && typeof node.props.className === 'string' && node.props.className.includes('kt-r-squad-msg-open')).length, 1)
+
+    // 再选旧根后该根从宿主列表消失 → 回退默认（active 可操作根 root-run）。
+    findSwitcher(tree)[0].props.onChange({ target: { value: 'root-old' } })
+    await settle()
+    await settle()
+    assert.equal(findAll(harness.runtime.getTree(), node => node.props && node.props['data-squad-session'] === 'root-old').length, 1)
+    roots = [ROOT_RUN]
+    tick()
+    await settle()
+    await settle()
+    await settle()
+    tree = harness.runtime.getTree()
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-session'] === 'root-run').length, 1)
+    assert.equal(findAll(tree, node => node.props && node.props['data-squad-access'] === 'operable').length, 1)
+    assert.equal(boardRequests(harness).at(-1).sessionId, 'root-run')
+  } finally {
+    harness.dispose()
+    timers.restore()
+  }
+})

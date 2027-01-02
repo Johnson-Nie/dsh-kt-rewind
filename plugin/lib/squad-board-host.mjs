@@ -283,16 +283,14 @@ export function createSquadBoardHost(options = {}) {
   }
 
   /**
-   * 立即刷新一个 squad 根会话并（内容变化时）追加快照记录。
+   * 采集 squad 根会话快照（纯读取，不登记根、不写会话日志）；供 refresh 与只读根列表共用。
    * @param {any} rootSession
    * @returns {ReturnType<typeof buildSquadSnapshot> | null}
    */
-  function refresh(rootSession) {
+  function collectSnapshot(rootSession) {
     if (disposed || !rootSession) return null
     const rootId = sessionIdOf(rootSession)
     if (rootId === '' || !isSquadRootSession(rootSession)) return null
-    register(rootId)
-    const entry = roots.get(rootId)
     const events = eventsOf(rootSession)
     const values = projectionValues(rootSession, ['agentTeam', 'subagentCatalog'])
     const rawTasks = readBoardTasks(rootSession, events, values)
@@ -341,6 +339,22 @@ export function createSquadBoardHost(options = {}) {
       monitorStates: monitorStatesNow(),
       now: now(),
     })
+    return snapshot
+  }
+
+  /**
+   * 立即刷新一个 squad 根会话并（内容变化时）追加快照记录。
+   * @param {any} rootSession
+   * @returns {ReturnType<typeof buildSquadSnapshot> | null}
+   */
+  function refresh(rootSession) {
+    if (disposed || !rootSession) return null
+    const rootId = sessionIdOf(rootSession)
+    if (rootId === '' || !isSquadRootSession(rootSession)) return null
+    register(rootId)
+    const entry = roots.get(rootId)
+    const snapshot = collectSnapshot(rootSession)
+    if (!snapshot) return null
     const key = JSON.stringify({ ...snapshot, updatedAt: 0 })
     if (entry && entry.lastKey === key) return snapshot
     try {
@@ -356,6 +370,95 @@ export function createSquadBoardHost(options = {}) {
       roots.delete(rootId)
       warn(`squad board snapshot append failed: ${detail}`)
       return null
+    }
+  }
+
+  /**
+   * 构造可切换的小队根描述符（#54）。
+   * - 操作态：根会话或其成员正在运行 → 可操作（可给成员发直连消息）；否则视为只读（例如已关闭的旧交接根）。
+   * - 活跃排序只认“正在运行”，不把仅时间较新的旧只读根排到活跃根前面。
+   * @param {any} session
+   * @returns {Record<string, any> | null}
+   */
+  function describeRoot(session) {
+    if (!session || typeof session !== 'object') return null
+    const id = sessionIdOf(session)
+    if (id === '') return null
+    let snapshot = null
+    try { snapshot = collectSnapshot(session) } catch { snapshot = null }
+    const members = snapshot && Array.isArray(snapshot.members) ? snapshot.members : []
+    const lead = members.find(member => member && member.role === 'lead')
+    const rootRunning = isRunning(session) === true
+    const leadRunning = rootRunning || Boolean(lead && lead.status === 'running')
+    const runningMembers = members.filter(member => member && member.role !== 'lead' && member.status === 'running').length
+    const hasRunningMembers = runningMembers > 0
+    const readOnly = !(leadRunning || hasRunningMembers)
+    const taskCount = snapshot && snapshot.board && typeof snapshot.board.total === 'number'
+      ? snapshot.board.total
+      : (snapshot && snapshot.board && Array.isArray(snapshot.board.tasks) ? snapshot.board.tasks.length : 0)
+    let lastActivityAt = activityTimeOf(session)
+    for (const member of members) {
+      if (member && typeof member.recentAt === 'number' && member.recentAt > lastActivityAt) lastActivityAt = member.recentAt
+    }
+    let title = ''
+    try { title = typeof session.title === 'string' ? session.title : '' } catch { title = '' }
+    if (title === '' && snapshot && typeof snapshot.rootTitle === 'string') title = snapshot.rootTitle
+    if (title === '') title = id.slice(0, 12)
+    return {
+      sessionId: id,
+      title,
+      isRoot: true,
+      running: leadRunning,
+      runningMembers,
+      hasRunningMembers,
+      taskCount,
+      boardEmpty: taskCount === 0,
+      readOnly,
+      operable: !readOnly,
+      lastActivityAt,
+    }
+  }
+
+  /** @param {any} a @param {any} b */
+  function compareRoots(a, b) {
+    const aActive = a.running === true || a.hasRunningMembers === true
+    const bActive = b.running === true || b.hasRunningMembers === true
+    if (aActive !== bActive) return aActive ? -1 : 1
+    if (a.lastActivityAt !== b.lastActivityAt) return b.lastActivityAt - a.lastActivityAt
+    if (a.sessionId === b.sessionId) return 0
+    return a.sessionId < b.sessionId ? -1 : 1
+  }
+
+  /**
+   * 可切换的小队根会话列表（#54）。按“有成员/队长在运行优先、最近活动其次”排序。
+   * @param {string[]} [extraSessionIds] 额外纳入的根会话（例如显式查询命中的旧只读根）。
+   * @returns {any[]}
+   */
+  function listRoots(extraSessionIds) {
+    try {
+      if (disposed) return []
+      const sessions = new Map()
+      const add = (session) => {
+        if (!session || typeof session !== 'object' || !isSquadRootSession(session)) return
+        const id = sessionIdOf(session)
+        if (id !== '' && !sessions.has(id)) sessions.set(id, session)
+      }
+      for (const session of inventorySessions()) add(session)
+      const extras = Array.isArray(extraSessionIds) ? extraSessionIds : (typeof extraSessionIds === 'string' ? [extraSessionIds] : [])
+      for (const raw of extras) {
+        const id = typeof raw === 'string' ? raw.trim() : ''
+        if (id === '' || sessions.has(id)) continue
+        add(findSession(id))
+      }
+      const items = []
+      for (const session of sessions.values()) {
+        const descriptor = describeRoot(session)
+        if (descriptor) items.push(descriptor)
+      }
+      items.sort(compareRoots)
+      return items
+    } catch {
+      return []
     }
   }
 
@@ -483,6 +586,7 @@ export function createSquadBoardHost(options = {}) {
   return {
     refresh,
     getLiveSnapshot,
+    listRoots,
     refreshRoot(rootId) {
       const id = typeof rootId === 'string' ? rootId : ''
       if (id === '') return null

@@ -291,6 +291,9 @@ describe('squad-board 真实 Session / 投影集成', () => {
       assert.equal(raw.ok, true)
       const data = JSON.parse(raw.json)
       assert.ok(data.snapshot, '显式根会话应返回完整快照')
+      // #54：响应附带可切换的小队根列表，旧 snapshot 字段不变。
+      assert.equal(Array.isArray(data.roots), true)
+      assert.deepEqual(data.roots.map(r => [r.sessionId, r.isRoot, r.taskCount, r.boardEmpty]), [['squad-root-q', true, 1, false]])
       const snapshot = data.snapshot
       assert.equal(snapshot.rootSessionId, 'squad-root-q')
       assert.deepEqual(snapshot.board.tasks.map(t => [t.id, t.status, t.ownerId, t.subject]), [
@@ -341,14 +344,14 @@ describe('squad-board 真实 Session / 投影集成', () => {
     }
   })
 
-  it('无小队运行：squadBoardGet 返回 {ok:true,json:"{\\"snapshot\\":null}"} 且不写记录', async () => {
+  it('无小队运行：squadBoardGet 返回 {ok:true,json:"{\\"snapshot\\":null,\\"roots\\":[]}"} 且不写记录', async () => {
     const app = await mountPlugin()
     try {
       const remote = app.root.get('ktRewind')
       const withId = await remote.tidyCall(JSON.stringify({ op: 'squadBoardGet', sessionId: String(app.session.id) }))
-      assert.deepEqual(withId, { ok: true, json: '{"snapshot":null}' })
+      assert.deepEqual(withId, { ok: true, json: '{"snapshot":null,"roots":[]}' })
       const withoutId = await remote.tidyCall(JSON.stringify({ op: 'squadBoardGet' }))
-      assert.deepEqual(withoutId, { ok: true, json: '{"snapshot":null}' })
+      assert.deepEqual(withoutId, { ok: true, json: '{"snapshot":null,"roots":[]}' })
     } finally {
       await app.dispose()
     }
@@ -586,6 +589,121 @@ describe('squad-board monitor 状态合并（#10 成员行徽标）', () => {
       throwOnRead = true
       const fourth = host.refresh(world.root)
       assert.equal(fourth.members.some(m => 'monitorStatus' in m), false)
+    } finally {
+      host.dispose()
+      await fs.rm(dataDir, { recursive: true, force: true })
+    }
+  })
+})
+
+// #54：多小队根世界 —— 活跃根（有成员在跑）+ 两个只读根（最近/更旧），以及一个仅 sessions.get 可见的已关闭旧根。
+function makeRootsWorld() {
+  const runningEvents = [
+    { seq: 1, time: NOW - 4000, type: 'subagent/catalog', data: { version: 1, childId: 'run-child', childCreatedAt: NOW - 3900, mode: 'subagent', label: '执行', name: '小北' } },
+    { seq: 2, time: NOW - 3500, type: 'team/task', data: { task: { id: 'run-task-1', revision: 1, subject: '修复 #54', description: '', status: 'in_progress', ownerId: 'run-child', ownerName: '小北', blockedBy: [], writeScopes: [] } } },
+    { seq: 3, time: NOW - 1000, type: 'turn/end', data: {} },
+  ]
+  const rootRun = fakeSession({ id: 'root-run', header: { agentPreset: 'squad' }, events: runningEvents, running: true, model: 'claude-opus-4', title: '活跃小队' })
+  const childRun = fakeSession({ id: 'run-child', header: { parentSession: 'root-run', agentPreset: 'executor' }, events: [{ seq: 1, time: NOW - 500, type: 'turn/start', data: {} }], running: true, model: 'gpt-5-codex' })
+  // 只读根时间戳刻意比活跃根更新：排序不得把它当成活跃排到前面。
+  const rootIdle = fakeSession({ id: 'root-idle', header: { agentPreset: 'squad' }, events: [{ seq: 1, time: NOW - 100, type: 'turn/end', data: {} }], running: false, model: 'claude-opus-4', title: '刚结束的空板' })
+  const rootOld = fakeSession({ id: 'root-old', header: { agentPreset: 'squad' }, events: [{ seq: 1, time: NOW - 900000, type: 'turn/end', data: {} }], running: false, model: 'deepseek-v4', title: '旧交接' })
+  const rootClosed = fakeSession({ id: 'root-closed', header: { agentPreset: 'squad' }, events: [{ seq: 1, time: NOW - 50, type: 'turn/end', data: {} }], running: false, model: '', title: '已关闭旧交接' })
+  const all = new Map([
+    ['root-run', { id: 'root-run', session: rootRun, running: true }],
+    ['run-child', { id: 'run-child', session: childRun, running: true }],
+    ['root-idle', { id: 'root-idle', session: rootIdle, running: false }],
+    ['root-old', { id: 'root-old', session: rootOld, running: false }],
+  ])
+  const sessionsById = new Map([...all.entries(), ['root-closed', { id: 'root-closed', session: rootClosed, running: false }]])
+  const listed = [rootRun, childRun, rootIdle, rootOld]
+  const ctx = {
+    get(name) {
+      if (name === 'agents') {
+        const list = [...all.values()]
+        return { list: () => list, get: id => list.find(item => item.id === id) }
+      }
+      if (name === 'sessions') return { list: () => listed, get: id => sessionsById.get(id)?.session }
+      return undefined
+    },
+    on() { return () => {} },
+  }
+  return { ctx, rootRun, childRun, rootIdle, rootOld, rootClosed }
+}
+
+describe('squad-board 根列表 listRoots（#54 可切换小队 + 读写态）', () => {
+  it('字段与排序：有成员在跑优先、其次最近活动；只读根不会被当作活跃；只有旧只读根仍可列出并标只读', async () => {
+    const dataDir = await fs.mkdtemp(path.join(process.env.TMPDIR || '/tmp', 'kt-rewind-squad-roots-'))
+    const world = makeRootsWorld()
+    const host = createSquadBoardHost({
+      ctx: world.ctx,
+      dataDirOf: () => dataDir,
+      pollMs: 0,
+      refreshDelayMs: 5,
+      minAppendIntervalMs: 0,
+      now: () => NOW,
+      appendRecord: () => ({}),
+    })
+    try {
+      const roots = host.listRoots()
+      assert.deepEqual(roots.map(r => r.sessionId), ['root-run', 'root-idle', 'root-old'])
+      assert.deepEqual(roots[0], {
+        sessionId: 'root-run',
+        title: '活跃小队',
+        isRoot: true,
+        running: true,
+        runningMembers: 1,
+        hasRunningMembers: true,
+        taskCount: 1,
+        boardEmpty: false,
+        readOnly: false,
+        operable: true,
+        lastActivityAt: NOW - 500,
+      })
+      assert.deepEqual(
+        roots.slice(1).map(r => [r.sessionId, r.title, r.running, r.runningMembers, r.hasRunningMembers, r.taskCount, r.boardEmpty, r.readOnly, r.operable, r.lastActivityAt]),
+        [
+          ['root-idle', '刚结束的空板', false, 0, false, 0, true, true, false, NOW - 100],
+          ['root-old', '旧交接', false, 0, false, 0, true, true, false, NOW - 900000],
+        ],
+      )
+    } finally {
+      host.dispose()
+      await fs.rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('只有旧只读根时仍列出并标只读；显式查询旧根/关闭根仍返回该根快照，旧无参回退保持最近活动', async () => {
+    const dataDir = await fs.mkdtemp(path.join(process.env.TMPDIR || '/tmp', 'kt-rewind-squad-roots-'))
+    const world = makeRootsWorld()
+    const records = []
+    const host = createSquadBoardHost({
+      ctx: world.ctx,
+      dataDirOf: () => dataDir,
+      pollMs: 0,
+      refreshDelayMs: 5,
+      minAppendIntervalMs: 0,
+      now: () => NOW,
+      appendRecord: (session, type, data) => { records.push({ sessionId: session.id, type, data }); return { type, data } },
+    })
+    try {
+      // 旧行为兼容：显式 squad 根直回该根快照（即使只读/空板）。
+      assert.equal(host.getLiveSnapshot('root-old').rootSessionId, 'root-old')
+      assert.equal(host.getLiveSnapshot('root-old').board.total, 0)
+      assert.equal(host.getLiveSnapshot('root-idle').rootSessionId, 'root-idle')
+      assert.equal(host.getLiveSnapshot().rootSessionId, 'root-idle', '旧无参回退保持按最近活动')
+      // 仅 sessions.get 可见的已关闭旧根：显式命中时仍返回快照，并被纳入根列表（只读）。
+      const closed = host.getLiveSnapshot('root-closed')
+      assert.equal(closed.rootSessionId, 'root-closed')
+      const withClosed = host.listRoots(['root-closed'])
+      assert.deepEqual(withClosed.map(r => r.sessionId), ['root-run', 'root-closed', 'root-idle', 'root-old'])
+      const closedDesc = withClosed.find(r => r.sessionId === 'root-closed')
+      assert.equal(closedDesc.title, '已关闭旧交接')
+      assert.equal(closedDesc.readOnly, true)
+      assert.equal(closedDesc.operable, false)
+      assert.equal(closedDesc.runningMembers, 0)
+      assert.equal(closedDesc.boardEmpty, true)
+      assert.equal(closedDesc.lastActivityAt, NOW - 50)
     } finally {
       host.dispose()
       await fs.rm(dataDir, { recursive: true, force: true })
