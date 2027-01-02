@@ -7,7 +7,7 @@ import { createSquadMonitor } from '../lib/squad-monitor.mjs'
 import { memberContractText } from '../lib/squad-mode.mjs'
 
 function memberEvents(text) {
-  return { snapshotEvents: () => [{ type: 'assistant/message', data: { content: [{ type: 'text', text }] } }] }
+  return { snapshotEvents: () => [{ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text }] } } }] }
 }
 
 test('三态解析：done / partial / blocked 及 reason；无状态行返回 null', () => {
@@ -123,9 +123,10 @@ test('hook 成员分支：partial/blocked 不关闭任务，经 updateTask/revis
   }
 })
 
-test('supervisor 复查：成员 run 结束状态行 partial/blocked 时重开已完成任务并通知队长', async () => {
+function makeSupervisorFixture({ tasks = [], text = '[partial] 还差回归', warn } = {}) {
   const listeners = new Map()
   const nudges = []
+  const nudgeMessages = []
   const updates = []
   const root = {
     id: 'root',
@@ -133,20 +134,26 @@ test('supervisor 复查：成员 run 结束状态行 partial/blocked 时重开�
     ctx: { tag: 'root' },
     options: { subagentDepth: 0 },
     session: { header: { id: 'root', agentPreset: 'squad', delegationDepth: 0 } },
-    followup: async (message) => { nudges.push(message.content[0].text) },
+    followup: async (message) => { nudgeMessages.push(message); nudges.push(message.content[0].text) },
   }
   const member = {
     id: 'member-2',
     name: 'worker',
     ctx: { tag: 'm' },
     options: { subagentDepth: 1 },
-    session: { header: { id: 'member-2', parentSession: 'root', agentPreset: 'engineer', delegationDepth: 1 }, ...memberEvents('[partial] 还差回归') },
+    session: { header: { id: 'member-2', parentSession: 'root', agentPreset: 'engineer', delegationDepth: 1 }, ...memberEvents(text) },
   }
-  const tasks = [{ id: 'task-5', status: 'completed', ownerId: 'member-2', ownerName: 'worker', revision: 3 }]
+  const setMemberText = (next) => {
+    member.session = { header: member.session.header, ...memberEvents(next) }
+  }
   const teams = {
     isEnabled: () => true,
     listTasks: async () => tasks,
-    updateTask: async (caller, req) => { updates.push({ caller: caller.id, req }); return { ...tasks[0], status: 'pending', revision: 4 } },
+    updateTask: async (caller, req) => {
+      updates.push({ caller: caller.id, req })
+      const task = tasks.find((t) => t.id === req.id)
+      return { ...task, status: 'pending', revision: (req.expectedRevision || 0) + 1 }
+    },
   }
   const ctx = {
     get(service) {
@@ -162,25 +169,98 @@ test('supervisor 复查：成员 run 结束状态行 partial/blocked 时重开�
     },
     logger: { warn() {} },
   }
-  const monitor = createSquadMonitor({ ctx, getLive: () => ({ squadModeEnabled: true, squadMonitorEnabled: true }) })
-  try {
-    // 经 agent/status idle 事件触发（成员 run 结束复查）
+  const warnings = []
+  const monitor = createSquadMonitor({
+    ctx,
+    getLive: () => ({ squadModeEnabled: true, squadMonitorEnabled: true }),
+    warn: warn || ((message) => warnings.push(message)),
+  })
+  const emitStatus = (status) => {
     const statusHandlers = listeners.get('agent/status') || []
     assert.ok(statusHandlers.length >= 1, 'monitor must listen agent/status')
-    for (const fn of statusHandlers) fn({ agent: member, status: 'idle' })
+    for (const fn of statusHandlers) fn({ agent: member, status })
+  }
+  return { root, member, tasks, nudges, nudgeMessages, updates, monitor, emitStatus, setMemberText, warnings }
+}
+
+test('supervisor 复查：成员 run 结束状态行 partial/blocked 时重开本次 run 新完成的任务并通知队长', async () => {
+  const tasks = [{ id: 'task-5', status: 'pending', ownerId: 'member-2', ownerName: 'worker', revision: 2 }]
+  const f = makeSupervisorFixture({ tasks })
+  try {
+    // run 开始：快照基线（此时 task-5 尚未完成）
+    f.emitStatus('running')
     await new Promise((resolve) => setTimeout(resolve, 10))
-    assert.equal(updates.length, 1)
-    assert.equal(updates[0].req.action, 'reopen')
-    assert.equal(updates[0].req.expectedRevision, 3)
-    assert.equal(updates[0].req.id ?? updates[0].req.taskId, 'task-5')
-    assert.ok(nudges.some((text) => text.includes('partial') && text.includes('task-5')))
+    // run 期间成员把 task-5 标成 completed
+    f.tasks[0].status = 'completed'
+    f.tasks[0].revision = 3
+    // run 结束：经 agent/status idle 事件触发复查
+    f.emitStatus('idle')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(f.updates.length, 1)
+    assert.equal(f.updates[0].req.action, 'reopen')
+    assert.equal(f.updates[0].req.expectedRevision, 3)
+    assert.equal(f.updates[0].req.id ?? f.updates[0].req.taskId, 'task-5')
+    assert.ok(f.nudges.some((text) => text.includes('partial') && text.includes('task-5')))
+    assert.ok(f.nudgeMessages.length >= 1)
+    assert.notEqual(f.nudgeMessages[0].source?.kind, 'user', 'supervisor 通知不能被当成真实用户消息')
+    assert.equal(f.nudgeMessages[0].source?.kind, 'plugin:kt-rewind-notice')
 
     // 直接调用复查函数：done 不回退
-    member.session = { header: member.session.header, ...memberEvents('[done] 完成') }
-    const result = await monitor.recheckMemberCompletion(member)
+    f.setMemberText('[done] 完成')
+    const result = await f.monitor.recheckMemberCompletion(f.member)
     assert.equal(result.status, 'done')
-    assert.equal(updates.length, 1)
+    assert.equal(f.updates.length, 1)
   } finally {
-    await monitor.dispose()
+    await f.monitor.dispose()
+  }
+})
+
+test('supervisor 复查只重开本次 run 新完成的任务：历史已完成保持 completed；run2 未完成不重开；无基线保守跳过', async () => {
+  const tasks = []
+  const f = makeSupervisorFixture({ tasks, text: '[done] 第一轮完成' })
+  try {
+    // run1：成员完成 task-3 并以 [done] 结束
+    f.emitStatus('running')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    tasks.push({ id: 'task-3', status: 'completed', ownerId: 'member-2', ownerName: 'worker', revision: 1 })
+    f.emitStatus('idle')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(f.updates.length, 0)
+    assert.equal(tasks[0].status, 'completed')
+
+    // run2：被派 task-7 且以 [blocked] 结束，task-7 未完成 → 不重开任何任务（task-3 保持 completed）
+    f.setMemberText('[blocked] 依赖缺失')
+    tasks.push({ id: 'task-7', status: 'in_progress', ownerId: 'member-2', ownerName: 'worker', revision: 1 })
+    f.emitStatus('running')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    f.emitStatus('idle')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(f.updates.length, 0)
+    assert.equal(tasks[0].status, 'completed')
+
+    // run3：run 内完成 task-7 后以 [partial] 结束 → 只重开 task-7，不动 task-3
+    f.setMemberText('[partial] 差回归')
+    f.emitStatus('running')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    tasks.find((t) => t.id === 'task-7').status = 'completed'
+    tasks.find((t) => t.id === 'task-7').revision = 2
+    f.emitStatus('idle')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(f.updates.length, 1)
+    assert.equal(f.updates[0].req.id ?? f.updates[0].req.taskId, 'task-7')
+    assert.equal(f.updates[0].req.action, 'reopen')
+    assert.equal(f.updates[0].req.expectedRevision, 2)
+    assert.equal(tasks[0].status, 'completed')
+
+    // 无基线（monitor 首次见到的就是 idle）→ 不重开全部，保守跳过并 warn
+    tasks.push({ id: 'task-8', status: 'completed', ownerId: 'member-2', ownerName: 'worker', revision: 1 })
+    f.setMemberText('[partial] 无基线')
+    const direct = await f.monitor.handleMemberRunEnd(f.member)
+    assert.equal(direct.skipped, 'no-baseline')
+    assert.deepEqual(direct.reverted, [])
+    assert.equal(f.updates.length, 1)
+    assert.ok(f.warnings.some((w) => w.includes('基线')))
+  } finally {
+    await f.monitor.dispose()
   }
 })

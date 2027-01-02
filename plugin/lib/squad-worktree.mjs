@@ -913,13 +913,15 @@ export function installSquadWorktrees({ ctx, getLive, warn, dataDirOf, dataDir }
         if (!isSquadRootAgent(ctx, exec.agent)) return decision
         const answer = extractMemberAnswer(result, { ctx })
         if (!answer) return decision
-        const receipt = buildMemberReceipt({ taskId: inferReceiptTaskId(exec, result), answer, dataDir: resolveDataDir() })
-        let text = receipt.text
         // #47 回执投递且无成员在跑时扫板生成 team_hint 附在回执尾部。
-        if (!anySquadMemberRunning(ctx)) {
-          const hint = buildTeamHint(await listRootTasks(ctx, exec.agent))
-          if (hint) text = `${text}\n\n${hint}`
+        let hint = ''
+        if (!anySquadMemberRunning(ctx, exec.agent)) {
+          hint = buildTeamHint(await listRootTasks(ctx, exec.agent))
         }
+        // #45 回执总长 ≤4KiB：把追加的 "\n\n" + team_hint 字节数作为预留传给回执组装。
+        const reserveBytes = hint ? Buffer.byteLength(`\n\n${hint}`, 'utf8') : 0
+        const receipt = buildMemberReceipt({ taskId: inferReceiptTaskId(exec, result), answer, dataDir: resolveDataDir(), reserveBytes })
+        const text = hint ? `${receipt.text}\n\n${hint}` : receipt.text
         if (text === answer) return decision
         return rewriteResultText(decision, result, text)
       } catch (error) {

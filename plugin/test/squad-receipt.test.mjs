@@ -9,6 +9,7 @@ import {
   RECEIPT_REPORT_MAX_BYTES,
   buildMemberReceipt,
   extractMemberAnswer,
+  lastAssistantText,
   sanitizeReceiptTaskId,
 } from '../lib/squad-receipt.mjs'
 import { memberContractText } from '../lib/squad-mode.mjs'
@@ -33,7 +34,7 @@ test('≤4KiB 原样内联：不落盘、不改写文本', () => {
   }
 })
 
-test('>4KiB 落盘：回执带路径、内联只前 4KiB、目录 0700 文件 0600', () => {
+test('>4KiB 落盘：回执带路径、回执总长 ≤4KiB、目录 0700 文件 0600', () => {
   const dir = tempDir()
   try {
     const answer = `[done] 长报告\n${'甲'.repeat(3000)}`
@@ -45,6 +46,7 @@ test('>4KiB 落盘：回执带路径、内联只前 4KiB、目录 0700 文件 06
     assert.equal(fs.readFileSync(receipt.reportPath, 'utf8'), answer)
     assert.ok(receipt.text.startsWith(receipt.inline))
     assert.ok(Buffer.byteLength(receipt.inline, 'utf8') <= RECEIPT_INLINE_LIMIT)
+    assert.ok(Buffer.byteLength(receipt.text, 'utf8') <= RECEIPT_INLINE_LIMIT, '最终回执（内联+note）总字节应 ≤4096')
     assert.ok(receipt.text.includes(receipt.reportPath))
     assert.ok(receipt.text.includes('4KiB'))
     // 内联部分不含 4KiB 之后的正文
@@ -53,6 +55,33 @@ test('>4KiB 落盘：回执带路径、内联只前 4KiB、目录 0700 文件 06
       assert.equal(fs.statSync(receipt.reportPath).mode & 0o777, 0o600)
       assert.equal(fs.statSync(dir).mode & 0o777, 0o700)
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#45 回执总长 ≤4KiB：answer 5000 字含完整路径 note；带 hint 预留字节时总长仍 ≤4KiB', () => {
+  const dir = tempDir()
+  try {
+    const answer = `[done] 长回答\n${'乙'.repeat(5000)}`
+    const receipt = buildMemberReceipt({ taskId: 'task-4096', answer, dataDir: dir })
+    const total = Buffer.byteLength(receipt.text, 'utf8')
+    assert.ok(total <= RECEIPT_INLINE_LIMIT, `回执总字节 ${total} 应 ≤ ${RECEIPT_INLINE_LIMIT}`)
+    assert.equal(receipt.truncated, true)
+    assert.ok(receipt.text.includes(receipt.reportPath))
+    assert.ok(receipt.text.includes('4KiB'))
+    assert.ok(receipt.text.startsWith(receipt.inline))
+    assert.equal(fs.readFileSync(receipt.reportPath, 'utf8'), answer)
+
+    // 带 hint 预留：最终 回执 + "\n\n" + hint ≤ 4096
+    const hint = `<team-hint>\n可派发(20): ${Array.from({ length: 8 }, (_, i) => `task-${i}`).join(', ')} …\n</team-hint>`
+    const hintBytes = Buffer.byteLength(`\n\n${hint}`, 'utf8')
+    const withHint = buildMemberReceipt({ taskId: 'task-4096', answer, dataDir: dir, reserveBytes: hintBytes })
+    const finalText = `${withHint.text}\n\n${hint}`
+    assert.ok(Buffer.byteLength(finalText, 'utf8') <= RECEIPT_INLINE_LIMIT, '带 hint 时回执总字节仍应 ≤4096')
+    assert.ok(withHint.text.includes(withHint.reportPath))
+    assert.ok(withHint.text.includes('4KiB'))
+    assert.equal(withHint.text.includes('乙'.repeat(3000)), false)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -106,8 +135,8 @@ test('成员答案提取：派单结果文本或 activation 后读成员会话�
     name: 'worker-1',
     session: {
       snapshotEvents: () => [
-        { type: 'assistant/message', data: { content: [{ type: 'text', text: '较早' }] } },
-        { type: 'assistant/message', data: { content: [{ type: 'text', text: '[done] 最新结论' }] } },
+        { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '较早' }] } } },
+        { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '[done] 最新结论' }] } } },
       ],
     },
   }
@@ -115,6 +144,30 @@ test('成员答案提取：派单结果文本或 activation 后读成员会话�
   const activation = { isError: false, value: { kind: 'activation', name: 'worker-1' }, content: [{ type: 'text', text: '{"kind":"activation"}' }] }
   assert.equal(extractMemberAnswer(activation, { ctx }), '[done] 最新结论')
   assert.equal(extractMemberAnswer({ isError: true, content: [{ type: 'text', text: '失败' }] }), '')
+})
+
+test('回归 #45/#46：真实 assistant/message 形状（data.message.content）可读，旧 data.content 夹具仍兼容', () => {
+  const real = {
+    session: {
+      snapshotEvents: () => [
+        { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '[partial] 真实形状差回归' }] } } },
+      ],
+    },
+  }
+  assert.equal(lastAssistantText(real), '[partial] 真实形状差回归')
+  const legacy = {
+    session: { snapshotEvents: () => [{ type: 'assistant/message', data: { content: [{ type: 'text', text: '[done] 旧夹具' }] } }] },
+  }
+  assert.equal(lastAssistantText(legacy), '[done] 旧夹具')
+  const mixed = {
+    session: {
+      snapshotEvents: () => [
+        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '前一条' }] } } },
+        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '[blocked] 真实形状被阻塞' }] } } },
+      ],
+    },
+  }
+  assert.equal(lastAssistantText(mixed), '[blocked] 真实形状被阻塞')
 })
 
 test('hook：队长收到成员长回答时改写派单结果并落盘报告', async () => {

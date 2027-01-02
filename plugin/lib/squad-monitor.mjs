@@ -14,7 +14,7 @@ import { SQUAD_PRESET_ID } from './squad-preset.mjs'
 import { isSquadDescendant } from './squad-mode.mjs'
 import { lastAssistantText } from './squad-receipt.mjs'
 import { parseMemberStatusLine } from './squad-status.mjs'
-import { formatNotDelivered, listUndelivered } from './squad-steer-ledger.mjs'
+import { ackSteer, formatNotDelivered, listUndelivered } from './squad-steer-ledger.mjs'
 
 const QUOTA_ERROR_PATTERN = /(?:\b429\b|\b402\b|insufficient[_\s-]?quota|quota(?:[_\s-]?(?:exceeded|exhausted|limit))?|exceeded your current quota|rate[_\s-]?limit(?:ed|error)?|too many requests|resource[_\s-]?exhausted|billing|credit balance|payment required|insufficient[_\s-]?balance|usage limit|配额|限流|额度(?:用尽|不足|超限)|余额不足)/i
 
@@ -95,6 +95,8 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
   const lastSessionActivity = new Map()
   /** @type {Map<string, any>} member sessionId → { paused?, stalled? } */
   const memberStates = new Map()
+  /** @type {Map<string, { ids: Set<string>|null, ready: Promise<void>, startedAt: number }>} memberId → 本次 run 开始时的已完成任务基线 */
+  const runBaselines = new Map()
 
   const liveConfig = () => {
     try { return (typeof getLive === 'function' ? getLive() : undefined) || {} } catch { return {} }
@@ -149,13 +151,42 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
       return false
     }
     try {
-      const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+      // 插件通知来源：latestUserTextOf/isRealUserEvent 只认 kind==='user'，不污染语言锚点与 turn 状态。
+      const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'plugin:kt-rewind-notice' } })
       await rootAgent.followup(message)
       return true
     } catch (error) {
       toWarn(`squad-monitor: 通知队长失败：${messageOf(error)}`)
       return false
     }
+  }
+
+  /** 快照成员 run 开始时任务板上已完成任务 id（只用于识别「本次 run 新完成」的任务）。 */
+  async function snapshotCompletedBaseline(agent, memberId) {
+    let ids = null
+    try {
+      const teams = ctx?.get?.('agentTeams')
+      const root = resolveRootAgent(agent, liveAgents())
+      if (teams && typeof teams.listTasks === 'function' && root) {
+        const tasks = await teams.listTasks(root)
+        ids = new Set((tasks || []).filter((t) => t && t.status === 'completed' && t.ownerId === memberId).map((t) => t.id))
+      }
+    } catch (error) {
+      toWarn(`squad-monitor: 读取成员 ${memberId} run 开始基线失败：${messageOf(error)}`)
+    }
+    return ids
+  }
+
+  /** 成员 run 开始（agent/status 非 idle 状态）：同步登记基线占位并异步快照已完成任务。 */
+  function beginMemberRun(agent) {
+    const memberId = agent?.id
+    if (!memberId) return
+    let descendant = false
+    try { descendant = isSquadDescendant(ctx, agent) } catch { descendant = false }
+    if (!descendant) return
+    const record = { ids: null, startedAt: now(), ready: null }
+    record.ready = snapshotCompletedBaseline(agent, memberId).then((ids) => { record.ids = ids })
+    runBaselines.set(memberId, record)
   }
 
   function memberLabel(task, agents) {
@@ -241,7 +272,7 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
   }
 
   /** #46 supervisor 复查：成员 run 结束/告警时按成员最终状态行复查已完成任务，partial/blocked 则重开并通知队长。 */
-  async function recheckMemberCompletion(agent, at = now()) {
+  async function recheckMemberCompletion(agent, at = now(), baselineOverride = undefined) {
     if (!agent) return null
     let descendant = false
     try { descendant = isSquadDescendant(ctx, agent) } catch { descendant = false }
@@ -250,6 +281,16 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
     const parsed = parseMemberStatusLine(lastAssistantText(agent))
     if (!parsed) return { memberId, status: 'none', reverted: [] }
     if (parsed.status === 'done') return { memberId, status: 'done', reason: parsed.reason, reverted: [] }
+    const baseline = baselineOverride !== undefined ? baselineOverride : runBaselines.get(memberId)
+    let baselineIds = null
+    if (baseline) {
+      try { await baseline.ready } catch { /* ignore */ }
+      baselineIds = baseline.ids
+    }
+    if (!baselineIds) {
+      toWarn(`squad-monitor: 成员 ${memberId} 缺少 run 开始基线，保守跳过复查重开（只重开本次 run 新完成的任务）`)
+      return { memberId, status: parsed.status, reason: parsed.reason, reverted: [], skipped: 'no-baseline', at }
+    }
     const agents = liveAgents()
     const root = resolveRootAgent(agent, agents)
     const reverted = []
@@ -262,6 +303,7 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
       }
       for (const task of tasks || []) {
         if (!task || task.status !== 'completed' || task.ownerId !== memberId) continue
+        if (baselineIds.has(task.id)) continue // 本次 run 之前已完成，保持 completed
         try {
           await teams.updateTask(agent, { id: task.id, taskId: task.id, expectedRevision: task.revision, action: 'reopen' })
           reverted.push(task.id)
@@ -283,10 +325,14 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
   /** 成员 run 结束/告警统一入口：supervisor 复查（#46）+ 未投递 steer 清单附回执尾部（#48）。 */
   async function handleMemberRunEnd(agent, at = now()) {
     let result = null
+    const memberId = agent?.id
+    const baseline = memberId ? runBaselines.get(memberId) : undefined
     try {
-      result = await recheckMemberCompletion(agent, at)
+      result = await recheckMemberCompletion(agent, at, baseline)
     } catch (error) {
       toWarn(`squad-monitor: 成员结束复查失败：${messageOf(error)}`)
+    } finally {
+      if (memberId && baseline && runBaselines.get(memberId) === baseline) runBaselines.delete(memberId)
     }
     let notDelivered = 0
     try {
@@ -297,7 +343,15 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
       if (entries.length > 0) {
         notDelivered = entries.length
         const base = lastAssistantText(agent) || `[小队 Monitor] 成员 ${memberDisplayName(agent)} 运行结束`
-        await notifyLead(root, `${base}\n\n${formatNotDelivered(entries)}`)
+        const notified = await notifyLead(root, `${base}\n\n${formatNotDelivered(entries)}`)
+        // 已报告的未投递条目立即 ack：每条最多报告一次并清出队列（纯文本回复无工具调用也能释放 16 条上限）。
+        if (notified) {
+          try {
+            ackSteer({ dataDir: dir, rootSessionId: rootId, ids: entries.map((e) => e.id), now: at })
+          } catch (error) {
+            toWarn(`squad-monitor: 未投递清单 ack 失败：${messageOf(error)}`)
+          }
+        }
       }
     } catch (error) {
       toWarn(`squad-monitor: 未投递清单处理失败：${messageOf(error)}`)
@@ -314,7 +368,8 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
     if (!descendant) return null
     const memberId = agent?.id
     if (!memberId) return null
-    try { await recheckMemberCompletion(agent, at) } catch (error2) { toWarn(`squad-monitor: 告警复查失败：${messageOf(error2)}`) }
+    // #46/#48 agent/error 也是成员 run 结束：统一走 run-end（复查重开 + 未投递回执/ack）。
+    try { await handleMemberRunEnd(agent, at) } catch (error2) { toWarn(`squad-monitor: 告警复查失败：${messageOf(error2)}`) }
     const summary = summarizeQuotaError(error)
     const state = memberStates.get(memberId) || {}
     const signature = summary
@@ -373,13 +428,29 @@ export function createSquadMonitor({ ctx, getLive, warn, dataDirOf, now = () => 
     ? ctx.on('agent/error', (payload) => {
       const agent = payload?.agent
       const error = payload?.error ?? payload
-      void handleAgentError(agent, error).catch((err) => toWarn(`squad-monitor: 处理 agent/error 失败：${messageOf(err)}`))
+      void (async () => {
+        // #46 非配额错误不进入暂停流程，但同样是成员 run 结束：也要走 run-end 复查与未投递回执。
+        if (agent && isActive() && !isQuotaError(error)) {
+          let descendant = false
+          try { descendant = isSquadDescendant(ctx, agent) } catch { descendant = false }
+          if (descendant) {
+            try { await handleMemberRunEnd(agent) } catch (err) { toWarn(`squad-monitor: 处理 agent/error 失败：${messageOf(err)}`) }
+          }
+        }
+        await handleAgentError(agent, error)
+      })().catch((err) => toWarn(`squad-monitor: 处理 agent/error 失败：${messageOf(err)}`))
     })
     : null
   const removeAgentStatus = typeof ctx?.on === 'function'
     ? ctx.on('agent/status', (payload) => {
-      if (payload?.status !== 'idle' || !payload?.agent) return
-      void handleMemberRunEnd(payload.agent).catch((err) => toWarn(`squad-monitor: 处理 agent/status 失败：${messageOf(err)}`))
+      const agent = payload?.agent
+      const status = payload?.status
+      if (!agent || typeof status !== 'string' || !status) return
+      if (status === 'idle' || status === 'error') {
+        void handleMemberRunEnd(agent).catch((err) => toWarn(`squad-monitor: 处理 agent/status 失败：${messageOf(err)}`))
+        return
+      }
+      beginMemberRun(agent)
     })
     : null
 

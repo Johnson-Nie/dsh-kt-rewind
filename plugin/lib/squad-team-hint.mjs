@@ -1,6 +1,5 @@
 // lib/squad-team-hint.mjs — #47 回执 team_hint：无成员在跑时生成确定性下一步清单（五类，上限 8 id / 1KiB）。
 import { projectSquadBoard } from './squad-board.mjs'
-import { sliceUtf8 } from './squad-receipt.mjs'
 
 export const TEAM_HINT_OPEN = '<team-hint>'
 export const TEAM_HINT_CLOSE = '</team-hint>'
@@ -51,26 +50,37 @@ export function classifyTeamTasks(rawTasks, { runningMemberIds = [] } = {}) {
 export function buildTeamHint(rawTasks, { membersRunning = false, runningMemberIds = [], maxIds = TEAM_HINT_MAX_IDS, maxBytes = TEAM_HINT_MAX_BYTES } = {}) {
   if (membersRunning || (Array.isArray(runningMemberIds) && runningMemberIds.length > 0)) return ''
   const cats = classifyTeamTasks(rawTasks, { runningMemberIds })
+  const head = `${TEAM_HINT_OPEN}\n`
+  const tail = `\n${TEAM_HINT_CLOSE}`
+  const budget = maxBytes - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(tail, 'utf8')
   let used = 0
+  let bytes = 0
   const lines = []
   for (const [key, label] of CATEGORIES) {
     const list = cats[key]
     if (!list || list.length === 0) continue
+    if (used >= maxIds) break
     const shown = []
+    // 按整 id 装入当前行；放不下的 id 整个丢弃，不切出半个 id。
     for (const id of list) {
       if (used >= maxIds) break
+      const candidate = [...shown, id]
+      const more = candidate.length < list.length
+      const line = `${label}(${list.length}): ${candidate.join(', ')}${more ? ' …' : ''}`
+      const candidateBytes = bytes + (lines.length > 0 ? 1 : 0) + Buffer.byteLength(line, 'utf8')
+      if (candidateBytes > budget) break
       shown.push(id)
       used += 1
     }
-    if (shown.length > 0) lines.push(`${label}(${list.length}): ${shown.join(', ')}${shown.length < list.length ? ' …' : ''}`)
+    if (shown.length > 0) {
+      const more = shown.length < list.length
+      const line = `${label}(${list.length}): ${shown.join(', ')}${more ? ' …' : ''}`
+      bytes += (lines.length > 0 ? 1 : 0) + Buffer.byteLength(line, 'utf8')
+      lines.push(line)
+    }
   }
   if (lines.length === 0) return ''
-  const head = `${TEAM_HINT_OPEN}\n`
-  const tail = `\n${TEAM_HINT_CLOSE}`
-  const body = lines.join('\n')
-  const budget = maxBytes - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(tail, 'utf8')
-  const clipped = Buffer.byteLength(body, 'utf8') <= budget ? body : sliceUtf8(body, budget)
-  return `${head}${clipped}${tail}`
+  return `${head}${lines.join('\n')}${tail}`
 }
 
 /** 剥离回执里的旧 team_hint（含历史 [team_hint] 格式）；Wave 2 压缩接线用。 */
@@ -81,16 +91,43 @@ export function stripTeamHint(text) {
     .replace(/\s+$/u, '')
 }
 
-/** 是否有小队成员正在跑。 */
-export function anySquadMemberRunning(ctx) {
+function isDescendantOfRoot(ctx, agent, rootId) {
+  const header = agent?.session?.header
+  if (!header) return false
+  const nonRoot = Boolean(header.parentSession) || Number(header.delegationDepth) > 0 || Number(agent?.options?.subagentDepth) > 0
+  if (!nonRoot) return false
+  const agents = ctx?.get?.('agents')
+  const list = typeof agents?.list === 'function' ? agents.list() : []
+  const byId = new Map()
+  for (const a of list) {
+    const id = a?.id ?? a?.session?.header?.id
+    if (id) byId.set(id, a)
+  }
+  let pid = header.parentSession
+  const seen = new Set()
+  for (let hop = 0; pid && !seen.has(pid) && hop < 16; hop += 1) {
+    if (pid === rootId) return true
+    seen.add(pid)
+    const parent = byId.get(pid) ?? (typeof agents?.get === 'function' ? agents.get(pid) : undefined)
+    const parentHeader = parent?.session?.header
+    if (!parentHeader) break
+    pid = parentHeader.parentSession
+  }
+  return false
+}
+
+/** 是否有本 root 小队的后代成员正在跑（只看 header.parentSession 链归到 rootAgent 的后代）。 */
+export function anySquadMemberRunning(ctx, rootAgent) {
   try {
+    const rootId = rootAgent?.session?.header?.id ?? rootAgent?.id
+    if (!rootId) return false
     const agents = ctx?.get?.('agents')
     const list = typeof agents?.list === 'function' ? agents.list() : []
     return list.some((agent) => {
       const header = agent?.session?.header
       if (!header) return false
-      const nonRoot = Boolean(header.parentSession) || Number(header.delegationDepth) > 0 || Number(agent?.options?.subagentDepth) > 0
-      if (!nonRoot) return false
+      if ((agent?.id ?? header.id) === rootId) return false
+      if (!isDescendantOfRoot(ctx, agent, rootId)) return false
       if (typeof agent.running === 'boolean') return agent.running
       if (typeof agent.status === 'string') return agent.status === 'running'
       return false

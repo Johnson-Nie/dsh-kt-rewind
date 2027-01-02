@@ -8,7 +8,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { appendTraceToBoard, formatBoardTrace } from './squad-board-trace.mjs'
-import { enqueueSteer, wrapSteerContent } from './squad-steer-ledger.mjs'
+import { cancelSteer, enqueueSteer, wrapSteerContent } from './squad-steer-ledger.mjs'
 
 export const DIRECT_MESSAGE_ACTION = 'squad.directMessage'
 export const DIRECT_MESSAGE_MAX_CHARS = 4000
@@ -168,6 +168,10 @@ export async function deliverUserDirectMessage({
       ...(typeof clientTimeZone === 'string' && clientTimeZone ? { clientTimeZone } : {}),
     }, signal)
   } catch (error) {
+    // 投递失败：取消刚入队的未确认条目，避免占满 16 条上限锁死后续发送。
+    if (steer) {
+      try { cancelSteer({ dataDir, rootSessionId, id: steer.id }) } catch { /* 账本清理失败不覆盖投递错误 */ }
+    }
     return { ok: false, error: `发送给成员失败：${error instanceof Error ? error.message : String(error)}` }
   }
   let trace = { recorded: false, error: 'agentTeams 服务不可用' }

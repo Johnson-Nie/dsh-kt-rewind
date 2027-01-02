@@ -1,11 +1,15 @@
 // test/squad-team-hint.test.mjs — #47 team_hint 确定性下一步清单：五类判定、上限、无成员在跑才附、stripTeamHint。
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import {
   TEAM_HINT_MAX_BYTES,
   TEAM_HINT_MAX_IDS,
   TEAM_HINT_OPEN,
   TEAM_HINT_CLOSE,
+  anySquadMemberRunning,
   buildTeamHint,
   classifyTeamTasks,
   stripTeamHint,
@@ -58,6 +62,63 @@ test('上限：最多 8 个 id、总字节 ≤1KiB', () => {
   assert.ok(Buffer.byteLength(longHint, 'utf8') <= TEAM_HINT_MAX_BYTES)
 })
 
+test('#47 截断按整行/整 id 丢弃：不切出半个 id 或半行，每行完整且总字节 ≤1KiB', () => {
+  // id 为 ≤80 字符的多字节 CJK（任务板不裁剪 id，但 8 个 id 的字节数会超过 1KiB 预算）
+  const longTasks = Array.from({ length: 8 }, (_, i) => ({ id: `task-${'甲'.repeat(70)}-${i}`, status: 'pending', blockedBy: [] }))
+  const hint = buildTeamHint(longTasks)
+  assert.ok(Buffer.byteLength(hint, 'utf8') <= TEAM_HINT_MAX_BYTES)
+  const body = hint.slice(TEAM_HINT_OPEN.length + 1, hint.length - TEAM_HINT_CLOSE.length - 1)
+  const lines = body.split('\n')
+  assert.ok(lines.length >= 1)
+  let shown = 0
+  for (const line of lines) {
+    const m = line.match(/^可派发\(\d+\): (.+?)( …)?$/u)
+    assert.ok(m, `整行应完整：${line}`)
+    for (const id of m[1].split(', ')) {
+      assert.ok(longTasks.some((t) => t.id === id), `id 应完整：${id}`)
+      shown += 1
+    }
+  }
+  assert.ok(shown >= 1 && shown < 8, `应丢弃放不下的整 id（实际展示 ${shown}）`)
+  assert.ok(body.endsWith(' …'), '有 id 被丢弃时行尾应带 … 标记')
+
+  // 多类别、每行都很长：只保留放得下的完整行，放不下的整行丢弃
+  const many = []
+  for (let i = 0; i < 4; i += 1) many.push({ id: `task-done-${'乙'.repeat(60)}-${i}`, status: 'completed', ownerId: 'm1', blockedBy: [] })
+  for (let i = 0; i < 4; i += 1) many.push({ id: `task-pending-${'丙'.repeat(60)}-${i}`, status: 'pending', blockedBy: [] })
+  const multi = buildTeamHint(many)
+  assert.ok(Buffer.byteLength(multi, 'utf8') <= TEAM_HINT_MAX_BYTES)
+  assert.ok(multi.length > 0)
+  const mBody = multi.slice(TEAM_HINT_OPEN.length + 1, multi.length - TEAM_HINT_CLOSE.length - 1)
+  for (const line of mBody.split('\n')) {
+    assert.ok(/^(可派发|待 accept|无人跑|全堵|永不可达)\(\d+\): /u.test(line), `整行应完整：${line}`)
+    const idPart = line.replace(/^[^:]+: /u, '').replace(/ …$/u, '')
+    for (const id of idPart.split(', ')) assert.ok(many.some((t) => t.id === id), `id 应完整：${id}`)
+  }
+  // 放不下的类别整行丢弃（可派发 + 待 accept 两行放不进 1KiB）
+  assert.equal((multi.match(/待 accept\(/gu) || []).length + (multi.match(/可派发\(/gu) || []).length, 1)
+})
+
+test('#47 anySquadMemberRunning 只看本 root 小队后代：别的 root 的成员在跑不抑制，本 root 成员在跑才抑制', () => {
+  const rootA = { id: 'root-a', session: { header: { id: 'root-a', delegationDepth: 0 } } }
+  const rootB = { id: 'root-b', session: { header: { id: 'root-b', delegationDepth: 0 } } }
+  const memberA = { id: 'm-a', status: 'running', session: { header: { id: 'm-a', parentSession: 'root-a', delegationDepth: 1 } } }
+  const memberB = { id: 'm-b', status: 'running', session: { header: { id: 'm-b', parentSession: 'root-b', delegationDepth: 1 } } }
+  const grandA = { id: 'm-a2', status: 'idle', session: { header: { id: 'm-a2', parentSession: 'm-a', delegationDepth: 2 } } }
+  const agents = [rootA, rootB, memberA, memberB, grandA]
+  const ctx = { get: (s) => (s === 'agents' ? { list: () => agents, get: (id) => agents.find((a) => a.id === id) } : undefined) }
+  assert.equal(anySquadMemberRunning(ctx, rootA), true)
+  assert.equal(anySquadMemberRunning(ctx, rootB), true)
+  memberA.status = 'idle'
+  assert.equal(anySquadMemberRunning(ctx, rootA), false)
+  assert.equal(anySquadMemberRunning(ctx, rootB), true)
+  // 更深后代链
+  memberB.status = 'idle'
+  grandA.status = 'running'
+  assert.equal(anySquadMemberRunning(ctx, rootA), true)
+  assert.equal(anySquadMemberRunning(ctx, rootB), false)
+})
+
 test('有成员在跑不生成；无成员在跑才生成', () => {
   const tasks = [{ id: 'task-1', status: 'pending', blockedBy: [] }]
   assert.equal(buildTeamHint(tasks, { membersRunning: true }), '')
@@ -77,6 +138,7 @@ test('stripTeamHint 剥离旧 hint 并保留正文', () => {
 })
 
 test('hook：回执投递且无成员在跑时附 team_hint；有成员在跑时不附', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kt-squad-team-hint-'))
   const handlers = new Map()
   const rootAgent = {
     session: { header: { id: 'root-h', delegationDepth: 0 } },
@@ -87,6 +149,12 @@ test('hook：回执投递且无成员在跑时附 team_hint；有成员在跑时
     id: 'm-run',
     status: 'idle',
     session: { header: { id: 'm-run', parentSession: 'root-h', delegationDepth: 1 } },
+  }
+  const otherRoot = { id: 'root-other', session: { header: { id: 'root-other', delegationDepth: 0 } } }
+  const otherMember = {
+    id: 'm-other',
+    status: 'running',
+    session: { header: { id: 'm-other', parentSession: 'root-other', delegationDepth: 1 } },
   }
   const tasks = [
     { id: 'task-next', status: 'pending', blockedBy: [] },
@@ -102,17 +170,20 @@ test('hook：回执投递且无成员在跑时附 team_hint；有成员在跑时
     inject(_deps, cb) { cb({ tools: { register() { return () => {} } } }) },
     get(service) {
       if (service === 'agentPresets') return { composedPreset: () => 'squad' }
-      if (service === 'agents') return { get: (id) => (id === 'root-h' ? rootAgent : undefined), list: () => [rootAgent, memberAgent] }
+      if (service === 'agents') {
+        const list = [rootAgent, memberAgent, otherRoot, otherMember]
+        return { get: (id) => list.find((a) => (a.id ?? a.session?.header?.id) === id), list: () => list }
+      }
       if (service === 'agentTeams') return { listTasks: async () => tasks }
       return undefined
     },
     effect() {},
   }
-  const host = installSquadWorktrees({ ctx, dataDir: '/tmp/squad-team-hint-test', warn: () => {} })
+  const host = installSquadWorktrees({ ctx, dataDir, warn: () => {} })
   try {
     const post = handlers.get('tools/post-execute')[0]
     const answer = '[done] 短结论'
-    // 无成员在跑：短回执也附上 team_hint
+    // 无本 root 成员在跑（别的 root 的成员在跑不抑制）：短回执也附上 team_hint
     const noRunner = await post(
       { name: 'subagent', agent: rootAgent, arguments: { prompt: 'task-next', task_id: 'task-next' } },
       { isError: false, value: { text: answer }, content: [{ type: 'text', text: answer }] },
@@ -123,6 +194,19 @@ test('hook：回执投递且无成员在跑时附 team_hint；有成员在跑时
     assert.ok(textNoRunner.includes(TEAM_HINT_OPEN))
     assert.ok(textNoRunner.includes('task-next'))
     assert.ok(textNoRunner.includes('task-done'))
+
+    // #45 长回执 + team_hint：最终文本总字节 ≤4096，路径 note 与 hint 都完整
+    const longAnswer = `[done] 长回答\n${'丙'.repeat(5000)}`
+    const longRes = await post(
+      { name: 'subagent', agent: rootAgent, arguments: { prompt: 'task-next', task_id: 'task-next' } },
+      { isError: false, value: { text: longAnswer }, content: [{ type: 'text', text: longAnswer }] },
+      async () => ({ kind: 'accept' }),
+    )
+    const longText = (longRes.content || []).map((b) => b.text).join('\n')
+    assert.ok(Buffer.byteLength(longText, 'utf8') <= 4096, `带 hint 的回执总字节 ${Buffer.byteLength(longText, 'utf8')} 应 ≤4096`)
+    assert.ok(longText.includes('<team-hint>'))
+    assert.ok(longText.includes('task-next-report.md'))
+    assert.ok(fs.existsSync(path.join(dataDir, 'task-next-report.md')))
 
     // 有成员在跑：不附 hint，短回执原样内联
     memberAgent.status = 'running'
@@ -136,5 +220,6 @@ test('hook：回执投递且无成员在跑时附 team_hint；有成员在跑时
     void running
   } finally {
     host.dispose()
+    fs.rmSync(dataDir, { recursive: true, force: true })
   }
 })
